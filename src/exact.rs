@@ -227,7 +227,8 @@ fn attn(hp: &Hparams, math: Math, w: &AttnWeights, st: &mut AttnState, x: &[f64]
     let mut idx_q = math.mv_f(&w.idx_q, x, true);
     rms_norm(&mut idx_q, &w.idx_q_norm, eps);
     idx_q.chunks_exact_mut(di).for_each(|h| rope(h, at, hp.rope_dims, base));
-    let scores: Vec<f32> = st.pooled.chunks_exact(di).map(|key| (idx_q.chunks_exact(di).map(|q| dot(q, key).max(0.0)).sum::<f64>() / (di as f64).sqrt()) as f32).collect();
+    let scores: Vec<f32> =
+        st.pooled.chunks_exact(di).map(|key| (idx_q.chunks_exact(di).map(|q| dot(q, key).max(0.0)).sum::<f64>() / (di as f64).sqrt()) as f32).collect();
     let cells = crate::attn::select(&scores, pos, st.ratio, hp.idx_top_k);
 
     let q_full = math.mv_q8(&w.q, x);
@@ -348,9 +349,15 @@ impl<'a> Exact<'a> {
                 hc_attn: m.hc(&format!("blk.{il}.hc_attn"))?,
                 hc_ffn: m.hc(&format!("blk.{il}.hc_ffn"))?,
                 mixer: if hp.recurrent[il] {
-                    Mixer::Gdn(m.gdn(il)?, GdnState { conv: vec![0.0; (hp.gdn_conv - 1) * hp.gdn_channels()], s: vec![0.0; hp.gdn_v_heads * hp.gdn_head * hp.gdn_head] })
+                    Mixer::Gdn(
+                        m.gdn(il)?,
+                        GdnState { conv: vec![0.0; (hp.gdn_conv - 1) * hp.gdn_channels()], s: vec![0.0; hp.gdn_v_heads * hp.gdn_head * hp.gdn_head] },
+                    )
                 } else {
-                    Mixer::Attn(m.attn(il)?, AttnState { ratio: hp.compress[il], k: Vec::new(), v: Vec::new(), idx_raw: Vec::new(), pooled: Vec::new(), pos: Vec::new() })
+                    Mixer::Attn(
+                        m.attn(il)?,
+                        AttnState { ratio: hp.compress[il], k: Vec::new(), v: Vec::new(), idx_raw: Vec::new(), pooled: Vec::new(), pos: Vec::new() },
+                    )
                 },
                 ffn: m.ffn(il)?,
             });
@@ -380,7 +387,15 @@ impl<'a> Exact<'a> {
             .zip(query.chunks_exact(n))
             .map(|(k, q)| {
                 let s = dot(k, q) / (n as f64).sqrt();
-                sigmoid(if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 } * s.abs().max(1e-6).sqrt())
+                sigmoid(
+                    if s > 0.0 {
+                        1.0
+                    } else if s < 0.0 {
+                        -1.0
+                    } else {
+                        0.0
+                    } * s.abs().max(1e-6).sqrt(),
+                )
             })
             .collect();
         let gated: Vec<f64> = gate.iter().flat_map(|g| value.iter().map(move |v| v * g)).collect();

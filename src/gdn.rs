@@ -15,10 +15,7 @@ pub struct GdnState {
 
 impl GdnState {
     pub fn new(hp: &Hparams) -> GdnState {
-        GdnState {
-            conv: vec![0.0; (hp.gdn_conv - 1) * hp.gdn_channels()],
-            s: vec![0.0; hp.gdn_v_heads * hp.gdn_head * hp.gdn_head],
-        }
+        GdnState { conv: vec![0.0; (hp.gdn_conv - 1) * hp.gdn_channels()], s: vec![0.0; hp.gdn_v_heads * hp.gdn_head * hp.gdn_head] }
     }
 }
 

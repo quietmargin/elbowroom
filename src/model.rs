@@ -148,9 +148,7 @@ impl<'a> Model<'a> {
         if arch != "qwen4exp" {
             return Err(format!("unsupported architecture {arch:?}"));
         }
-        let int = |key: &str| {
-            g.meta.get(&format!("qwen4exp.{key}")).and_then(Value::as_u64).map(|v| v as usize).ok_or(format!("missing qwen4exp.{key}"))
-        };
+        let int = |key: &str| g.meta.get(&format!("qwen4exp.{key}")).and_then(Value::as_u64).map(|v| v as usize).ok_or(format!("missing qwen4exp.{key}"));
         let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") {
             Some(Value::F64(v)) => *v as f32,
             _ => return Err("missing qwen4exp.attention.layer_norm_rms_epsilon".into()),
@@ -323,11 +321,7 @@ impl<'a> Model<'a> {
         } else {
             self.q8(&format!("{prefix}_down_inject.weight"), wide, hp.hc_rank + hp.hc)?
         };
-        Ok(HcWeights {
-            norm: self.f32s(&format!("{prefix}_norm.weight"), wide)?,
-            down,
-            up: self.q8(&format!("{prefix}_up.weight"), hp.hc_rank, wide)?,
-        })
+        Ok(HcWeights { norm: self.f32s(&format!("{prefix}_norm.weight"), wide)?, down, up: self.q8(&format!("{prefix}_up.weight"), hp.hc_rank, wide)? })
     }
 
     pub fn gdn(&self, il: usize) -> Result<GdnWeights<'a>, String> {

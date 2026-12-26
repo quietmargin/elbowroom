@@ -94,16 +94,7 @@ impl Tokenizer {
             return Err("add_bos_token is set but there is no valid BOS token".into());
         }
 
-        Ok(Tokenizer {
-            tokens: tokens.clone(),
-            types: types.clone(),
-            token_to_id,
-            ranks,
-            special,
-            byte_to_cpt: unicode::byte_to_cpt(),
-            bos,
-            add_bos,
-        })
+        Ok(Tokenizer { tokens: tokens.clone(), types: types.clone(), token_to_id, ranks, special, byte_to_cpt: unicode::byte_to_cpt(), bos, add_bos })
     }
 
     /// The bytes a token prints, as llama.cpp's token_to_piece gives them. Control and unknown tokens print nothing.

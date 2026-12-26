@@ -1,9 +1,9 @@
 //! Text generation at temperature 0 on the GPU, and the comparison of its text with another engine's.
 
-use crate::sample::{SampleOpts, Sampler};
 use crate::forward::{Forward, GpuForward};
 use crate::gguf::{Gguf, Value};
 use crate::model::Model;
+use crate::sample::{SampleOpts, Sampler};
 use crate::tokenizer::Tokenizer;
 use std::io::Write;
 use std::path::Path;
@@ -53,7 +53,17 @@ struct Pick {
 /// `verify`: run the drafted tokens through the trunk before it is known whether they hold, and take back the
 /// ones that do not, as a step that checks them all at once will have to.
 #[allow(clippy::too_many_arguments)]
-pub fn generate(model_path: &str, prompt_path: &str, n_predict: usize, n_slots: usize, trace: Option<&str>, draft: usize, verify: bool, pin: bool, draft_vocab: usize) -> Result<(), String> {
+pub fn generate(
+    model_path: &str,
+    prompt_path: &str,
+    n_predict: usize,
+    n_slots: usize,
+    trace: Option<&str>,
+    draft: usize,
+    verify: bool,
+    pin: bool,
+    draft_vocab: usize,
+) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
@@ -202,11 +212,9 @@ pub fn same_text(model_path: &str, trace_path: &str, other_path: &str) -> Result
     for line in trace.lines() {
         let f: Vec<&str> = line.split('\t').collect();
         let (id, margin, second): (usize, f32, usize) = match f.as_slice() {
-            [id, margin, second, ..] => (
-                id.parse().map_err(|_| "bad trace line")?,
-                margin.parse().map_err(|_| "bad trace line")?,
-                second.parse().map_err(|_| "bad trace line")?,
-            ),
+            [id, margin, second, ..] => {
+                (id.parse().map_err(|_| "bad trace line")?, margin.parse().map_err(|_| "bad trace line")?, second.parse().map_err(|_| "bad trace line")?)
+            }
             _ => return Err("bad trace line".into()),
         };
         if end.contains(&(id as u32)) {
@@ -216,15 +224,19 @@ pub fn same_text(model_path: &str, trace_path: &str, other_path: &str) -> Result
         if !other[at..].starts_with(&piece) {
             let rest = &other[at..];
             // an end token prints nothing, so text that stops here is the other engine ending its turn
-            let took_second = rest.iter().all(|b| b.is_ascii_whitespace()) && end.contains(&(second as u32)) || !runner_up.is_empty() && rest.starts_with(&runner_up);
+            let took_second =
+                rest.iter().all(|b| b.is_ascii_whitespace()) && end.contains(&(second as u32)) || !runner_up.is_empty() && rest.starts_with(&runner_up);
             let theirs = if took_second {
                 "the other engine took the engine's runner-up"
             } else {
                 "the other engine took neither the engine's choice nor its runner-up"
             };
             println!("same text for {n} tokens; tightest margin on the way {tightest:.4}");
-            println!("token {n} differs: the engine chose {:?} with a logit margin of {margin:.4} over {:?}; {theirs}",
-                String::from_utf8_lossy(&piece), String::from_utf8_lossy(&runner_up));
+            println!(
+                "token {n} differs: the engine chose {:?} with a logit margin of {margin:.4} over {:?}; {theirs}",
+                String::from_utf8_lossy(&piece),
+                String::from_utf8_lossy(&runner_up)
+            );
             println!("the other text goes on: {:?}", String::from_utf8_lossy(&rest[..rest.len().min(60)]));
             if let (false, Some((i, m, p, r))) = (took_second, &hidden) {
                 println!("the texts may have parted at token {i}, {} before: the runner-up {:?} fits the other text as well as the engine's {:?}, logit margin {m:.4}",
@@ -355,7 +367,17 @@ pub const DRAFT_MAX: usize = crate::hip::T_MAX - 1;
 /// `on` gets the tokens as they become final, each once, and ends the reply by returning false.
 /// `think`: the reply begins inside the reasoning, which gets a budget.
 #[allow(clippy::too_many_arguments)]
-pub fn reply(fwd: &mut GpuForward, mut logits: Vec<f32>, n_predict: usize, draft: usize, end: &[u32], ctx: &mut Vec<u32>, sampler: &mut Sampler, think: Option<&Budget>, on: &mut dyn FnMut(&[u32]) -> bool) -> Result<Reply, String> {
+pub fn reply(
+    fwd: &mut GpuForward,
+    mut logits: Vec<f32>,
+    n_predict: usize,
+    draft: usize,
+    end: &[u32],
+    ctx: &mut Vec<u32>,
+    sampler: &mut Sampler,
+    think: Option<&Budget>,
+    on: &mut dyn FnMut(&[u32]) -> bool,
+) -> Result<Reply, String> {
     let start = Instant::now();
     // the token at a place is the end of the reasoning, not the sampler's, once the budget is spent
     let pick = |sampler: &mut Sampler, before: &[u32], more: &[u32], logits: &[f32]| match think.and_then(|b| b.force(before, more)) {
@@ -462,9 +484,18 @@ pub fn reply(fwd: &mut GpuForward, mut logits: Vec<f32>, n_predict: usize, draft
         if let Ok(path) = std::env::var("ELBOW_DRAFT_PROBE_OUT") {
             use std::io::Write;
             let line = format!("{{\"prompt\":{prompt:?},\"reply\":{:?},\"held\":{held:?},\"conf\":{confs:?}}}\n", r.tokens);
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| format!("{path}: {e}"))?;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut f| f.write_all(line.as_bytes()))
+                .map_err(|e| format!("{path}: {e}"))?;
         }
-        println!("draft probe: {n} tokens; places where the first k drafts hold, k from 1: {}; rounds with a window of 0 to {probe}: {}", by_depth.join(" "), rounds.join(" "));
+        println!(
+            "draft probe: {n} tokens; places where the first k drafts hold, k from 1: {}; rounds with a window of 0 to {probe}: {}",
+            by_depth.join(" "),
+            rounds.join(" ")
+        );
     }
     r.seconds = start.elapsed().as_secs_f64();
     Ok(r)
@@ -496,7 +527,18 @@ pub const VRAM_NOT_BUFFERS_MIB: usize = 950;
 /// `vram`: MiB of device memory the engine may take; then the slots are what fits next to the context so far,
 /// and `n_slots` is not used.
 #[allow(clippy::too_many_arguments)]
-pub fn converse(model_path: &str, files: &[&str], n_predict: usize, n_slots: usize, draft: usize, pin: bool, n_ctx: usize, vram: Option<usize>, draft_vocab: usize, sample: &SampleOpts) -> Result<(), String> {
+pub fn converse(
+    model_path: &str,
+    files: &[&str],
+    n_predict: usize,
+    n_slots: usize,
+    draft: usize,
+    pin: bool,
+    n_ctx: usize,
+    vram: Option<usize>,
+    draft_vocab: usize,
+    sample: &SampleOpts,
+) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
     let mut sampler = Sampler::from_opts(sample, &g);
     if !sampler.is_greedy() {
@@ -553,7 +595,14 @@ pub fn converse(model_path: &str, files: &[&str], n_predict: usize, n_slots: usi
             let steps = r.tokens.len() - r.accepted;
             println!(
                 "request {request:2} ({name}): prompt {} tok ({} new, {:.1} s), {} tok at {:.1} t/s, drafted {}, accepted {}, {:.1} ms per round",
-                prompt.len(), prompt.len() - keep, t_prompt, r.tokens.len(), r.tokens.len() as f64 / r.seconds, r.drafted, r.accepted, 1e3 * r.seconds / steps.max(1) as f64
+                prompt.len(),
+                prompt.len() - keep,
+                t_prompt,
+                r.tokens.len(),
+                r.tokens.len() as f64 / r.seconds,
+                r.drafted,
+                r.accepted,
+                1e3 * r.seconds / steps.max(1) as f64
             );
             if !sampler.is_greedy() {
                 // FNV-1a over the tokens: two runs wrote the same reply if this is the same
@@ -561,13 +610,23 @@ pub fn converse(model_path: &str, files: &[&str], n_predict: usize, n_slots: usi
                 println!("   reply tokens: {hash:016x}");
             }
             if vram.is_some() {
-                println!("   {} slots per layer, {} MiB in device buffers, {} experts copied into the bank so far", fwd.slots(), crate::hip::allocated() >> 20, fwd.expert_uploads());
+                println!(
+                    "   {} slots per layer, {} MiB in device buffers, {} experts copied into the bank so far",
+                    fwd.slots(),
+                    crate::hip::allocated() >> 20,
+                    fwd.expert_uploads()
+                );
             }
             let spent = fwd.spent();
             let per = steps.max(1) as f64;
             println!(
                 "   per round: {}, outside device calls {:.2} ms, {:.1} reads from disk on page faults",
-                crate::hip::CALLS.iter().zip(spent).map(|(c, (t, n))| format!("{c} {:.2} ms in {:.0}", 1e3 * t / per, n as f64 / per)).collect::<Vec<_>>().join(", "),
+                crate::hip::CALLS
+                    .iter()
+                    .zip(spent)
+                    .map(|(c, (t, n))| format!("{c} {:.2} ms in {:.0}", 1e3 * t / per, n as f64 / per))
+                    .collect::<Vec<_>>()
+                    .join(", "),
                 1e3 * (r.seconds - spent.iter().map(|s| s.0).sum::<f64>()) / per,
                 (major_faults() - faults) as f64 / per
             );
@@ -580,7 +639,9 @@ pub fn converse(model_path: &str, files: &[&str], n_predict: usize, n_slots: usi
         }
         println!(
             "== {name}: {:.1} t/s, {:.2} tokens per step, {:.0}% of drafted tokens accepted",
-            conv_tokens as f64 / conv_seconds, conv_tokens as f64 / conv_steps.max(1) as f64, 100.0 * conv_accepted as f64 / conv_drafted.max(1) as f64
+            conv_tokens as f64 / conv_seconds,
+            conv_tokens as f64 / conv_steps.max(1) as f64,
+            100.0 * conv_accepted as f64 / conv_drafted.max(1) as f64
         );
         all_tokens += conv_tokens;
         all_seconds += conv_seconds;

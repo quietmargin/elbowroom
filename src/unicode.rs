@@ -73,12 +73,7 @@ pub fn encode(cpt: u32, out: &mut Vec<u8>) {
     } else if cpt < 0x10000 {
         out.extend_from_slice(&[0xE0 | (cpt >> 12) as u8, 0x80 | (cpt >> 6 & 0x3F) as u8, 0x80 | (cpt & 0x3F) as u8]);
     } else {
-        out.extend_from_slice(&[
-            0xF0 | (cpt >> 18) as u8,
-            0x80 | (cpt >> 12 & 0x3F) as u8,
-            0x80 | (cpt >> 6 & 0x3F) as u8,
-            0x80 | (cpt & 0x3F) as u8,
-        ]);
+        out.extend_from_slice(&[0xF0 | (cpt >> 18) as u8, 0x80 | (cpt >> 12 & 0x3F) as u8, 0x80 | (cpt >> 6 & 0x3F) as u8, 0x80 | (cpt & 0x3F) as u8]);
     }
 }
 
@@ -144,9 +139,7 @@ pub fn split_qwen35(cpts: &[u32]) -> Vec<usize> {
         }
 
         // [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
-        if !(cpt == '\r' as u32 || cpt == '\n' as u32 || is(f, NUMBER))
-            && (is(f, LETTER | ACCENT_MARK) || is(fl(pos + 1), LETTER | ACCENT_MARK))
-        {
+        if !(cpt == '\r' as u32 || cpt == '\n' as u32 || is(f, NUMBER)) && (is(f, LETTER | ACCENT_MARK) || is(fl(pos + 1), LETTER | ACCENT_MARK)) {
             pos += 1;
             while is(fl(pos), LETTER | ACCENT_MARK) {
                 pos += 1;

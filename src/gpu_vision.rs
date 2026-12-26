@@ -97,7 +97,16 @@ impl GpuVision {
         let blocks = v
             .blocks
             .iter()
-            .map(|b| Ok(Blk { ln1: ln(gpu, &b.ln1)?, qkv: lin(gpu, g, &b.qkv)?, out: lin(gpu, g, &b.out)?, ln2: ln(gpu, &b.ln2)?, up: lin(gpu, g, &b.up)?, down: lin(gpu, g, &b.down)? }))
+            .map(|b| {
+                Ok(Blk {
+                    ln1: ln(gpu, &b.ln1)?,
+                    qkv: lin(gpu, g, &b.qkv)?,
+                    out: lin(gpu, g, &b.out)?,
+                    ln2: ln(gpu, &b.ln2)?,
+                    up: lin(gpu, g, &b.up)?,
+                    down: lin(gpu, g, &b.down)?,
+                })
+            })
             .collect::<Result<Vec<_>, String>>()?;
         Ok(GpuVision {
             patch_w: gpu.upload(&patch_w)?,
@@ -123,7 +132,14 @@ impl GpuVision {
 
     /// Block `l` piece by piece, each piece from the host's values in `host` (the tensors `Vision::encode` taps
     /// for `n` patches at `order`). Returns each piece's name and its relative RMS error against the host's.
-    pub fn check_block(&self, gpu: &Gpu, v: &Vision, l: usize, order: &[(usize, usize)], host: &std::collections::HashMap<String, Vec<f32>>) -> Result<Vec<(String, f64)>, String> {
+    pub fn check_block(
+        &self,
+        gpu: &Gpu,
+        v: &Vision,
+        l: usize,
+        order: &[(usize, usize)],
+        host: &std::collections::HashMap<String, Vec<f32>>,
+    ) -> Result<Vec<(String, f64)>, String> {
         let (e, n, b) = (v.n_embd, order.len(), &self.blocks[l]);
         let get = |name: String| host.get(&name).ok_or(format!("{name} was not kept"));
         let mut found = Vec::new();

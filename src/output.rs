@@ -268,7 +268,10 @@ mod tests {
 
     #[test]
     fn reasoning_then_content() {
-        assert_eq!(run(true, &[], vec![b("\nThink"), b("ing. \n"), Tok::ThinkEnd, b("\n\nAn"), b("swer.\n")]), [Part::Reasoning("Thinking.".into()), Part::Content("Answer.".into())]);
+        assert_eq!(
+            run(true, &[], vec![b("\nThink"), b("ing. \n"), Tok::ThinkEnd, b("\n\nAn"), b("swer.\n")]),
+            [Part::Reasoning("Thinking.".into()), Part::Content("Answer.".into())]
+        );
         assert_eq!(run(false, &[], vec![b("Answer"), Tok::ThinkEnd, b(" on")]), [Part::Content("Answer</think> on".into())]);
         assert_eq!(run(true, &[], vec![b("cut off")]), [Part::Reasoning("cut off".into())]);
         assert_eq!(run(true, &[], vec![]), []);
@@ -283,12 +286,15 @@ mod tests {
             Tok::CallEnd, Tok::CallStart, b("\n<function=edit>\n</function>\n"), Tok::CallEnd,
         ]);
         let args = Json::parse(r#"{"path":"a b.txt","n":42,"f":3,"maybe":null,"list":[1,"two"],"other":{"k":true}}"#).unwrap();
-        assert_eq!(parts, [
-            Part::Reasoning("Edit.".into()),
-            Part::Content("I'll edit it.".into()),
-            Part::Call(ToolCall { id: None, name: "edit".into(), arguments: args.as_object().unwrap().to_vec() }),
-            Part::Call(ToolCall { id: None, name: "edit".into(), arguments: Vec::new() }),
-        ]);
+        assert_eq!(
+            parts,
+            [
+                Part::Reasoning("Edit.".into()),
+                Part::Content("I'll edit it.".into()),
+                Part::Call(ToolCall { id: None, name: "edit".into(), arguments: args.as_object().unwrap().to_vec() }),
+                Part::Call(ToolCall { id: None, name: "edit".into(), arguments: Vec::new() }),
+            ]
+        );
     }
 
     #[test]
@@ -300,16 +306,31 @@ mod tests {
         };
         assert_eq!(call("<function=edit><parameter=path>\n42\n</parameter></function>"), [("path".to_string(), Json::str("42"))]);
         assert_eq!(call("<function=edit><parameter=path>\n\n two\nlines \n\n</parameter></function>"), [("path".to_string(), Json::str("\n two\nlines \n"))]);
-        assert_eq!(call("<function=edit><parameter=path>\na </parameter> b\n</parameter>\n<parameter=n>\nx\n</parameter></function>"), [("path".to_string(), Json::str("a </parameter> b")), ("n".to_string(), Json::str("x"))]);
-        assert_eq!(call("<function=edit><parameter=maybe>\ntrue\n</parameter><parameter=n>\n1.5\n</parameter><parameter=x>\n\"q\"\n</parameter></function>"), [("maybe".to_string(), Json::str("true")), ("n".to_string(), Json::str("1.5")), ("x".to_string(), Json::str("\"q\""))]);
+        assert_eq!(
+            call("<function=edit><parameter=path>\na </parameter> b\n</parameter>\n<parameter=n>\nx\n</parameter></function>"),
+            [("path".to_string(), Json::str("a </parameter> b")), ("n".to_string(), Json::str("x"))]
+        );
+        assert_eq!(
+            call("<function=edit><parameter=maybe>\ntrue\n</parameter><parameter=n>\n1.5\n</parameter><parameter=x>\n\"q\"\n</parameter></function>"),
+            [("maybe".to_string(), Json::str("true")), ("n".to_string(), Json::str("1.5")), ("x".to_string(), Json::str("\"q\""))]
+        );
         assert_eq!(call("<function=other><parameter=path>\n42\n</parameter></function>"), [("path".to_string(), Json::Int(42))]);
     }
 
     #[test]
     fn what_is_no_call_stays_text() {
         let tools = tools();
-        assert_eq!(run(false, &tools, vec![b("a "), Tok::CallStart, b("not a call"), Tok::CallEnd, b(" b")]), [Part::Content("a <tool_call>not a call</tool_call> b".into())]);
-        assert_eq!(run(false, &tools, vec![Tok::CallStart, b("\n<function=edit>\n<parameter=path>\ncut")]), [Part::Content("<tool_call>\n<function=edit>\n<parameter=path>\ncut".into())]);
-        assert_eq!(run(false, &[], vec![b("x"), Tok::CallStart, b("<function=f></function>"), Tok::CallEnd]), [Part::Content("x<tool_call><function=f></function></tool_call>".into())]);
+        assert_eq!(
+            run(false, &tools, vec![b("a "), Tok::CallStart, b("not a call"), Tok::CallEnd, b(" b")]),
+            [Part::Content("a <tool_call>not a call</tool_call> b".into())]
+        );
+        assert_eq!(
+            run(false, &tools, vec![Tok::CallStart, b("\n<function=edit>\n<parameter=path>\ncut")]),
+            [Part::Content("<tool_call>\n<function=edit>\n<parameter=path>\ncut".into())]
+        );
+        assert_eq!(
+            run(false, &[], vec![b("x"), Tok::CallStart, b("<function=f></function>"), Tok::CallEnd]),
+            [Part::Content("x<tool_call><function=f></function></tool_call>".into())]
+        );
     }
 }

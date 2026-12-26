@@ -181,7 +181,11 @@ impl GpuAttn {
     /// The regrouped rows of the query (with its gate), key and value matrices in `qkv_w`.
     fn qkv_parts(&self, n: usize, q_rows: usize, kv_rows: usize) -> (DevBuf<u8>, DevBuf<u8>, DevBuf<u8>) {
         let per_row = n / 32 * 34;
-        (self.qkv_w.slice(0, q_rows * per_row), self.qkv_w.slice(q_rows * per_row, kv_rows * per_row), self.qkv_w.slice((q_rows + kv_rows) * per_row, kv_rows * per_row))
+        (
+            self.qkv_w.slice(0, q_rows * per_row),
+            self.qkv_w.slice(q_rows * per_row, kv_rows * per_row),
+            self.qkv_w.slice((q_rows + kv_rows) * per_row, kv_rows * per_row),
+        )
     }
 
     /// `cap`: tokens the caches hold now. `max_cap`: the most `set_cap` will be asked for.
@@ -293,7 +297,16 @@ impl GpuAttn {
     /// Launches the layer for `t` tokens, x is [t][n_embd], and returns its output [t][n_embd] and what the host
     /// learned per token. A token reads the rows of the tokens before it in the same call.
     /// `probe`: read the block scores back even when the selection does not need them.
-    pub fn run(&mut self, gpu: &Gpu, k: &AttnKernels, m: &Model, x: &DevBuf<f32>, pre: Option<&MixedQ>, t: usize, probe: bool) -> Result<(DevBuf<f32>, Vec<AttnRun>), String> {
+    pub fn run(
+        &mut self,
+        gpu: &Gpu,
+        k: &AttnKernels,
+        m: &Model,
+        x: &DevBuf<f32>,
+        pre: Option<&MixedQ>,
+        t: usize,
+        probe: bool,
+    ) -> Result<(DevBuf<f32>, Vec<AttnRun>), String> {
         let hp = &m.hp;
         let (n, d, nh, nkv, di) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv, hp.idx_dim);
         if self.n + t > self.cap {
@@ -309,7 +322,15 @@ impl GpuAttn {
                 (self.xq.slice(0, t * n), self.xd.slice(0, t * n / 32))
             }
         };
-        gpu.mvg_q8_0_parts(&self.qkv_w, n, &xq, &xd, &[(&self.q_full, nh * 2 * d, nh * 2 * d), (&self.k_proj, nkv * d, nkv * d), (&self.v, nkv * d, nkv * d)], t, n)?;
+        gpu.mvg_q8_0_parts(
+            &self.qkv_w,
+            n,
+            &xq,
+            &xd,
+            &[(&self.q_full, nh * 2 * d, nh * 2 * d), (&self.k_proj, nkv * d, nkv * d), (&self.v, nkv * d, nkv * d)],
+            t,
+            n,
+        )?;
 
         // indexer keys, and the key and value rows, of every token go to the caches before any attention reads them
         let pos0 = self.n;
@@ -343,7 +364,21 @@ impl GpuAttn {
             if pooled {
                 let first = pos + 1 - self.ratio;
                 gpu.mean_f16(&k.mean, &self.idx_raw, first * di, self.ratio, &self.mean)?;
-                gpu.norm_rope(&k.norm_rope, &self.mean, di, &self.idx_k_norm, 1, hp.rms_eps, first, hp.rope_dims, rope_step, &self.pool_new, 1, di, self.pos_at(first, 1)?.as_ref())?;
+                gpu.norm_rope(
+                    &k.norm_rope,
+                    &self.mean,
+                    di,
+                    &self.idx_k_norm,
+                    1,
+                    hp.rms_eps,
+                    first,
+                    hp.rope_dims,
+                    rope_step,
+                    &self.pool_new,
+                    1,
+                    di,
+                    self.pos_at(first, 1)?.as_ref(),
+                )?;
                 gpu.store_f16(&k.store, &self.pool_new, &self.pooled, (n_pools - 1) * di)?;
             }
             let all = all_of(pos);
@@ -412,7 +447,17 @@ impl GpuAttn {
     /// `run` for up to `w.cap` tokens with the wide kernels: the same values, nothing read back.
     /// `rows_only`: only leave the tokens' rows in the caches; there is no output then.
     #[allow(clippy::too_many_arguments)]
-    pub fn run_wide(&mut self, gpu: &Gpu, k: &AttnKernels, m: &Model, x: &DevBuf<f32>, pre: &MixedQ, t: usize, w: &AttnWide, rows_only: bool) -> Result<Option<DevBuf<f32>>, String> {
+    pub fn run_wide(
+        &mut self,
+        gpu: &Gpu,
+        k: &AttnKernels,
+        m: &Model,
+        x: &DevBuf<f32>,
+        pre: &MixedQ,
+        t: usize,
+        w: &AttnWide,
+        rows_only: bool,
+    ) -> Result<Option<DevBuf<f32>>, String> {
         let hp = &m.hp;
         let (n, d, nh, nkv, di) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv, hp.idx_dim);
         if self.n + t > self.cap {
@@ -442,7 +487,20 @@ impl GpuAttn {
         self.n += t;
         let (b0, b1) = (pos0 / ratio, (pos0 + t) / ratio);
         if b1 > b0 {
-            gpu.pool_w(&k.pool_w, &self.idx_raw, b0, b1 - b0, ratio, di, &self.idx_k_norm, hp.rms_eps, hp.rope_dims, rope_step, &self.pooled, self.pos.as_ref())?;
+            gpu.pool_w(
+                &k.pool_w,
+                &self.idx_raw,
+                b0,
+                b1 - b0,
+                ratio,
+                di,
+                &self.idx_k_norm,
+                hp.rms_eps,
+                hp.rope_dims,
+                rope_step,
+                &self.pooled,
+                self.pos.as_ref(),
+            )?;
         }
         if rows_only {
             return Ok(None);
@@ -461,12 +519,47 @@ impl GpuAttn {
             let per = (w.scores.len() / n_pools).clamp(1, t);
             for g in (0..t).step_by(per) {
                 let tg = per.min(t - g);
-                gpu.idx_lists_w(&k.idx_score_w, &k.idx_pick_w, &idx_q.slice(g * iw, tg * iw), &self.pooled, pos0 + g, tg, g, ratio, keep, hp.idx_heads, di, 1.0 / (di as f32).sqrt(), &w.scores, &w.lists, w.max_cells)?;
+                gpu.idx_lists_w(
+                    &k.idx_score_w,
+                    &k.idx_pick_w,
+                    &idx_q.slice(g * iw, tg * iw),
+                    &self.pooled,
+                    pos0 + g,
+                    tg,
+                    g,
+                    ratio,
+                    keep,
+                    hp.idx_heads,
+                    di,
+                    1.0 / (di as f32).sqrt(),
+                    &w.scores,
+                    &w.lists,
+                    w.max_cells,
+                )?;
             }
         }
         let most = (pos0..pos0 + t).map(cells_of).max().unwrap();
         let pregate = w.pregate.slice(0, t * qw);
-        gpu.attn_w([&k.scores_w, &k.softmax_w, &k.mix_w, &k.scores_q, &k.mix_8, &k.scores_mw], &q, &self.kc, &self.vc, &w.lists, w.max_cells, pos0, t, ratio, keep, most, nh, nkv, d, 1.0 / (d as f32).sqrt(), &w.p, nh * w.max_cells, &pregate)?;
+        gpu.attn_w(
+            [&k.scores_w, &k.softmax_w, &k.mix_w, &k.scores_q, &k.mix_8, &k.scores_mw],
+            &q,
+            &self.kc,
+            &self.vc,
+            &w.lists,
+            w.max_cells,
+            pos0,
+            t,
+            ratio,
+            keep,
+            most,
+            nh,
+            nkv,
+            d,
+            1.0 / (d as f32).sqrt(),
+            &w.p,
+            nh * w.max_cells,
+            &pregate,
+        )?;
         gpu.attn_gate(&k.gate, &pregate, &w.q_full.slice(0, t * 2 * qw), d, &w.gated.slice(0, t * qw), &w.gq, &w.gd)?;
         gpu.mvg_q8_0(&self.out_w, qw, n, &w.gq, &w.gd, &w.out, 1.0, 0, t, qw, n)?;
         Ok(Some(w.out.slice(0, t * n)))

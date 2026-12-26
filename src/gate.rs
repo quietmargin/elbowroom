@@ -188,12 +188,7 @@ pub fn gate(model_path: &str, base_path: &str, other: Option<&str>, on_gpu: bool
             }
         }
         let n = kls.len() - kl0;
-        println!(
-            "chunk {}: mean KL {:.4}, same top token {:.1}%",
-            c + 1,
-            kls[kl0..].iter().sum::<f64>() / n as f64,
-            100.0 * (same - same0) as f64 / n as f64
-        );
+        println!("chunk {}: mean KL {:.4}, same top token {:.1}%", c + 1, kls[kl0..].iter().sum::<f64>() / n as f64, 100.0 * (same - same0) as f64 / n as f64);
     }
 
     let n = kls.len() as f64;
@@ -255,7 +250,14 @@ pub fn bench(model_path: &str, tokens_path: &str, n: usize, n_slots: usize, per_
             })
             .collect();
         println!("  ms per step: {}, the host's own work {:.2}", split.join(", "), 1e3 * (s - known) / steps);
-        println!("{} tokens {name}: {:.1} tokens/s, {:.2} ms per token, {ups:.1} experts copied ({:.1} first into pinned memory) and {} kernel launches per token", part.len(), part.len() as f64 / s, 1e3 * s / part.len() as f64, (fwd.expert_pins() - p0) as f64 / part.len() as f64, (fwd.launches() - l0) / part.len() as u64);
+        println!(
+            "{} tokens {name}: {:.1} tokens/s, {:.2} ms per token, {ups:.1} experts copied ({:.1} first into pinned memory) and {} kernel launches per token",
+            part.len(),
+            part.len() as f64 / s,
+            1e3 * s / part.len() as f64,
+            (fwd.expert_pins() - p0) as f64 / part.len() as f64,
+            (fwd.launches() - l0) / part.len() as u64
+        );
     }
     fwd.print_profile();
     if pin {
@@ -274,7 +276,16 @@ pub fn bench(model_path: &str, tokens_path: &str, n: usize, n_slots: usize, per_
 /// state, the drafts and the logits of the tokens after): in one go; in two parts split at `at`; and from a copy
 /// kept at `at`, after the pass went on past it twice, once with the right tokens and once with others.
 #[allow(clippy::too_many_arguments)]
-pub fn check_copies(model_path: &str, tokens_path: &str, n: usize, at: usize, n_slots: usize, pin: bool, draft: usize, vram: Option<usize>) -> Result<(), String> {
+pub fn check_copies(
+    model_path: &str,
+    tokens_path: &str,
+    n: usize,
+    at: usize,
+    n_slots: usize,
+    pin: bool,
+    draft: usize,
+    vram: Option<usize>,
+) -> Result<(), String> {
     const AFTER: usize = 8;
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
@@ -348,13 +359,28 @@ pub fn check_copies(model_path: &str, tokens_path: &str, n: usize, at: usize, n_
             println!("{what}: the same bits as in one go in all {} parts, {values} values", run.len());
         }
     }
-    if failed > 0 { Err("not the same bits".into()) } else { Ok(()) }
+    if failed > 0 {
+        Err("not the same bits".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// Reads the first `n` tokens of a token id file with steps of `T_MAX` tokens and again with wide steps of `wide`
 /// tokens, and checks that both leave the same bits behind: the state, the drafts and the logits of the tokens after.
 #[allow(clippy::too_many_arguments)]
-pub fn check_wide(model_path: &str, tokens_path: &str, n: usize, wide: usize, n_slots: usize, pin: bool, draft: usize, scratch: usize, long: usize, vram: Option<usize>) -> Result<(), String> {
+pub fn check_wide(
+    model_path: &str,
+    tokens_path: &str,
+    n: usize,
+    wide: usize,
+    n_slots: usize,
+    pin: bool,
+    draft: usize,
+    scratch: usize,
+    long: usize,
+    vram: Option<usize>,
+) -> Result<(), String> {
     const AFTER: usize = 8;
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;

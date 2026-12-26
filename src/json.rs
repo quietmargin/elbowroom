@@ -388,7 +388,10 @@ mod tests {
         let v = Json::parse(" {\"b\": [1, -2.5, 1e3, true, false, null], \"a\": {\"x\": \"y\"}, \"e\": [], \"o\": {} } ").unwrap();
         let o = v.as_object().unwrap();
         assert_eq!(o.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["b", "a", "e", "o"]);
-        assert_eq!(v.get("b").unwrap().as_array().unwrap(), [Json::Int(1), Json::Float(-2.5), Json::Float(1000.0), Json::Bool(true), Json::Bool(false), Json::Null]);
+        assert_eq!(
+            v.get("b").unwrap().as_array().unwrap(),
+            [Json::Int(1), Json::Float(-2.5), Json::Float(1000.0), Json::Bool(true), Json::Bool(false), Json::Null]
+        );
         assert_eq!(v.get("a").unwrap().get("x").unwrap().as_str(), Some("y"));
         assert_eq!(v.get("missing"), None);
         assert_eq!(Json::parse("0").unwrap(), Json::Int(0));
@@ -407,7 +410,37 @@ mod tests {
 
     #[test]
     fn refuses_what_is_not_json() {
-        for bad in ["", " ", "nul", "truex", "[1,]", "[1 2]", "{\"a\"}", "{\"a\":1,}", "{a:1}", "01", "1.", ".5", "-", "1e", "+1", "\"abc", "\"a\nb\"", "\"\\x\"", "\"\\u12\"", "\"\\ud83d\"", "\"\\ud83dx\"", "\"\\udc4b\"", "\"\\ud83d\\u0041\"", "1 2", "[", "{", "{\"a\":", "'a'", "NaN"] {
+        for bad in [
+            "",
+            " ",
+            "nul",
+            "truex",
+            "[1,]",
+            "[1 2]",
+            "{\"a\"}",
+            "{\"a\":1,}",
+            "{a:1}",
+            "01",
+            "1.",
+            ".5",
+            "-",
+            "1e",
+            "+1",
+            "\"abc",
+            "\"a\nb\"",
+            "\"\\x\"",
+            "\"\\u12\"",
+            "\"\\ud83d\"",
+            "\"\\ud83dx\"",
+            "\"\\udc4b\"",
+            "\"\\ud83d\\u0041\"",
+            "1 2",
+            "[",
+            "{",
+            "{\"a\":",
+            "'a'",
+            "NaN",
+        ] {
             assert!(Json::parse(bad).is_err(), "{bad:?} was read");
         }
         let deep = "[".repeat(MAX_DEPTH + 2) + &"]".repeat(MAX_DEPTH + 2);

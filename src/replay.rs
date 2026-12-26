@@ -214,7 +214,12 @@ pub fn run(log: &str, skip: usize) -> Result<(), String> {
     for (name, v) in [("list at a step's start", Victim::StepList), ("ClassLRU at every miss", Victim::ClassLru), ("least used", Victim::LeastUsed)] {
         for admit in [None, Some(0.0), Some(0.5), Some(1.0), Some(2.0)] {
             if v != Victim::StepList || admit.is_some() {
-                rules.push((format!("{name}, {}", admit.map_or("every miss admitted".into(), |m| format!("admitted at the victim's count + {m}"))), v, admit, 1.0));
+                rules.push((
+                    format!("{name}, {}", admit.map_or("every miss admitted".into(), |m| format!("admitted at the victim's count + {m}"))),
+                    v,
+                    admit,
+                    1.0,
+                ));
             }
         }
     }
@@ -222,7 +227,23 @@ pub fn run(log: &str, skip: usize) -> Result<(), String> {
         rules.push((format!("the engine's rule with {scale} times the slots"), Victim::StepList, None, scale));
     }
     for (name, victim, admit, slots_scale) in rules {
-        let mut sim = Sim { victim, admit, slots_scale, key_tab: Vec::new(), slot_tab: Vec::new(), class_of: Vec::new(), stamp: Vec::new(), seq: 0, crf: Vec::new(), last_use: Vec::new(), clock: Vec::new(), list: Vec::new(), cursor: 0, copies: 0, refused: 0 };
+        let mut sim = Sim {
+            victim,
+            admit,
+            slots_scale,
+            key_tab: Vec::new(),
+            slot_tab: Vec::new(),
+            class_of: Vec::new(),
+            stamp: Vec::new(),
+            seq: 0,
+            crf: Vec::new(),
+            last_use: Vec::new(),
+            clock: Vec::new(),
+            list: Vec::new(),
+            cursor: 0,
+            copies: 0,
+            refused: 0,
+        };
         let (mut steps, mut tokens, mut chosen, mut logged, mut base, mut slots) = (0usize, 0usize, 0usize, 0usize, (0usize, 0usize), 0usize);
         for line in text.lines() {
             let mut it = line.split(' ');

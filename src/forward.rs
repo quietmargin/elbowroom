@@ -7,24 +7,24 @@
 //! picks the attention cells once a sequence is past the cell limit, and downloads the logits when asked.
 
 use crate::attn::{self, AttnState};
+use crate::bank::ExpertBank;
 use crate::engram::{self, EngramState};
 use crate::ffn;
 use crate::gdn::{self, GdnState};
+use crate::gguf::Gguf;
 use crate::gpu_attn::{AttnKernels, AttnWide, GpuAttn};
 use crate::gpu_engram::{EngramKernels, GpuEngram};
 use crate::gpu_ffn::{FfnKernels, FfnWide, GpuFfn};
 use crate::gpu_gdn::{GdnKernels, GdnWide, GpuGdn};
-use crate::gguf::Gguf;
 use crate::gpu_hc::{GpuHc, ROW};
 use crate::gpu_vision::GpuVision;
-use crate::vision::Vision;
-use crate::bank::ExpertBank;
-use crate::hip::{DevBuf, Gpu, LayerOut, T_MAX, WIDE_MAX};
-use std::cell::RefCell;
-use std::rc::Rc;
 use crate::hc;
+use crate::hip::{DevBuf, Gpu, LayerOut, T_MAX, WIDE_MAX};
 use crate::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Model};
 use crate::quant::matvec_q8_0;
+use crate::vision::Vision;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 /// What one token produced.
 pub struct Step {
@@ -74,11 +74,7 @@ impl<'a> HostForward<'a> {
             layers.push(HostLayer {
                 hc_attn: m.hc(&format!("blk.{il}.hc_attn"))?,
                 hc_ffn: m.hc(&format!("blk.{il}.hc_ffn"))?,
-                mixer: if hp.recurrent[il] {
-                    HostMixer::Gdn(m.gdn(il)?, GdnState::new(hp))
-                } else {
-                    HostMixer::Attn(m.attn(il)?, AttnState::new(hp, il))
-                },
+                mixer: if hp.recurrent[il] { HostMixer::Gdn(m.gdn(il)?, GdnState::new(hp)) } else { HostMixer::Attn(m.attn(il)?, AttnState::new(hp, il)) },
                 ffn: m.ffn(il)?,
             });
         }
@@ -157,7 +153,16 @@ impl GpuMtp<'_> {
     /// `full`: also the experts, and the mix for the head; without them the call only leaves the tokens' rows in
     /// the attention caches.
     #[allow(clippy::too_many_arguments)]
-    fn block(&mut self, hc: &mut GpuHc, k_attn: &AttnKernels, k_ffn: &FfnKernels, m: &Model, tokens: &[u32], hs: &[DevBuf<f32>], full: bool) -> Result<(), String> {
+    fn block(
+        &mut self,
+        hc: &mut GpuHc,
+        k_attn: &AttnKernels,
+        k_ffn: &FfnKernels,
+        m: &Model,
+        tokens: &[u32],
+        hs: &[DevBuf<f32>],
+        full: bool,
+    ) -> Result<(), String> {
         let (il, t) = (m.hp.n_layer, tokens.len());
         hc.mtp_input_dev(tokens, hs, &self.res)?;
         hc.mix_dev(&format!("blk.{il}.hc_attn"), &self.res, t)?;
@@ -301,7 +306,14 @@ impl<'a> GpuForward<'a> {
         let mut mixers = Vec::with_capacity(hp.n_layer);
         let mut ffn = Vec::with_capacity(hp.n_layer);
         let (gate_bytes, down_bytes) = m.expert_bytes(false);
-        let bank = Rc::new(RefCell::new(ExpertBank::new(gpu, 2 * gate_bytes + down_bytes, n_slots * hp.n_layer, hp.n_expert, if pin { hp.n_layer } else { 0 }, budget.map(|_| hp.n_layer))?));
+        let bank = Rc::new(RefCell::new(ExpertBank::new(
+            gpu,
+            2 * gate_bytes + down_bytes,
+            n_slots * hp.n_layer,
+            hp.n_expert,
+            if pin { hp.n_layer } else { 0 },
+            budget.map(|_| hp.n_layer),
+        )?));
         for il in 0..hp.n_layer {
             mixers.push(if hp.recurrent[il] { GpuMixer::Gdn(GpuGdn::new(gpu, m, il)?) } else { GpuMixer::Attn(GpuAttn::new(gpu, m, il, cap, n_ctx)?) });
             ffn.push(GpuFfn::with_bank(gpu, m, il, bank.clone())?);
@@ -310,7 +322,11 @@ impl<'a> GpuForward<'a> {
             let layers: Vec<_> = ffn.iter().map(|f| f.weights()).collect();
             // held twice, the experts would push the engram table and other programs out of memory
             let keep = std::env::var_os("ELBOW_KEEP_FILE").is_some();
-            bank.borrow_mut().pin_all(&layers, gate_bytes, down_bytes, |part| if !keep { m.g.release(part) })?;
+            bank.borrow_mut().pin_all(&layers, gate_bytes, down_bytes, |part| {
+                if !keep {
+                    m.g.release(part)
+                }
+            })?;
             bank.borrow_mut().plan_on_device(gpu)?;
         }
         let wide = T_MAX * hp.hc * hp.n_embd;
@@ -427,11 +443,7 @@ impl<'a> GpuForward<'a> {
         self.hc.set_rows(Some(dev));
         (self.image_nx, self.image_p0) = (nx, (self.n - self.shift) as u32);
         let ids: Vec<u32> = (0..n as u32).map(|i| ROW | i).collect();
-        let done = if steps {
-            ids.chunks(T_MAX).try_for_each(|c| self.step_batch(c, false).map(|_| ()))
-        } else {
-            self.read(&ids)
-        };
+        let done = if steps { ids.chunks(T_MAX).try_for_each(|c| self.step_batch(c, false).map(|_| ())) } else { self.read(&ids) };
         // the kernels launched so far read the rows
         self.hc.gpu().sync()?;
         self.hc.set_rows(None);
@@ -496,7 +508,13 @@ impl<'a> GpuForward<'a> {
     /// `work` is the device memory `f` takes at most besides the weights. With elastic memory the expert bank
     /// gives up slots first until both fit, and gets back what fits after; an expert that lost its slot is
     /// fetched again when it is chosen. Returns also the seconds to make room, to load, in `f`, and to give back.
-    pub fn with_vision<R>(&mut self, file: &Gguf, v: &Vision, work: usize, f: impl FnOnce(&Gpu, &GpuVision) -> Result<R, String>) -> Result<(R, [f64; 4]), String> {
+    pub fn with_vision<R>(
+        &mut self,
+        file: &Gguf,
+        v: &Vision,
+        work: usize,
+        f: impl FnOnce(&Gpu, &GpuVision) -> Result<R, String>,
+    ) -> Result<(R, [f64; 4]), String> {
         let need = GpuVision::weight_bytes(file, v)? + work;
         let mut at = [std::time::Instant::now(); 5];
         let gpu = self.hc.gpu();
@@ -729,7 +747,8 @@ impl<'a> GpuForward<'a> {
                 self.hc.combine_mix_dev(res, &LayerOut::Sum(out), &format!("blk.{il}.hc_ffn"), t)?;
             }
             GpuMixer::Attn(l) => {
-                let out = l.run_wide(self.hc.gpu(), &self.k_attn, m, &self.hc.mixed(t), &self.hc.mixed_q(t), t, self.attn_wide.as_ref().unwrap(), false)?.unwrap();
+                let out =
+                    l.run_wide(self.hc.gpu(), &self.k_attn, m, &self.hc.mixed(t), &self.hc.mixed_q(t), t, self.attn_wide.as_ref().unwrap(), false)?.unwrap();
                 self.hc.combine_mix_dev(res, &LayerOut::Sum(out), &format!("blk.{il}.hc_ffn"), t)?;
             }
         }
@@ -1080,7 +1099,8 @@ impl<'a> GpuForward<'a> {
 
     /// The buffers of `Kept::state`, in its order.
     fn carried(&self) -> Vec<&DevBuf<f32>> {
-        let mut bufs: Vec<&DevBuf<f32>> = self.mixers.iter().filter_map(|l| if let GpuMixer::Gdn(l) = l { Some(l.carried()) } else { None }).flatten().collect();
+        let mut bufs: Vec<&DevBuf<f32>> =
+            self.mixers.iter().filter_map(|l| if let GpuMixer::Gdn(l) = l { Some(l.carried()) } else { None }).flatten().collect();
         bufs.push(self.engram.state());
         bufs
     }

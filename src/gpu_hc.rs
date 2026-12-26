@@ -199,7 +199,13 @@ impl<'a> GpuHc<'a> {
             if tokens.iter().enumerate().any(|(i, t)| *t != ROW | (first + i) as u32) || (first + tokens.len()) * hp.n_embd > rows.len() {
                 return Err("embedding: rows of an image out of order or out of range".into());
             }
-            return self.gpu.embd_rows(&self.k_embd_rows, &rows.slice(first * hp.n_embd, tokens.len() * hp.n_embd), hp.n_embd, hp.hc, &res.slice(0, tokens.len() * wide));
+            return self.gpu.embd_rows(
+                &self.k_embd_rows,
+                &rows.slice(first * hp.n_embd, tokens.len() * hp.n_embd),
+                hp.n_embd,
+                hp.hc,
+                &res.slice(0, tokens.len() * wide),
+            );
         }
         if self.tok_embd.is_none() {
             self.tok_embd = Some(self.gpu.upload(self.m.tok_embd()?.data)?);
@@ -273,7 +279,12 @@ impl<'a> GpuHc<'a> {
     fn load(&mut self, prefix: &str) -> Result<(), String> {
         if !self.hc.contains_key(prefix) {
             let w = self.m.hc(prefix)?;
-            let dev = DevHc { norm: self.gpu.upload(&w.norm)?, down: self.gpu.upload(&crate::hip::regroup_q8_0_mat(w.down.data, w.down.n_in))?, n_down: w.down.n_out, up: self.gpu.upload(&crate::hip::regroup_q8_0_mat(w.up.data, w.up.n_in))? };
+            let dev = DevHc {
+                norm: self.gpu.upload(&w.norm)?,
+                down: self.gpu.upload(&crate::hip::regroup_q8_0_mat(w.down.data, w.down.n_in))?,
+                n_down: w.down.n_out,
+                up: self.gpu.upload(&crate::hip::regroup_q8_0_mat(w.up.data, w.up.n_in))?,
+            };
             self.hc.insert(prefix.to_string(), dev);
         }
         Ok(())
@@ -288,7 +299,20 @@ impl<'a> GpuHc<'a> {
         let w = &self.hc[prefix];
         // the scatter weights of the mix before; the products below write over them after this launch
         let inject = self.lo.slice(hp.hc_rank, self.lo.len() - hp.hc_rank);
-        self.gpu.hc_combine_norm(&self.k_combine_norm, &res.slice(0, t * wide), block_out, &inject, n, hp.hc, self.lo_stride, &w.norm, hp.rms_eps, &self.xn.slice(0, t * wide), &self.xq, &self.xd)?;
+        self.gpu.hc_combine_norm(
+            &self.k_combine_norm,
+            &res.slice(0, t * wide),
+            block_out,
+            &inject,
+            n,
+            hp.hc,
+            self.lo_stride,
+            &w.norm,
+            hp.rms_eps,
+            &self.xn.slice(0, t * wide),
+            &self.xq,
+            &self.xd,
+        )?;
         self.mix_after_norm(prefix, t)
     }
 

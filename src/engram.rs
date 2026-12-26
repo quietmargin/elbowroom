@@ -95,7 +95,13 @@ pub fn step(hp: &Hparams, w: &EngramWeights, st: &mut EngramState, token: u32, r
         .zip(query.chunks_exact(n))
         .map(|(k, q)| {
             let s = (k.iter().zip(q).map(|(a, b)| (a * b) as f64).sum::<f64>() as f32) * (1.0 / (n as f32).sqrt());
-            let signed = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 } * s.abs().max(1e-6).sqrt();
+            let signed = if s > 0.0 {
+                1.0
+            } else if s < 0.0 {
+                -1.0
+            } else {
+                0.0
+            } * s.abs().max(1e-6).sqrt();
             1.0 / (1.0 + (-signed).exp())
         })
         .collect();

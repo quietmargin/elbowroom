@@ -50,7 +50,14 @@ impl Prep {
         if patch == 0 || merge != 2 {
             return Err(format!("patch size {patch} and merge size {merge}: the merge size must be 2"));
         }
-        Ok(Prep::new(patch, merge, int("clip.vision.image_min_pixels"), int("clip.vision.image_max_pixels"), three("clip.vision.image_mean")?, three("clip.vision.image_std")?))
+        Ok(Prep::new(
+            patch,
+            merge,
+            int("clip.vision.image_min_pixels"),
+            int("clip.vision.image_max_pixels"),
+            three("clip.vision.image_mean")?,
+            three("clip.vision.image_std")?,
+        ))
     }
 
     /// The size an image of `w` by `h` is resized to: both edges multiples of patch * merge, the ratio kept as

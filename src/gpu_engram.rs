@@ -131,7 +131,15 @@ impl<'a> GpuEngram<'a> {
     /// Launches the lookup for the tokens: reads their streams in `res` ([tokens][hc][n_embd]), writes the new ones
     /// to `res_out`. The host hashes the tokens and uploads the table rows; nothing is read back.
     /// Returns the rows and their values, token after token.
-    pub fn run(&mut self, gpu: &Gpu, k: &EngramKernels, m: &Model, tokens: &[u32], res: &DevBuf<f32>, res_out: &DevBuf<f32>) -> Result<(Vec<u64>, Vec<f32>), String> {
+    pub fn run(
+        &mut self,
+        gpu: &Gpu,
+        k: &EngramKernels,
+        m: &Model,
+        tokens: &[u32],
+        res: &DevBuf<f32>,
+        res_out: &DevBuf<f32>,
+    ) -> Result<(Vec<u64>, Vec<f32>), String> {
         let hp = &m.hp;
         let (n, wide) = (hp.n_embd, hp.n_embd * hp.hc);
         let mut all_rows = Vec::new();
@@ -161,7 +169,19 @@ impl<'a> GpuEngram<'a> {
             gpu.ple_gate_w(&k.gate_w, &key_n, &query, &value_p, n, hp.hc, &gated)?;
             // key_p is free again
             gpu.hc_norm(&k.norm, &gated, &self.norm_conv, n, hp.rms_eps, &key_p, None)?;
-            gpu.ple_conv_w(&k.conv_w, self.hist.cur(), self.hist.next(), &key_p, &self.conv, hp.ple_conv, hp.ple_ngram, &res, &gated, &res_out.slice(0, t * wide), t)?;
+            gpu.ple_conv_w(
+                &k.conv_w,
+                self.hist.cur(),
+                self.hist.next(),
+                &key_p,
+                &self.conv,
+                hp.ple_conv,
+                hp.ple_ngram,
+                &res,
+                &gated,
+                &res_out.slice(0, t * wide),
+                t,
+            )?;
             self.hist.advance();
             return Ok((all_rows, emb));
         }
@@ -175,8 +195,17 @@ impl<'a> GpuEngram<'a> {
             gpu.ple_gate(&k.gate, &self.key_n, &self.query, &self.value_p, &self.gate, &self.gated)?;
             gpu.hc_norm(&k.norm, &self.gated, &self.norm_conv, n, hp.rms_eps, &self.normalized, None)?;
             gpu.ple_conv(
-                &k.conv, self.hist.cur(), self.hist.next(), &self.normalized, &self.conv, hp.ple_conv, hp.ple_ngram, &res, &self.gated,
-                &self.conv_out, &res_out.slice(i * wide, wide),
+                &k.conv,
+                self.hist.cur(),
+                self.hist.next(),
+                &self.normalized,
+                &self.conv,
+                hp.ple_conv,
+                hp.ple_ngram,
+                &res,
+                &self.gated,
+                &self.conv_out,
+                &res_out.slice(i * wide, wide),
             )?;
             self.hist.advance();
         }

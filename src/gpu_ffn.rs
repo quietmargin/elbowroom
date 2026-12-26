@@ -2,11 +2,11 @@
 //! The routed experts are far too many to keep on the card, so the chosen ones are copied into a bank of
 //! slots on first use, see `bank.rs`. The host reads the router's choice back to do that, as llama.cpp does today.
 
+use crate::bank::ExpertBank;
 use crate::ffn::FfnOut;
 use crate::gpu_hc::MixedQ;
 use crate::hip::{mvw_q6_name, DevBuf, Gpu, Kernel, LayerOut, Shared, MVS_MIN, T_MAX};
 use crate::model::{FfnWeights, Model};
-use crate::bank::ExpertBank;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -324,7 +324,8 @@ impl<'a> GpuFfn<'a> {
                 return Err("the layer ran again before its plan was settled".into());
             }
             self.plan_log.write(&vec![-1; 1 + 2 * sel]);
-            split = bank.launch_plan(gpu, self.il, &ids, sel, &self.slots.dev().slice(0, sel), &self.uniq.dev().slice(0, sel * 5), &self.plan_log.dev(), beside)?;
+            split =
+                bank.launch_plan(gpu, self.il, &ids, sel, &self.slots.dev().slice(0, sel), &self.uniq.dev().slice(0, sel * 5), &self.plan_log.dev(), beside)?;
             self.planned = t;
             (Vec::new(), self.uniq.dev().slice(0, sel * 5))
         } else {
@@ -612,7 +613,10 @@ fn describe_router_failure(il: usize, chosen: &[i32], top: usize, ne: usize, log
     };
     format!(
         "the router chose expert {} (layer {il}, token {} of the step's {t}, {tokens} token(s) with such a choice; {}; {})",
-        chosen.get(at).map_or(0, |&e| e as u32), at / top, count("router logits", logits, ne), count("layer input", x, x.map_or(1, |x| x.len() / t.max(1)))
+        chosen.get(at).map_or(0, |&e| e as u32),
+        at / top,
+        count("router logits", logits, ne),
+        count("layer input", x, x.map_or(1, |x| x.len() / t.max(1)))
     )
 }
 

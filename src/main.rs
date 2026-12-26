@@ -29,6 +29,7 @@ mod server;
 mod template;
 mod tokenizer;
 mod unicode;
+#[rustfmt::skip] // generated
 mod unicode_data;
 mod vision;
 
@@ -236,17 +237,51 @@ fn main() -> ExitCode {
         ["check-ffn", model, dump] => check::check_ffn(model, dump, flag("--gpu")),
         ["check-attn", model, dump] => check::check_attn(model, dump, flag("--gpu")),
         ["check-engram", model, dump] => check::check_engram(model, dump, flag("--gpu")),
-        ["check-vision", mmproj, image, dumps @ ..] if flag("--gpu") => check::check_vision_gpu(mmproj, image, &dumps.iter().map(|d| d.to_string()).collect::<Vec<_>>()),
+        ["check-vision", mmproj, image, dumps @ ..] if flag("--gpu") => {
+            check::check_vision_gpu(mmproj, image, &dumps.iter().map(|d| d.to_string()).collect::<Vec<_>>())
+        }
         ["check-vision", mmproj, image, dump] => {
-            let rounding = if flag("--llama-cpu-rounding") { vision::Rounding::LlamaCpu } else if flag("--exact") { vision::Rounding::None } else { vision::Rounding::Matrix };
+            let rounding = if flag("--llama-cpu-rounding") {
+                vision::Rounding::LlamaCpu
+            } else if flag("--exact") {
+                vision::Rounding::None
+            } else {
+                vision::Rounding::Matrix
+            };
             check::check_vision(mmproj, image, dump, rounding, flag("--from-dump"))
-        },
+        }
         ["check-pick"] => check::check_pick(),
         ["check-template", cases, dir] => template::check(cases, dir, None),
-        ["check-template", cases, dir, model] => gguf::Gguf::open(Path::new(model)).and_then(|g| tokenizer::Tokenizer::from_gguf(&g)).and_then(|tok| template::check(cases, dir, Some(&tok))),
-        ["check-repeat", model, mmproj, tokens, images @ ..] => check::check_repeat(model, mmproj, tokens, &images.iter().map(|d| d.to_string()).collect::<Vec<_>>(), value("--vram").unwrap_or(12000), flag("--pin"), value("--n").unwrap_or(30000), value("--reps").unwrap_or(10), value("--draft").unwrap_or(0), value("--draft-vocab").unwrap_or(0), value("--reply").unwrap_or(0), value("--ctx").unwrap_or(0)),
-        ["check-ondemand", model, mmproj, prompt, images @ ..] if !images.is_empty() => check::check_ondemand(model, mmproj, prompt, &images.iter().map(|d| d.to_string()).collect::<Vec<_>>(), value("--vram").unwrap_or(12000), flag("--pin"), value("--n").unwrap_or(64), flag("--alone")),
-        ["check-exact", model, dump] => check::check_exact(model, dump, args.iter().find_map(|a| a.strip_prefix("--batch=")), flag("--llama-rounding"), flag("--gpu")),
+        ["check-template", cases, dir, model] => {
+            gguf::Gguf::open(Path::new(model)).and_then(|g| tokenizer::Tokenizer::from_gguf(&g)).and_then(|tok| template::check(cases, dir, Some(&tok)))
+        }
+        ["check-repeat", model, mmproj, tokens, images @ ..] => check::check_repeat(
+            model,
+            mmproj,
+            tokens,
+            &images.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
+            value("--vram").unwrap_or(12000),
+            flag("--pin"),
+            value("--n").unwrap_or(30000),
+            value("--reps").unwrap_or(10),
+            value("--draft").unwrap_or(0),
+            value("--draft-vocab").unwrap_or(0),
+            value("--reply").unwrap_or(0),
+            value("--ctx").unwrap_or(0),
+        ),
+        ["check-ondemand", model, mmproj, prompt, images @ ..] if !images.is_empty() => check::check_ondemand(
+            model,
+            mmproj,
+            prompt,
+            &images.iter().map(|d| d.to_string()).collect::<Vec<_>>(),
+            value("--vram").unwrap_or(12000),
+            flag("--pin"),
+            value("--n").unwrap_or(64),
+            flag("--alone"),
+        ),
+        ["check-exact", model, dump] => {
+            check::check_exact(model, dump, args.iter().find_map(|a| a.strip_prefix("--batch=")), flag("--llama-rounding"), flag("--gpu"))
+        }
         ["check-image", model, dump] if flag("--attn") => check::check_image_attn(model, dump),
         ["check-image", model, dump] if flag("--engram") => check::check_image_engram(model, dump),
         ["check-image", model, dump] => check::check_image(model, dump, flag("--gpu"), None),
@@ -257,30 +292,76 @@ fn main() -> ExitCode {
         ["check-forward", model, dump] => check::check_forward(model, dump, flag("--gpu")),
         ["gate", model, base] => gate::gate(model, base, None, flag("--gpu"), value("--slots").unwrap_or(32), value("--chunks")),
         ["gate", model, base, other] => gate::gate(model, base, Some(other), flag("--gpu"), value("--slots").unwrap_or(32), value("--chunks")),
-        ["check-wide", model, tokens] => gate::check_wide(model, tokens, value("--n").unwrap_or(1024), value("--wide").unwrap_or(hip::WIDE_MAX), value("--slots").unwrap_or(32), flag("--pin"), value("--draft").unwrap_or(0), value("--scratch").unwrap_or(128), value("--layerwise").unwrap_or(0), value("--vram")),
-        ["check-copies", model, tokens] => gate::check_copies(model, tokens, value("--n").unwrap_or(4096), value("--at").unwrap_or(1500), value("--slots").unwrap_or(32), flag("--pin"), value("--draft").unwrap_or(0), value("--vram")),
-        ["bench", model, tokens] => gate::bench(model, tokens, value("--n").unwrap_or(512), value("--slots").unwrap_or(32), value("--t").unwrap_or(1), flag("--pin")),
-        ["serve", model] => server::serve(model, &server::ServeOpts {
-            port: value("--port").unwrap_or(9931) as u16,
-            name: args.iter().find_map(|a| a.strip_prefix("--name=")).unwrap_or("qwen4-a3b").to_string(),
-            n_slots: value("--slots").unwrap_or(32),
-            draft: value("--draft").unwrap_or(0),
-            pin: flag("--pin"),
-            n_ctx: value("--ctx").unwrap_or(16384),
-            vram: value("--vram"),
-            draft_vocab: value("--draft-vocab").unwrap_or(0),
-            sample: sample.clone(),
-            mmproj: args.iter().find_map(|a| a.strip_prefix("--mmproj=")).map(str::to_string),
-            copies: value("--copies").unwrap_or(16),
-            read: value("--read").unwrap_or(forward::LONG_MAX),
-            effort: args.iter().find_map(|a| a.strip_prefix("--reasoning-effort=")).unwrap_or("high").to_string(),
-            budget_message: args.iter().find_map(|a| a.strip_prefix("--reasoning-budget-message=")).unwrap_or("").to_string(),
-            warm_up: !flag("--no-warm-up"),
-        }),
-        ["converse", model, files @ ..] if !files.is_empty() => generate::converse(model, files, value("--n").unwrap_or(700), value("--slots").unwrap_or(32), value("--draft").unwrap_or(0), flag("--pin"), value("--ctx").unwrap_or(16384), value("--vram"), value("--draft-vocab").unwrap_or(0), &sample),
+        ["check-wide", model, tokens] => gate::check_wide(
+            model,
+            tokens,
+            value("--n").unwrap_or(1024),
+            value("--wide").unwrap_or(hip::WIDE_MAX),
+            value("--slots").unwrap_or(32),
+            flag("--pin"),
+            value("--draft").unwrap_or(0),
+            value("--scratch").unwrap_or(128),
+            value("--layerwise").unwrap_or(0),
+            value("--vram"),
+        ),
+        ["check-copies", model, tokens] => gate::check_copies(
+            model,
+            tokens,
+            value("--n").unwrap_or(4096),
+            value("--at").unwrap_or(1500),
+            value("--slots").unwrap_or(32),
+            flag("--pin"),
+            value("--draft").unwrap_or(0),
+            value("--vram"),
+        ),
+        ["bench", model, tokens] => {
+            gate::bench(model, tokens, value("--n").unwrap_or(512), value("--slots").unwrap_or(32), value("--t").unwrap_or(1), flag("--pin"))
+        }
+        ["serve", model] => server::serve(
+            model,
+            &server::ServeOpts {
+                port: value("--port").unwrap_or(9931) as u16,
+                name: args.iter().find_map(|a| a.strip_prefix("--name=")).unwrap_or("qwen4-a3b").to_string(),
+                n_slots: value("--slots").unwrap_or(32),
+                draft: value("--draft").unwrap_or(0),
+                pin: flag("--pin"),
+                n_ctx: value("--ctx").unwrap_or(16384),
+                vram: value("--vram"),
+                draft_vocab: value("--draft-vocab").unwrap_or(0),
+                sample: sample.clone(),
+                mmproj: args.iter().find_map(|a| a.strip_prefix("--mmproj=")).map(str::to_string),
+                copies: value("--copies").unwrap_or(16),
+                read: value("--read").unwrap_or(forward::LONG_MAX),
+                effort: args.iter().find_map(|a| a.strip_prefix("--reasoning-effort=")).unwrap_or("high").to_string(),
+                budget_message: args.iter().find_map(|a| a.strip_prefix("--reasoning-budget-message=")).unwrap_or("").to_string(),
+                warm_up: !flag("--no-warm-up"),
+            },
+        ),
+        ["converse", model, files @ ..] if !files.is_empty() => generate::converse(
+            model,
+            files,
+            value("--n").unwrap_or(700),
+            value("--slots").unwrap_or(32),
+            value("--draft").unwrap_or(0),
+            flag("--pin"),
+            value("--ctx").unwrap_or(16384),
+            value("--vram"),
+            value("--draft-vocab").unwrap_or(0),
+            &sample,
+        ),
         ["generate", model, prompt] => {
             let trace = args.iter().find_map(|a| a.strip_prefix("--trace="));
-            generate::generate(model, prompt, value("--n").unwrap_or(128), value("--slots").unwrap_or(32), trace, value("--draft").unwrap_or(0), flag("--verify"), flag("--pin"), value("--draft-vocab").unwrap_or(0))
+            generate::generate(
+                model,
+                prompt,
+                value("--n").unwrap_or(128),
+                value("--slots").unwrap_or(32),
+                trace,
+                value("--draft").unwrap_or(0),
+                flag("--verify"),
+                flag("--pin"),
+                value("--draft-vocab").unwrap_or(0),
+            )
         }
         ["same-text", model, trace, other] => generate::same_text(model, trace, other),
         ["base-kl", a, b] => gate::base_kl(a, b).map(|_| ()),
@@ -289,11 +370,15 @@ fn main() -> ExitCode {
             None => Err(USAGE.to_string()),
         },
         ["bench-launch"] => hip::bench_launch(value("--n").unwrap_or(1160)),
-        ["bench-merge"] => hip::bench_merge(value("--in").unwrap_or(2048), value("--out").unwrap_or(512), value("--k").unwrap_or(3), value("--tokens").unwrap_or(1)),
+        ["bench-merge"] => {
+            hip::bench_merge(value("--in").unwrap_or(2048), value("--out").unwrap_or(512), value("--k").unwrap_or(3), value("--tokens").unwrap_or(1))
+        }
         ["bench-q6"] => hip::bench_q6(value("--tokens").unwrap_or(256), value("--experts").unwrap_or(153)),
         ["bank-replay", log] => replay::run(log, value("--skip").unwrap_or(0)),
         ["bench-free", card] => hip::bench_free(card, value("--mib").unwrap_or(1024), value("--reps").unwrap_or(4)),
-        ["bench-overlap"] => hip::bench_overlap(value("--mib").unwrap_or(512), value("--in").unwrap_or(2048), value("--out").unwrap_or(2048), value("--tokens").unwrap_or(256)),
+        ["bench-overlap"] => {
+            hip::bench_overlap(value("--mib").unwrap_or(512), value("--in").unwrap_or(2048), value("--out").unwrap_or(2048), value("--tokens").unwrap_or(256))
+        }
         ["bench-mv"] => hip::bench_mv(value("--in").unwrap_or(2048), value("--out").unwrap_or(2048), value("--tokens").unwrap_or(256)),
         ["selftest"] => hip::selftest().map(|s| println!("{s}")),
         _ => Err(USAGE.to_string()),

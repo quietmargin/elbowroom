@@ -12,8 +12,8 @@ use crate::gpu_engram::{EngramKernels, GpuEngram};
 use crate::gpu_ffn::{FfnKernels, GpuFfn};
 use crate::gpu_gdn::{GdnKernels, GpuGdn};
 use crate::gpu_hc::GpuHc;
-use crate::hip::Gpu;
 use crate::hc::{self, HcMix};
+use crate::hip::Gpu;
 use crate::model::{HcWeights, Model};
 use crate::quant::matvec_q8_0;
 use crate::refdump::Dump;
@@ -164,8 +164,12 @@ pub fn check_hc(model_path: &str, dump_dir: &str, on_gpu: bool) -> Result<(), St
         let cell = |x: &Worst, on: bool| if on { format!("{:8.1e}", x.0) } else { " skipped".to_string() };
         println!(
             "{il:5}       {} {} {}        {} {} {}",
-            cell(&w[0], attn_side), cell(&w[1], attn_side), cell(&w[2], attn_side),
-            cell(&w[3], true), cell(&w[4], true), cell(&w[5], true)
+            cell(&w[0], attn_side),
+            cell(&w[1], attn_side),
+            cell(&w[2], attn_side),
+            cell(&w[3], true),
+            cell(&w[4], true),
+            cell(&w[5], true)
         );
         w.iter().for_each(|x| all.0 = all.0.max(x.0));
     }
@@ -577,7 +581,11 @@ pub fn check_pick() -> Result<(), String> {
         }
     }
     println!("block selections that differ from the host's: {wrong} of {cases}");
-    if wrong > 0 { Err("check-pick failed".into()) } else { Ok(()) }
+    if wrong > 0 {
+        Err("check-pick failed".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// The vision encoder on the host against a dump of llama.cpp's (`tools/dump-vision.cpp`), tensor by tensor.
@@ -736,7 +744,12 @@ pub fn check_image(model_path: &str, dump_dir: &str, on_gpu: bool, rows: Option<
                 differ += 1;
             }
         }
-        println!("reading the image at once and in steps of {} rows: {} parts of the state, {}", crate::hip::T_MAX, wide.len(), if differ == 0 { "the same bits in all".to_string() } else { format!("{differ} differ") });
+        println!(
+            "reading the image at once and in steps of {} rows: {} parts of the state, {}",
+            crate::hip::T_MAX,
+            wide.len(),
+            if differ == 0 { "the same bits in all".to_string() } else { format!("{differ} differ") }
+        );
         if differ > 0 {
             return Err("check-image FAILED".into());
         }
@@ -748,7 +761,15 @@ pub fn check_image(model_path: &str, dump_dir: &str, on_gpu: bool, rows: Option<
 const REPLY: usize = 80;
 
 /// One pass of `check_image`. Returns what the pass left behind on the device, see `GpuForward::state`.
-fn check_image_pass(m: &Model, dump_dir: &str, on_gpu: bool, rows: Option<Vec<f32>>, steps: bool, print: bool, timed: bool) -> Result<Vec<(String, Vec<f32>)>, String> {
+fn check_image_pass(
+    m: &Model,
+    dump_dir: &str,
+    on_gpu: bool,
+    rows: Option<Vec<f32>>,
+    steps: bool,
+    print: bool,
+    timed: bool,
+) -> Result<Vec<(String, Vec<f32>)>, String> {
     let hp = &m.hp;
     let dir = Path::new(dump_dir);
     let wide = hp.hc * hp.n_embd;
@@ -757,7 +778,11 @@ fn check_image_pass(m: &Model, dump_dir: &str, on_gpu: bool, rows: Option<Vec<f3
     let own = rows.is_some();
     let rows = match rows {
         Some(r) => r,
-        None => std::fs::read(dir.join("rows.bin")).map_err(|e| format!("rows.bin: {e}"))?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect(),
+        None => std::fs::read(dir.join("rows.bin"))
+            .map_err(|e| format!("rows.bin: {e}"))?
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .collect(),
     };
     let cells: usize = items.iter().map(|i| if i[0] == "img" { i[3].parse().unwrap_or(0) } else { 1 }).sum();
     let mut mtp = false;
@@ -882,9 +907,15 @@ fn check_image_pass(m: &Model, dump_dir: &str, on_gpu: bool, rows: Option<Vec<f3
     if !print {
         return Ok(state);
     }
-    println!("worst layer of a text token before the image {worst_before:.1e}, of the image's rows {worst_image:.1e}, of a text token after it {worst_after:.1e}");
+    println!(
+        "worst layer of a text token before the image {worst_before:.1e}, of the image's rows {worst_image:.1e}, of a text token after it {worst_after:.1e}"
+    );
     println!("KL(llama.cpp || engine): mean {:.2e}; same top token on {same_top} of {n_text}", kl_sum / n_text.max(1) as f64);
-    let want: Vec<f32> = std::fs::read(dir.join("logits.bin")).map_err(|e| format!("logits.bin: {e}"))?.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+    let want: Vec<f32> = std::fs::read(dir.join("logits.bin"))
+        .map_err(|e| format!("logits.bin: {e}"))?
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+        .collect();
     if want.len() != last.len() {
         return Err("logits.bin does not match the vocabulary".into());
     }
@@ -979,7 +1010,8 @@ pub fn check_image_attn(model_path: &str, dump_dir: &str) -> Result<(), String> 
             }
             let x = dmp.load(&file("hc_mixed"), hp.n_embd)?;
             let (q, k) = (dmp.load(&file("Qcur"), hp.n_head * d)?, dmp.load(&format!("Kcur-{il}#2.bin"), hp.n_head_kv * d)?);
-            let (idx_q, pre, out_w) = (dmp.load(&file("indexer_q"), hp.idx_heads * di)?, dmp.load(&file("attn_pregate"), hp.n_head * d)?, dmp.load(&file("attn_output"), hp.n_embd)?);
+            let (idx_q, pre, out_w) =
+                (dmp.load(&file("indexer_q"), hp.idx_heads * di)?, dmp.load(&file("attn_pregate"), hp.n_head * d)?, dmp.load(&file("attn_output"), hp.n_embd)?);
             let pooled = dmp.load(&file("indexer_pool_k_new"), di)?;
             let mut n_pooled = 0;
             for r in 0..count {
@@ -1095,7 +1127,11 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
         "{} cells in f64 in {:.0} s; {}",
         cells.len(),
         start.elapsed().as_secs_f64(),
-        if llama_rounding { "rounded where llama.cpp rounds (8-bit inputs of quantized products, BF16 inputs, f16 keys and values)" } else { "nothing rounded but the stored weights" }
+        if llama_rounding {
+            "rounded where llama.cpp rounds (8-bit inputs of quantized products, BF16 inputs, f16 keys and values)"
+        } else {
+            "nothing rounded but the stored weights"
+        }
     );
 
     let mut all: Vec<(String, Vec<Got>)> = Vec::new();
@@ -1114,7 +1150,10 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
         let layers: Vec<Vec<f32>> = (0..hp.n_layer).map(|il| floats(&b.join(format!("l_last-{il}.bin")))).collect();
         let head = floats(&b.join("result_norm.bin"));
         let count = cells.len();
-        all.push(("llama.cpp: one batch".to_string(), (0..count).map(|r| Got { layers: layers.iter().map(|l| dump_row(l, wide, r, count)).collect(), head: dump_row(&head, n, r, count) }).collect()));
+        all.push((
+            "llama.cpp: one batch".to_string(),
+            (0..count).map(|r| Got { layers: layers.iter().map(|l| dump_row(l, wide, r, count)).collect(), head: dump_row(&head, n, r, count) }).collect(),
+        ));
     }
     // the engine's host reference, and the card
     let mut host = HostForward::new(&m)?;
@@ -1136,7 +1175,9 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
             if item.1 > 0 {
                 f.read_image(&rows, item.1, item.2)?;
                 let layers = std::mem::take(&mut f.trace_rows);
-                got.extend((0..item.1 * item.2).map(|r| Got { layers: layers.iter().map(|l| dump_row(l, wide, r, item.1 * item.2)).collect(), head: Vec::new() }));
+                got.extend(
+                    (0..item.1 * item.2).map(|r| Got { layers: layers.iter().map(|l| dump_row(l, wide, r, item.1 * item.2)).collect(), head: Vec::new() }),
+                );
             } else {
                 let s = f.step(item.0, true)?;
                 got.push(Got { layers: s.layers, head: s.head });
@@ -1169,7 +1210,8 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
                 }
                 (format!("{:8.1e}", (d.iter().map(|x| x * x).sum::<f64>() / d.len() as f64).sqrt()), format!("{:8.1e}", d.iter().fold(0f64, |m, x| m.max(*x))))
             };
-            let mut cols: Vec<(String, String)> = shown.iter().map(|&il| col(&|c| got[c].layers.get(il).filter(|l| l.len() == wide).map(|l| rel(l, &want[c].layers[il])))).collect();
+            let mut cols: Vec<(String, String)> =
+                shown.iter().map(|&il| col(&|c| got[c].layers.get(il).filter(|l| l.len() == wide).map(|l| rel(l, &want[c].layers[il])))).collect();
             cols.push(col(&|c| Some(&got[c].head).filter(|h| h.len() == n).map(|h| rel(h, &want[c].head))));
             let (mut kl_sum, mut kl_n, mut same) = (0f64, 0usize, 0usize);
             for &c in &mine {
@@ -1211,7 +1253,17 @@ struct Session {
 /// A turn of text, then a turn with `images`, in one session. `hold`: the encoder is on the card from the
 /// start and stays; else it is there only while the images are encoded.
 #[allow(clippy::too_many_arguments)]
-fn ondemand_session(m: &Model, tok: &crate::tokenizer::Tokenizer, file: &Gguf, first: &[u32], images: &[(Vec<f32>, usize, usize)], budget: usize, pin: bool, hold: bool, n: usize) -> Result<Session, String> {
+fn ondemand_session(
+    m: &Model,
+    tok: &crate::tokenizer::Tokenizer,
+    file: &Gguf,
+    first: &[u32],
+    images: &[(Vec<f32>, usize, usize)],
+    budget: usize,
+    pin: bool,
+    hold: bool,
+    n: usize,
+) -> Result<Session, String> {
     use crate::{gpu_vision::GpuVision, vision::Vision};
     let vis = Vision::for_card(file)?;
     let work = images.iter().map(|(_, w, h)| GpuVision::work_bytes(&vis, *w, *h)).max().unwrap_or(0);
@@ -1290,7 +1342,20 @@ fn ondemand_session(m: &Model, tok: &crate::tokenizer::Tokenizer, file: &Gguf, f
 /// loaded for that, then text, an image, text and so on through the trunk. Every reading must leave the bits
 /// of the first: the images' rows, and the state after the prompt. Says which part differs, for each reading.
 #[allow(clippy::too_many_arguments)]
-pub fn check_repeat(model_path: &str, mmproj: &str, tokens_path: &str, images: &[String], vram: usize, pin: bool, n: usize, reps: usize, draft: usize, draft_vocab: usize, n_reply: usize, n_ctx: usize) -> Result<(), String> {
+pub fn check_repeat(
+    model_path: &str,
+    mmproj: &str,
+    tokens_path: &str,
+    images: &[String],
+    vram: usize,
+    pin: bool,
+    n: usize,
+    reps: usize,
+    draft: usize,
+    draft_vocab: usize,
+    n_reply: usize,
+    n_ctx: usize,
+) -> Result<(), String> {
     use crate::{gpu_vision::GpuVision, image, vision::Vision};
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
@@ -1318,7 +1383,14 @@ pub fn check_repeat(model_path: &str, mmproj: &str, tokens_path: &str, images: &
     for rep in 0..reps {
         fwd.reset()?;
         let work = sized.iter().map(|(_, w, h)| GpuVision::work_bytes(&vis, *w, *h)).max().unwrap_or(0);
-        let rows = if sized.is_empty() { Vec::new() } else { fwd.with_vision(&file, &vis, work, |gpu, gv| sized.iter().map(|(px, w, h)| gv.encode(gpu, &vis, px, *w, *h, None)).collect::<Result<Vec<_>, String>>())?.0 };
+        let rows = if sized.is_empty() {
+            Vec::new()
+        } else {
+            fwd.with_vision(&file, &vis, work, |gpu, gv| {
+                sized.iter().map(|(px, w, h)| gv.encode(gpu, &vis, px, *w, *h, None)).collect::<Result<Vec<_>, String>>()
+            })?
+            .0
+        };
         for (i, part) in tokens.chunks(per.max(1)).enumerate() {
             let step = fwd.long();
             part.chunks(step).try_for_each(|c| fwd.read(c))?;
@@ -1342,23 +1414,48 @@ pub fn check_repeat(model_path: &str, mmproj: &str, tokens_path: &str, images: &
         let bad_state: usize = state.iter().map(|(_, v)| count(v)).sum();
         match &first {
             None => {
-                println!("reading 1: {} tokens and {} image(s) of {rows_all} rows; values not finite: {bad_rows} in the rows, {bad_state} in the state", tokens.len(), sized.len());
+                println!(
+                    "reading 1: {} tokens and {} image(s) of {rows_all} rows; values not finite: {bad_rows} in the rows, {bad_state} in the state",
+                    tokens.len(),
+                    sized.len()
+                );
                 first = Some((rows, state));
             }
             Some((rows0, state0)) => {
                 let differ = |a: &[f32], b: &[f32]| a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
-                let d_rows: Vec<String> = rows0.iter().zip(&rows).enumerate().filter(|(_, (a, b))| differ(a, b) > 0).map(|(i, (a, b))| format!("image {i}: {} of {}", differ(a, b), a.len())).collect();
-                let d_state: Vec<String> = state0.iter().zip(&state).filter(|((_, a), (_, b))| differ(a, b) > 0).map(|((name, a), (_, b))| format!("{name}: {} of {}", differ(a, b), a.len())).collect();
+                let d_rows: Vec<String> = rows0
+                    .iter()
+                    .zip(&rows)
+                    .enumerate()
+                    .filter(|(_, (a, b))| differ(a, b) > 0)
+                    .map(|(i, (a, b))| format!("image {i}: {} of {}", differ(a, b), a.len()))
+                    .collect();
+                let d_state: Vec<String> = state0
+                    .iter()
+                    .zip(&state)
+                    .filter(|((_, a), (_, b))| differ(a, b) > 0)
+                    .map(|((name, a), (_, b))| format!("{name}: {} of {}", differ(a, b), a.len()))
+                    .collect();
                 if d_rows.is_empty() && d_state.is_empty() && bad_rows + bad_state == 0 {
                     println!("reading {}: the same bits", rep + 1);
                 } else {
                     failed += 1;
-                    println!("reading {}: DIFFERENT. Rows: {}. State, {} parts: {}. Not finite: {bad_rows} in the rows, {bad_state} in the state", rep + 1, if d_rows.is_empty() { "the same".to_string() } else { d_rows.join(", ") }, d_state.len(), d_state.iter().take(6).cloned().collect::<Vec<_>>().join("; "));
+                    println!(
+                        "reading {}: DIFFERENT. Rows: {}. State, {} parts: {}. Not finite: {bad_rows} in the rows, {bad_state} in the state",
+                        rep + 1,
+                        if d_rows.is_empty() { "the same".to_string() } else { d_rows.join(", ") },
+                        d_state.len(),
+                        d_state.iter().take(6).cloned().collect::<Vec<_>>().join("; ")
+                    );
                 }
             }
         }
     }
-    if failed > 0 { Err(format!("{failed} of {} readings differ from the first", reps - 1)) } else { Ok(()) }
+    if failed > 0 {
+        Err(format!("{failed} of {} readings differ from the first", reps - 1))
+    } else {
+        Ok(())
+    }
 }
 
 pub fn check_ondemand(model_path: &str, mmproj: &str, prompt: &str, images: &[String], vram: usize, pin: bool, n: usize, alone: bool) -> Result<(), String> {
@@ -1387,12 +1484,24 @@ pub fn check_ondemand(model_path: &str, mmproj: &str, prompt: &str, images: &[St
         start.elapsed().as_secs_f64(),
         sized.iter().map(|(_, w, h)| prep.tokens(*w, *h).to_string()).collect::<Vec<_>>().join(", ")
     );
-    println!("weights {} MiB, work memory for the largest image {} MiB, budget for buffers {} MiB", mib(GpuVision::weight_bytes(&file, &vis)?), mib(sized.iter().map(|(_, w, h)| GpuVision::work_bytes(&vis, *w, *h)).max().unwrap_or(0)), mib(budget));
+    println!(
+        "weights {} MiB, work memory for the largest image {} MiB, budget for buffers {} MiB",
+        mib(GpuVision::weight_bytes(&file, &vis)?),
+        mib(sized.iter().map(|(_, w, h)| GpuVision::work_bytes(&vis, *w, *h)).max().unwrap_or(0)),
+        mib(budget)
+    );
 
     let a = ondemand_session(&m, &tok, &file, &first, &sized, budget, pin, false, n)?;
     println!("on demand:");
     println!("  room made in {:.3} s, weights loaded in {:.3} s, encoded in {:.3} s, given back in {:.3} s", a.secs[0], a.secs[1], a.secs[2], a.secs[3]);
-    println!("  buffers: {} MiB before, {} MiB at most with the encoder, {} MiB after; budget {} MiB{}", mib(a.mem[0]), mib(a.mem[1]), mib(a.mem[2]), mib(budget), if a.mem[1] > budget { "  OVER THE BUDGET" } else { "" });
+    println!(
+        "  buffers: {} MiB before, {} MiB at most with the encoder, {} MiB after; budget {} MiB{}",
+        mib(a.mem[0]),
+        mib(a.mem[1]),
+        mib(a.mem[2]),
+        mib(budget),
+        if a.mem[1] > budget { "  OVER THE BUDGET" } else { "" }
+    );
     println!("  expert slots a layer: {} before, {} after", a.slots[0], a.slots[2]);
     let line = |s: &Session| {
         println!("  images and question through the trunk in {:.2} s ({} experts copied); the reply's first 16 tokens in {:.2} s, the next {} in {:.2} s ({:.1} tokens/s; {} experts copied)", s.secs[4], s.copied[0], s.secs[5], n.saturating_sub(16), s.secs[6], n.saturating_sub(16) as f64 / s.secs[6].max(1e-9), s.copied[1]);

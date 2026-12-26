@@ -154,7 +154,16 @@ impl GpuGdn {
 
     /// Launches the layer for `t` tokens, x is [t][n_embd] (`pre`: x already quantized), and returns its output [t][n_embd]. Nothing is read
     /// back, unless `conv_probe` asks for the convolution output before it is normalized in place (one token only).
-    pub fn run(&mut self, gpu: &Gpu, k: &GdnKernels, m: &Model, x: &DevBuf<f32>, pre: Option<&MixedQ>, t: usize, mut conv_probe: Option<&mut Vec<f32>>) -> Result<DevBuf<f32>, String> {
+    pub fn run(
+        &mut self,
+        gpu: &Gpu,
+        k: &GdnKernels,
+        m: &Model,
+        x: &DevBuf<f32>,
+        pre: Option<&MixedQ>,
+        t: usize,
+        mut conv_probe: Option<&mut Vec<f32>>,
+    ) -> Result<DevBuf<f32>, String> {
         let hp = &m.hp;
         let (d, kh, vh) = (hp.gdn_head, hp.gdn_k_heads, hp.gdn_v_heads);
         let (n, channels, inner) = (hp.n_embd, hp.gdn_channels(), hp.gdn_inner());
@@ -195,7 +204,20 @@ impl GpuGdn {
         gpu.mvg_q8_0(&self.qkv_gate, n, wide, &xq, &xd, &w.qkvz, 1.0, 0, t, n, wide)?;
         gpu.mvg_q8_0(&self.beta_alpha, n, 2 * vh, &xq, &xd, &w.ba, 1.0, 0, t, n, 2 * vh)?;
         gpu.gdn_conv_l2_w(&k.conv_l2_w, self.hist.cur(), self.hist.next(), &w.qkvz, wide, &self.conv_w, hp.gdn_conv, d, 2 * kh, hp.rms_eps, t, &w.conv)?;
-        gpu.gdn_steps_w([&k.steps_w, &k.gates, &k.steps_w2, &k.steps_cw], &w.gates, self.s.cur(), self.s.next(), &w.conv, &w.ba, &self.dt_bias, &self.a, d, kh, t, &w.attn)?;
+        gpu.gdn_steps_w(
+            [&k.steps_w, &k.gates, &k.steps_w2, &k.steps_cw],
+            &w.gates,
+            self.s.cur(),
+            self.s.next(),
+            &w.conv,
+            &w.ba,
+            &self.dt_bias,
+            &self.a,
+            d,
+            kh,
+            t,
+            &w.attn,
+        )?;
         gpu.gdn_norm_gate_q(&k.norm_gate_q, &w.attn, &self.norm, &w.qkvz, channels, wide, inner, hp.rms_eps, t, &w.gated, &w.gq, &w.gd)?;
         self.hist.advance();
         self.s.advance();

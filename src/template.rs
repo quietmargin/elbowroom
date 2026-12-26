@@ -140,7 +140,9 @@ fn text_of(v: Option<&Json>, what: &str, mut images: Option<(&mut Vec<Vec<u8>>, 
                         (after_image, any_image) = (true, true);
                         continue;
                     }
-                    (_, Some(kind @ ("image" | "image_url" | "video" | "video_url" | "input_video" | "audio" | "audio_url" | "input_audio"))) => return Err(format!("{what}: a part of type {kind} is not supported")),
+                    (_, Some(kind @ ("image" | "image_url" | "video" | "video_url" | "input_video" | "audio" | "audio_url" | "input_audio"))) => {
+                        return Err(format!("{what}: a part of type {kind} is not supported"))
+                    }
                     (_, kind) => return Err(format!("{what}: unexpected part type {}", kind.unwrap_or("(none)"))),
                 };
                 if with_image && !after_image && (any_image || !out.is_empty()) {
@@ -454,7 +456,11 @@ pub fn check(cases_path: &str, ref_dir: &str, tok: Option<&crate::tokenizer::Tok
         println!("{line}  {name}");
     }
     println!("{} cases, {tokens} tokens compared, {bad} not ok", cases.len());
-    if bad == 0 { Ok(()) } else { Err(format!("{bad} cases not ok")) }
+    if bad == 0 {
+        Ok(())
+    } else {
+        Err(format!("{bad} cases not ok"))
+    }
 }
 
 #[cfg(test)]
@@ -478,7 +484,9 @@ mod tests {
         assert_eq!(tail(""), "<|im_start|>system\nReasoning effort is set to high.<think>");
         assert_eq!(tail(r#","reasoning_effort":"xhigh""#), "<|im_start|>system\nReasoning effort is set to xhigh.<think>");
         assert_eq!(tail(r#","reasoning_effort":"low""#), "<|im_start|>system\nReasoning effort is set to low.<think>");
-        let with_default = |extra: &str, default| Chat::from_request_or(&Json::parse(&format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}]{extra}}}"#)).unwrap(), default).unwrap().effort;
+        let with_default = |extra: &str, default| {
+            Chat::from_request_or(&Json::parse(&format!(r#"{{"messages":[{{"role":"user","content":"Hi"}}]{extra}}}"#)).unwrap(), default).unwrap().effort
+        };
         assert_eq!(with_default("", "low"), "low");
         assert_eq!(with_default(r#","reasoning_effort":"xhigh""#, "low"), "xhigh");
         assert_eq!(with_default(r#","reasoning_effort":"off""#, "low"), "off");
@@ -486,7 +494,10 @@ mod tests {
         assert_eq!(with_default(r#","chat_template_kwargs":{"enable_thinking":true}"#, "off"), "high");
         assert_eq!(tail(r#","reasoning_effort":"none""#), "<|im_start|>system\nReasoning effort is set to off.<think></think>");
         assert_eq!(tail(r#","chat_template_kwargs":{"enable_thinking":false}"#), "<|im_start|>system\nReasoning effort is set to off.<think></think>");
-        assert_eq!(tail(r#","chat_template_kwargs":{"reasoning_effort":"low"},"reasoning_effort":"xhigh""#), "<|im_start|>system\nReasoning effort is set to xhigh.<think>");
+        assert_eq!(
+            tail(r#","chat_template_kwargs":{"reasoning_effort":"low"},"reasoning_effort":"xhigh""#),
+            "<|im_start|>system\nReasoning effort is set to xhigh.<think>"
+        );
         assert!(with(r#","reasoning_effort":"medium""#).is_err());
         assert!(with(r#","reasoning_effort":"high","chat_template_kwargs":{"enable_thinking":false}"#).is_err());
         assert!(with(r#","chat_template_kwargs":{"enable_thinking":"yes"}"#).is_err());
@@ -560,7 +571,9 @@ mod tests {
     fn images_stand_where_their_parts_do() {
         let part = r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,aGVsbG8="}}"#;
         let other = r#"{"type":"image_url","image_url":"data:image/jpeg;base64,eA=="}"#;
-        let body = format!(r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"One."}},{{"type":"text","text":"Two."}},{part},{other},{{"type":"text","text":"Three."}}]}}]}}"#);
+        let body = format!(
+            r#"{{"messages":[{{"role":"user","content":[{{"type":"text","text":"One."}},{{"type":"text","text":"Two."}},{part},{other},{{"type":"text","text":"Three."}}]}}]}}"#
+        );
         let chat = Chat::from_request(&Json::parse(&body).unwrap()).unwrap();
         assert_eq!(chat.images, [b"hello".to_vec(), b"x".to_vec()]);
         let (text, places) = chat.render_images();
@@ -570,7 +583,9 @@ mod tests {
         let first = text.find("<|vision_start|>").unwrap() + start;
         assert_eq!(places, [(first, 0), (first + "<|vision_end|>".len() + start, 1)]);
         // without an image the parts are joined as they are
-        assert!(render(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"One."},{"type":"text","text":"Two."}]}]}"#).unwrap().contains("One.Two."));
+        assert!(render(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"One."},{"type":"text","text":"Two."}]}]}"#)
+            .unwrap()
+            .contains("One.Two."));
         for bad in [
             format!(r#"{{"messages":[{{"role":"user","content":"x"}},{{"role":"assistant","content":[{part}]}}]}}"#),
             r#"{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.com/a.png"}}]}]}"#.to_string(),

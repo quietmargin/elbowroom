@@ -343,11 +343,39 @@ impl ExpertBank {
     /// Launches the device's plan for the `n_sel` experts in `ids` of layer `il`; see `Gpu::plan`. With `split` it
     /// returns `uniq` in two lists: the experts that were in the bank, whose products need not wait for the copies
     /// this launches last, and the ones being copied. Both hold until the bank's next plan.
-    pub fn launch_plan(&mut self, gpu: &Gpu, il: usize, ids: &DevBuf<i32>, n_sel: usize, slots: &DevBuf<i32>, uniq: &DevBuf<i32>, log: &DevBuf<i32>, split: bool) -> Result<Option<(DevBuf<i32>, DevBuf<i32>)>, String> {
+    pub fn launch_plan(
+        &mut self,
+        gpu: &Gpu,
+        il: usize,
+        ids: &DevBuf<i32>,
+        n_sel: usize,
+        slots: &DevBuf<i32>,
+        uniq: &DevBuf<i32>,
+        log: &DevBuf<i32>,
+        split: bool,
+    ) -> Result<Option<(DevBuf<i32>, DevBuf<i32>)>, String> {
         let (Some(d), Some((mem, _, k_fetch, ..))) = (&mut self.dev, &self.host) else { return Err("the device does not plan for this bank".into()) };
         d.pending += 1;
         let lists = (&d.src_off, &d.dst, &d.n_fetch);
-        gpu.plan(&d.k, ids, n_sel, il * self.n_expert, self.n_expert, &d.slot_tab, &d.key_tab, &d.victims, self.n_slots, &d.cursor, slots, uniq, log, lists, (&self.table, self.per_chunk), self.slot_bytes, split.then_some((&d.held, &d.brought)))?;
+        gpu.plan(
+            &d.k,
+            ids,
+            n_sel,
+            il * self.n_expert,
+            self.n_expert,
+            &d.slot_tab,
+            &d.key_tab,
+            &d.victims,
+            self.n_slots,
+            &d.cursor,
+            slots,
+            uniq,
+            log,
+            lists,
+            (&self.table, self.per_chunk),
+            self.slot_bytes,
+            split.then_some((&d.held, &d.brought)),
+        )?;
         gpu.fetch_listed(k_fetch, mem, &d.src_off, &d.dst, &d.n_fetch, n_sel, self.slot_bytes, FETCH_BLOCKS)?;
         Ok(split.then(|| (d.held.slice(0, n_sel * 5), d.brought.slice(0, n_sel * 5))))
     }

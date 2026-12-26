@@ -1,24 +1,24 @@
 //! The chat server: `/v1/chat/completions` with and without `stream`, `/v1/models` and `/health`, on 127.0.0.1.
 //! One connection at a time and one request per connection: while a reply is written, the next client waits.
 
-use crate::generate::{end_tokens, feed, reply, Budget, Fed, VRAM_NOT_BUFFERS_MIB};
 use crate::forward::{Forward, GpuForward, Kept};
+use crate::generate::{end_tokens, feed, reply, Budget, Fed, VRAM_NOT_BUFFERS_MIB};
+use crate::gguf::Gguf;
 use crate::gpu_hc::ROW;
 use crate::gpu_vision::GpuVision;
 use crate::image::{self, Prep, Rgb};
-use crate::vision::Vision;
-use crate::gguf::Gguf;
 use crate::json::{obj, Json};
 use crate::model::Model;
 use crate::output::{Output, Part, Tok};
 use crate::sample::{SampleOpts, Sampler};
 use crate::template::Chat;
 use crate::tokenizer::Tokenizer;
+use crate::vision::Vision;
 use std::cell::RefCell;
 use std::io::{Read, Write};
-use std::rc::Rc;
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub struct ServeOpts {
@@ -129,7 +129,17 @@ struct Eye<'a> {
 /// tokens and before the prompt's last token.
 /// Returns also the images encoded, the seconds that took, and the place of the copy the reading went on from.
 #[allow(clippy::too_many_arguments)]
-fn feed_pictures(fwd: &mut GpuForward, ctx: &mut Vec<u32>, copies: &mut Copies, prompt: &[u32], marks: &[usize], eye: Option<&Eye>, pictures: &[Picture], decoded: &[(u32, Rgb)], go_on: &mut dyn FnMut() -> bool) -> Result<Option<(Fed, usize, f64, Option<usize>)>, String> {
+fn feed_pictures(
+    fwd: &mut GpuForward,
+    ctx: &mut Vec<u32>,
+    copies: &mut Copies,
+    prompt: &[u32],
+    marks: &[usize],
+    eye: Option<&Eye>,
+    pictures: &[Picture],
+    decoded: &[(u32, Rgb)],
+    go_on: &mut dyn FnMut() -> bool,
+) -> Result<Option<(Fed, usize, f64, Option<usize>)>, String> {
     let held = ctx.len();
     let same = ctx.iter().zip(prompt).take_while(|(a, b)| a == b).count();
     let (last, _) = prompt.split_last().filter(|(t, _)| **t & ROW == 0).ok_or("a prompt must end with text")?;
@@ -180,7 +190,9 @@ fn feed_pictures(fwd: &mut GpuForward, ctx: &mut Vec<u32>, copies: &mut Copies, 
             px.push((eye.prep.normalize(&img), w, h));
         }
         let work = px.iter().map(|(_, w, h)| GpuVision::work_bytes(&eye.vision, *w, *h)).max().unwrap_or(0);
-        let (out, _) = fwd.with_vision(eye.file, &eye.vision, work, |gpu, gv| px.iter().map(|(px, w, h)| gv.encode(gpu, &eye.vision, px, *w, *h, None)).collect::<Result<Vec<_>, String>>())?;
+        let (out, _) = fwd.with_vision(eye.file, &eye.vision, work, |gpu, gv| {
+            px.iter().map(|(px, w, h)| gv.encode(gpu, &eye.vision, px, *w, *h, None)).collect::<Result<Vec<_>, String>>()
+        })?;
         for (p, o) in fresh.iter().zip(out) {
             let r = Rc::new(o);
             *p.rows.borrow_mut() = Some(r.clone());
@@ -235,7 +247,10 @@ fn first_difference(tok: &Tokenizer, held: &[u32], prompt: &[u32], undo: usize) 
     }
     let same = held.iter().zip(prompt).take_while(|(a, b)| a == b).count();
     if same == prompt.len() {
-        return Some(format!("it is the start of the {} tokens held, to their token {same}, and the trunk does not go back to the end of a prompt", held.len()));
+        return Some(format!(
+            "it is the start of the {} tokens held, to their token {same}, and the trunk does not go back to the end of a prompt",
+            held.len()
+        ));
     }
     // a little before the place and after it, an image's rows as one mark
     let show = |ids: &[u32]| {
@@ -306,7 +321,11 @@ fn error_body(status: u16, kind: &str, message: &str) -> Json {
 
 fn respond(stream: &mut TcpStream, status: u16, body: &Json) -> std::io::Result<()> {
     let body = body.dump();
-    let head = format!("HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", status_text(status), body.len());
+    let head = format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status_text(status),
+        body.len()
+    );
     stream.write_all(head.as_bytes())?;
     stream.write_all(body.as_bytes())?;
     stream.flush()
@@ -335,7 +354,26 @@ fn number(body: &Json, key: &str) -> Result<Option<f64>, Fail> {
 }
 
 /// The fields of a chat request that are read.
-const FIELDS: [&str; 18] = ["thinking_budget_tokens", "reasoning_budget_tokens", "reasoning_budget_message", "stop", "messages", "tools", "model", "stream", "stream_options", "max_tokens", "max_completion_tokens", "reasoning_effort", "chat_template_kwargs", "add_generation_prompt", "temperature", "top_p", "top_k", "min_p"];
+const FIELDS: [&str; 18] = [
+    "thinking_budget_tokens",
+    "reasoning_budget_tokens",
+    "reasoning_budget_message",
+    "stop",
+    "messages",
+    "tools",
+    "model",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "reasoning_effort",
+    "chat_template_kwargs",
+    "add_generation_prompt",
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+];
 
 /// One event of a stream.
 fn event(stream: &mut TcpStream, data: &str) -> std::io::Result<()> {
@@ -505,7 +543,9 @@ impl Engine<'_> {
             return Err(Fail::Request(400, "exceed_context_size_error", format!("the request has {} tokens, the context holds {}", prompt.len(), self.n_ctx)));
         }
         let n_predict = limit.min(self.n_ctx - prompt.len() - self.draft);
-        let ignored = body.as_object().map_or(String::new(), |o| o.iter().filter(|(k, v)| !v.is_null() && k != "seed" && !FIELDS.contains(&k.as_str())).map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", "));
+        let ignored = body.as_object().map_or(String::new(), |o| {
+            o.iter().filter(|(k, v)| !v.is_null() && k != "seed" && !FIELDS.contains(&k.as_str())).map(|(k, _)| k.as_str()).collect::<Vec<_>>().join(", ")
+        });
         if ignored != self.ignored {
             if !ignored.is_empty() {
                 println!("fields of the request that are not read: {ignored}");
@@ -533,10 +573,20 @@ impl Engine<'_> {
         let id = format!("chatcmpl-{}-{}", now(), self.requests);
         let created = now();
         let name = self.name;
-        let chunk = |delta: Json, finish: Json| obj([("id", Json::str(&id)), ("object", Json::str("chat.completion.chunk")), ("created", Json::Int(created)), ("model", Json::str(name)), ("choices", Json::Arr(vec![obj([("index", Json::Int(0)), ("delta", delta), ("finish_reason", finish)])]))]);
+        let chunk = |delta: Json, finish: Json| {
+            obj([
+                ("id", Json::str(&id)),
+                ("object", Json::str("chat.completion.chunk")),
+                ("created", Json::Int(created)),
+                ("model", Json::str(name)),
+                ("choices", Json::Arr(vec![obj([("index", Json::Int(0)), ("delta", delta), ("finish_reason", finish)])])),
+            ])
+        };
         if streaming {
             // the header goes out before the prompt is read, which can take long
-            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").map_err(|_| Fail::Gone)?;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")
+                .map_err(|_| Fail::Gone)?;
             event(stream, &chunk(obj([("role", Json::str("assistant")), ("content", Json::Null)]), Json::Null).dump()).map_err(|_| Fail::Gone)?;
         }
 
@@ -549,9 +599,11 @@ impl Engine<'_> {
         let differs = first_difference(self.tok, &self.ctx, &prompt, self.fwd.undo());
         let start = Instant::now();
         // the starts of the last messages that are whole
-        let mut marks: Vec<usize> = prompt.iter().enumerate().filter(|(i, t)| **t == self.im_start && *i > 0).map(|(i, _)| i).rev().skip(1).take(COPY_MESSAGES).collect();
+        let mut marks: Vec<usize> =
+            prompt.iter().enumerate().filter(|(i, t)| **t == self.im_start && *i > 0).map(|(i, _)| i).rev().skip(1).take(COPY_MESSAGES).collect();
         marks.reverse();
-        let fed = feed_pictures(&mut self.fwd, &mut self.ctx, &mut self.copies, &prompt, &marks, self.eye.as_ref(), &pictures, &decoded, &mut || connected(stream));
+        let fed =
+            feed_pictures(&mut self.fwd, &mut self.ctx, &mut self.copies, &prompt, &marks, self.eye.as_ref(), &pictures, &decoded, &mut || connected(stream));
         // the images the trunk holds now, whatever came of the request
         if let Some(eye) = self.eye.as_mut() {
             let ctx = &self.ctx;
@@ -593,7 +645,13 @@ impl Engine<'_> {
         // ELBOW_MEM: the most the engine's buffers took while the prompt was read, by its own count
         let mem = std::env::var_os("ELBOW_MEM").is_some();
         if mem {
-            println!("request {}: buffers at most {} MiB while the prompt was read, {} MiB now; {} experts copied into the bank so far", self.requests, crate::hip::take_peak() >> 20, crate::hip::allocated() >> 20, self.fwd.expert_uploads());
+            println!(
+                "request {}: buffers at most {} MiB while the prompt was read, {} MiB now; {} experts copied into the bank so far",
+                self.requests,
+                crate::hip::take_peak() >> 20,
+                crate::hip::allocated() >> 20,
+                self.fwd.expert_uploads()
+            );
         }
         match (differs, from_copy) {
             (Some(differs), Some(at)) => println!("request {}: read again from a kept copy at token {at}: {differs}", self.requests),
@@ -637,7 +695,8 @@ impl Engine<'_> {
                                 std::mem::take(&mut held)
                             }
                             None => {
-                                let keep = stops.iter().flat_map(|s| (1..s.len()).filter(|k| s.is_char_boundary(*k) && held.ends_with(&s[..*k]))).max().unwrap_or(0);
+                                let keep =
+                                    stops.iter().flat_map(|s| (1..s.len()).filter(|k| s.is_char_boundary(*k) && held.ends_with(&s[..*k]))).max().unwrap_or(0);
                                 let rest = held.split_off(held.len() - keep);
                                 std::mem::replace(&mut held, rest)
                             }
@@ -699,11 +758,22 @@ impl Engine<'_> {
             let bytes: Vec<u8> = tokens.iter().flat_map(|t| tok.piece(*t)).collect();
             // the last character's first byte says how long it is
             bytes.iter().rposition(|b| b & 0xc0 != 0x80).is_some_and(|i| {
-                let need = match bytes[i] { b if b >= 0xf0 => 4, b if b >= 0xe0 => 3, b if b >= 0xc0 => 2, _ => 1 };
+                let need = match bytes[i] {
+                    b if b >= 0xf0 => 4,
+                    b if b >= 0xe0 => 3,
+                    b if b >= 0xc0 => 2,
+                    _ => 1,
+                };
                 bytes.len() - i < need
             })
         };
-        let budget = budget.filter(|_| thinking).map(|tokens| Budget { end: think_end, tokens, open: &open, message: tok.tokenize(budget_message.as_deref().unwrap_or(self.budget_message).as_bytes(), false, true), at: Default::default() });
+        let budget = budget.filter(|_| thinking).map(|tokens| Budget {
+            end: think_end,
+            tokens,
+            open: &open,
+            message: tok.tokenize(budget_message.as_deref().unwrap_or(self.budget_message).as_bytes(), false, true),
+            at: Default::default(),
+        });
         let r = reply(&mut self.fwd, fed.logits, n_predict, self.draft, end, &mut self.ctx, &mut sampler, budget.as_ref(), &mut on).map_err(Fail::Engine)?;
         if !r.stopped {
             emit(output.finish(), stream, true);
@@ -722,14 +792,39 @@ impl Engine<'_> {
         let rounds = (r.tokens.len() - r.accepted).max(1);
         println!(
             "request {}: prompt {} tok ({} new, {:.1} s{}), {} tok at {:.1} t/s, drafted {}, accepted {}, {:.1} ms per round{}",
-            self.requests, prompt.len(), prompt.len() - fed.keep, t_prompt, if encoded > 0 { format!(", of that {encoded} image(s) encoded in {t_encode:.2} s") } else { String::new() }, r.tokens.len(), r.tokens.len() as f64 / r.seconds.max(1e-9), r.drafted, r.accepted, 1e3 * r.seconds / rounds as f64,
-            if stopped_at { ", ended at a stop string" } else if r.stopped { ", the client left" } else { "" }
+            self.requests,
+            prompt.len(),
+            prompt.len() - fed.keep,
+            t_prompt,
+            if encoded > 0 { format!(", of that {encoded} image(s) encoded in {t_encode:.2} s") } else { String::new() },
+            r.tokens.len(),
+            r.tokens.len() as f64 / r.seconds.max(1e-9),
+            r.drafted,
+            r.accepted,
+            1e3 * r.seconds / rounds as f64,
+            if stopped_at {
+                ", ended at a stop string"
+            } else if r.stopped {
+                ", the client left"
+            } else {
+                ""
+            }
         );
         if r.stopped && !stopped_at {
             return Err(Fail::Gone);
         }
-        let finish = Json::str(if !r.ended && !stopped_at { "length" } else if calls.is_empty() { "stop" } else { "tool_calls" });
-        let usage = obj([("prompt_tokens", Json::Int(prompt.len() as i64)), ("completion_tokens", Json::Int(r.tokens.len() as i64)), ("total_tokens", Json::Int((prompt.len() + r.tokens.len()) as i64))]);
+        let finish = Json::str(if !r.ended && !stopped_at {
+            "length"
+        } else if calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        });
+        let usage = obj([
+            ("prompt_tokens", Json::Int(prompt.len() as i64)),
+            ("completion_tokens", Json::Int(r.tokens.len() as i64)),
+            ("total_tokens", Json::Int((prompt.len() + r.tokens.len()) as i64)),
+        ]);
         let timings = obj([
             ("cache_n", Json::Int(fed.keep as i64)),
             ("prompt_n", Json::Int((prompt.len() - fed.keep) as i64)),
@@ -746,12 +841,25 @@ impl Engine<'_> {
             last.push(("timings".to_string(), timings));
             send(stream, Json::Obj(last))?;
             if with_usage {
-                send(stream, obj([("id", Json::str(&id)), ("object", Json::str("chat.completion.chunk")), ("created", Json::Int(created)), ("model", Json::str(name)), ("choices", Json::Arr(Vec::new())), ("usage", usage)]))?;
+                send(
+                    stream,
+                    obj([
+                        ("id", Json::str(&id)),
+                        ("object", Json::str("chat.completion.chunk")),
+                        ("created", Json::Int(created)),
+                        ("model", Json::str(name)),
+                        ("choices", Json::Arr(Vec::new())),
+                        ("usage", usage),
+                    ]),
+                )?;
             }
             return event(stream, "[DONE]").map_err(|_| Fail::Gone);
         }
         // content is null where there are only calls, as the API has it
-        let mut message = vec![("role".to_string(), Json::str("assistant")), ("content".to_string(), if content.is_empty() && !calls.is_empty() { Json::Null } else { Json::Str(content) })];
+        let mut message = vec![
+            ("role".to_string(), Json::str("assistant")),
+            ("content".to_string(), if content.is_empty() && !calls.is_empty() { Json::Null } else { Json::Str(content) }),
+        ];
         if !reasoning.is_empty() {
             message.push(("reasoning_content".to_string(), Json::Str(reasoning)));
         }
@@ -786,17 +894,49 @@ impl Engine<'_> {
         let post = req.method == "POST";
         let sent = match req.path.as_str() {
             "/health" | "/v1/health" if get => respond(stream, 200, &obj([("status", Json::str("ok"))])),
-            "/v1/models" | "/models" if get => respond(stream, 200, &obj([("object", Json::str("list")), ("data", Json::Arr(vec![obj([("id", Json::str(self.name)), ("object", Json::str("model")), ("created", Json::Int(now())), ("owned_by", Json::str("elbowroom")), ("architecture", obj([("input_modalities", Json::Arr(if self.eye.is_some() { vec![Json::str("text"), Json::str("image")] } else { vec![Json::str("text")] }))]))])]))])),
+            "/v1/models" | "/models" if get => respond(
+                stream,
+                200,
+                &obj([
+                    ("object", Json::str("list")),
+                    (
+                        "data",
+                        Json::Arr(vec![obj([
+                            ("id", Json::str(self.name)),
+                            ("object", Json::str("model")),
+                            ("created", Json::Int(now())),
+                            ("owned_by", Json::str("elbowroom")),
+                            (
+                                "architecture",
+                                obj([(
+                                    "input_modalities",
+                                    Json::Arr(if self.eye.is_some() { vec![Json::str("text"), Json::str("image")] } else { vec![Json::str("text")] }),
+                                )]),
+                            ),
+                        ])]),
+                    ),
+                ]),
+            ),
             "/v1/chat/completions" | "/chat/completions" if post => {
                 // a stream has its header out already when something fails
                 let streamed = |stream: &mut TcpStream, status: u16, kind: &str, message: &str| event(stream, &error_body(status, kind, message).dump());
-                let streaming = std::str::from_utf8(&req.body).ok().and_then(|t| Json::parse(t).ok()).is_some_and(|b| b.get("stream") == Some(&Json::Bool(true)));
+                let streaming =
+                    std::str::from_utf8(&req.body).ok().and_then(|t| Json::parse(t).ok()).is_some_and(|b| b.get("stream") == Some(&Json::Bool(true)));
                 match self.chat(stream, &req.body) {
                     Ok(()) | Err(Fail::Gone) => Ok(()),
                     Err(Fail::Request(status, kind, message)) => respond(stream, status, &error_body(status, kind, &message)),
                     Err(Fail::Engine(message)) => {
-                        eprintln!("request {}: {message}; the trunk held {} tokens and {} image(s)", self.requests, self.ctx.len(), self.eye.as_ref().map_or(0, |e| e.held.len()));
-                        let _ = if streaming { streamed(stream, 500, "server_error", &message) } else { respond(stream, 500, &error_body(500, "server_error", &message)) };
+                        eprintln!(
+                            "request {}: {message}; the trunk held {} tokens and {} image(s)",
+                            self.requests,
+                            self.ctx.len(),
+                            self.eye.as_ref().map_or(0, |e| e.held.len())
+                        );
+                        let _ = if streaming {
+                            streamed(stream, 500, "server_error", &message)
+                        } else {
+                            respond(stream, 500, &error_body(500, "server_error", &message))
+                        };
                         // what the trunk holds is not known now
                         self.ctx.clear();
                         self.copies.cut(0);
@@ -808,7 +948,9 @@ impl Engine<'_> {
                     }
                 }
             }
-            "/health" | "/v1/health" | "/v1/models" | "/models" | "/v1/chat/completions" | "/chat/completions" => respond(stream, 405, &error_body(405, "invalid_request_error", &format!("{} does not take {}", req.path, req.method))),
+            "/health" | "/v1/health" | "/v1/models" | "/models" | "/v1/chat/completions" | "/chat/completions" => {
+                respond(stream, 405, &error_body(405, "invalid_request_error", &format!("{} does not take {}", req.path, req.method)))
+            }
             _ => respond(stream, 404, &error_body(404, "not_found_error", &format!("no such path: {}", req.path))),
         };
         let _ = sent;
@@ -878,8 +1020,30 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
         crate::hip::take_peak();
     }
     println!("sampling: {}", sampler.describe());
-    println!("listening on http://127.0.0.1:{} as {}, context {} tokens, at most {} kept copies of the carried state, a prompt read {} tokens at a time", o.port, o.name, o.n_ctx, o.copies, o.read);
-    let mut engine = Engine { fwd, ctx: Vec::new(), copies: Copies { kept: Vec::new(), most: o.copies }, im_start, sampler, tok: &tok, end, think_end, call_start, call_end, n_ctx: o.n_ctx, draft: o.draft, budget_message: &o.budget_message, effort, name: &o.name, requests: 0, ignored: String::new(), eye };
+    println!(
+        "listening on http://127.0.0.1:{} as {}, context {} tokens, at most {} kept copies of the carried state, a prompt read {} tokens at a time",
+        o.port, o.name, o.n_ctx, o.copies, o.read
+    );
+    let mut engine = Engine {
+        fwd,
+        ctx: Vec::new(),
+        copies: Copies { kept: Vec::new(), most: o.copies },
+        im_start,
+        sampler,
+        tok: &tok,
+        end,
+        think_end,
+        call_start,
+        call_end,
+        n_ctx: o.n_ctx,
+        draft: o.draft,
+        budget_message: &o.budget_message,
+        effort,
+        name: &o.name,
+        requests: 0,
+        ignored: String::new(),
+        eye,
+    };
     for conn in listener.incoming() {
         match conn {
             Ok(mut stream) => engine.handle(&mut stream)?,
