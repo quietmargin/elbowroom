@@ -79,7 +79,10 @@ esac
 (( vram == 0 || vram >= 15000 )) || note "the Q6 model wants a 16 GB card. Smaller quants for smaller cards are planned."
 [ ! -e /dev/kfd ] || { [ -r /dev/kfd ] && [ -w /dev/kfd ]; } || note "you may not use /dev/kfd. Add yourself to its group ($(stat -c %G /dev/kfd)) and log in again."
 ram=$(awk '/^MemTotal/ { print int($2 / 1048576) }' /proc/meminfo)
-if (( ram >= 56 )); then ok "$ram GiB of RAM"; else note "$ram GiB of RAM. It was built with 64 GB; the experts alone take 25 GiB."; fi
+# the system keeps some of what is built in: 64 GB show as 60 to 62 GiB
+if (( ram >= 44 )); then ok "$ram GiB of RAM"
+elif (( ram >= 28 )); then note "$ram GiB of RAM. The engine takes about 26 GiB of it while it runs, so keep little else open. Untested at this size."
+else note "$ram GiB of RAM is too little: the engine takes about 26 GiB."; fi
 ask "[c]ontinue or [q]uit? (c)" cq; [ "$answer" = c ] || stop
 
 bold "2 of 6: basic tools"

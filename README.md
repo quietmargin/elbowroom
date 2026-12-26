@@ -32,7 +32,7 @@ Speeds are from the machine above, with drafting on.
 |---|---|---|
 | System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora |
 | Card | RDNA 4 with 16 GB or more. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
-| RAM | 64 GB. 48 GB may do | 64 GB |
+| RAM | 48 GB recommended. 32 GB should be possible with little else running | 64 GB |
 | Disk | 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 17 GB more for AMD's ROCm kit | NVMe SSD |
 
 The R9700 uses the same chip as the RX 9070 XT, and the kernels also compile for the RX 9060 series. Both are untested.
