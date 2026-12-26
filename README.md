@@ -87,8 +87,6 @@ You should be able to trust what you run. Elbowroom is kept small on purpose, so
 ## Known issues
 
 - **A rare wrong token while reading a long prompt.** In the last two searches, one token's values came out different once in about 12,800 reads of the same prompt. Earlier builds showed it more often. When it happens a reply can take other words; it does not crash. The cause is not known.
-- One request at a time; others wait.
-- The first request after a start can be slower if the model file is not in the disk cache.
 - The text of a control token inside a message (say `<|im_end|>` in a file a tool reads) is read as that token. llama-server does the same.
 
 ## More
