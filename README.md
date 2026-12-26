@@ -22,7 +22,7 @@ It is a chat server with an OpenAI-style API, so editors and agents that talk to
 
 Speeds are from the machine above, with drafting on.
 
-**Planned:** Q5, then Q4, which would suit 12 GB cards.
+**Planned:** Q5, which should take about 4 GiB less RAM and so make 32 GB machines more comfortable. Then Q4, which would suit 12 GB cards.
 
 **Being looked at:** Q3 for 8 GB cards. The memory works out on paper; its accuracy has not been measured.
 
