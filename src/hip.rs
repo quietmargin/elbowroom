@@ -149,8 +149,8 @@ pub fn regroup_q8_0(rows: &[&[u8]], n_in: usize) -> Vec<u8> {
     let n_blk = n_in / 32;
     let mut out = vec![0u8; rows.len().div_ceil(16) * n_blk * Q8G_REC];
     for (r, row) in rows.iter().enumerate() {
-        assert!(n_in % 32 == 0 && row.len() == n_blk * 34, "regroup_q8_0: not a Q8_0 row of this length");
-        for (b, blk) in row.chunks_exact(34).enumerate() {
+        assert!(n_in.is_multiple_of(32) && row.len() == n_blk * 34, "regroup_q8_0: not a Q8_0 row of this length");
+        for (b, blk) in row.as_chunks::<34>().0.iter().enumerate() {
             let rec = &mut out[(r / 16 * n_blk + b) * Q8G_REC..][..Q8G_REC];
             rec[r % 16 * 2..][..2].copy_from_slice(&blk[..2]);
             rec[32 + r % 16 * 32..][..32].copy_from_slice(&blk[2..]);
@@ -204,7 +204,7 @@ pub const MVS_MIN: usize = 8;
 
 /// The kind of `elb_mvt*_q8_0` for a product, if it is faster there than the wide kernel (timed on gfx1201).
 pub fn mvt_kind(n_in: usize, n_out: usize, n_tok: usize) -> Option<usize> {
-    if n_out % 16 != 0 {
+    if !n_out.is_multiple_of(16) {
         return None;
     }
     let (kind, least) = match n_in {
@@ -267,7 +267,7 @@ pub fn free_waits() -> (usize, f64) {
 /// their size. ELBOW_FREE_NOWAIT: no wait.
 fn wait_freed() {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let (base, freed, made) = std::mem::replace(&mut *FREED.lock().unwrap(), (None, 0, 0));
+    let (base, freed, made) = std::mem::take(&mut *FREED.lock().unwrap());
     if freed == 0 || *OFF.get_or_init(|| std::env::var_os("ELBOW_FREE_NOWAIT").is_some()) {
         return;
     }
@@ -320,7 +320,7 @@ impl<T: Copy> DevBuf<T> {
 
     /// A view of `len` values from `offset` on. The caller keeps the parent alive while the view is in use.
     pub fn slice(&self, offset: usize, len: usize) -> DevBuf<T> {
-        assert!(offset.checked_add(len).map_or(false, |end| end <= self.len), "slice outside the buffer");
+        assert!(offset.checked_add(len).is_some_and(|end| end <= self.len), "slice outside the buffer");
         DevBuf { ptr: unsafe { (self.ptr as *mut T).add(offset) as *mut c_void }, len, owned: false, _t: std::marker::PhantomData }
     }
 }
@@ -342,7 +342,7 @@ impl Pinned {
 
     /// Copies `data` into the memory at `offset`, on the host.
     pub fn write(&mut self, offset: usize, data: &[u8]) {
-        assert!(offset.checked_add(data.len()).map_or(false, |end| end <= self.len), "write outside the pinned memory");
+        assert!(offset.checked_add(data.len()).is_some_and(|end| end <= self.len), "write outside the pinned memory");
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.host.add(offset), data.len()) };
     }
 }
@@ -655,7 +655,7 @@ impl Gpu {
 
     /// elb_embd_q8_0(const uint8_t * W, int token, int n_embd, int hc, float * out)
     pub fn embd_q8_0(&self, k: &Kernel, w: &DevBuf<u8>, token: u32, n_embd: usize, hc: usize, out: &DevBuf<f32>) -> Result<(), String> {
-        need(n_embd % 32 == 0 && w.len % (n_embd / 32 * 34) == 0, "embd_q8_0: bad table size")?;
+        need(n_embd.is_multiple_of(32) && w.len.is_multiple_of(n_embd / 32 * 34), "embd_q8_0: bad table size")?;
         need((token as usize) < w.len / (n_embd / 32 * 34), "embd_q8_0: token out of range")?;
         need(out.len == n_embd * hc, "embd_q8_0: bad output size")?;
         let (token, n, hc) = (token as i32, n_embd as i32, hc as i32);
@@ -674,7 +674,7 @@ impl Gpu {
         hc: usize,
         out: &DevBuf<f32>,
     ) -> Result<(), String> {
-        need(n_embd % 32 == 0 && w.len % (n_embd / 32 * 34) == 0, "embd_n_q8_0: bad table size")?;
+        need(n_embd.is_multiple_of(32) && w.len.is_multiple_of(n_embd / 32 * 34), "embd_n_q8_0: bad table size")?;
         need(n_tok >= 1 && tokens.len >= n_tok && out.len == n_tok * n_embd * hc, "embd_n_q8_0: bad sizes")?;
         let (nt, n, hc) = (n_tok as i32, n_embd as i32, hc as i32);
         unsafe { self.launch(k, ((n_tok * n_embd) as u32).div_ceil(256), 256, &mut args![w.ptr, tokens.ptr, nt, n, hc, out.ptr]) }
@@ -682,7 +682,7 @@ impl Gpu {
 
     /// elb_embd_rows(const float * rows, int n_tok, int n_embd, int hc, float * out)
     pub fn embd_rows(&self, k: &Kernel, rows: &DevBuf<f32>, n_embd: usize, hc: usize, out: &DevBuf<f32>) -> Result<(), String> {
-        need(n_embd > 0 && rows.len % n_embd == 0 && rows.len > 0 && out.len == rows.len * hc, "embd_rows: bad sizes")?;
+        need(n_embd > 0 && rows.len.is_multiple_of(n_embd) && rows.len > 0 && out.len == rows.len * hc, "embd_rows: bad sizes")?;
         let (nt, n, h) = ((rows.len / n_embd) as i32, n_embd as i32, hc as i32);
         unsafe { self.launch(k, (rows.len as u32).div_ceil(256), 256, &mut args![rows.ptr, nt, n, h, out.ptr]) }
     }
@@ -699,9 +699,9 @@ impl Gpu {
         xn: &DevBuf<f32>,
         q: Option<(&DevBuf<i8>, &DevBuf<f32>)>,
     ) -> Result<(), String> {
-        need(gain.len % n_embd == 0 && gain.len > 0 && res.len % gain.len == 0 && xn.len == res.len, "hc_norm: size mismatch")?;
+        need(gain.len.is_multiple_of(n_embd) && gain.len > 0 && res.len.is_multiple_of(gain.len) && xn.len == res.len, "hc_norm: size mismatch")?;
         if let Some((q, dq)) = q {
-            need(n_embd % 256 == 0 && q.len >= res.len && dq.len >= res.len / 32, "hc_norm: quantized output too small")?;
+            need(n_embd.is_multiple_of(256) && q.len >= res.len && dq.len >= res.len / 32, "hc_norm: quantized output too small")?;
         }
         let (qp, dp) = q.map_or((ptr::null_mut(), ptr::null_mut()), |(q, d)| (q.ptr, d.ptr));
         let (n, gs) = (n_embd as i32, (gain.len / n_embd) as i32);
@@ -709,7 +709,6 @@ impl Gpu {
     }
 
     /// elb_hc_combine_norm: `hc_combine` of a layer's output into `res`, then `hc_norm` of `res` into `xn` and (q, dq).
-    #[allow(clippy::too_many_arguments)]
     pub fn hc_combine_norm(
         &self,
         k: &Kernel,
@@ -727,8 +726,11 @@ impl Gpu {
     ) -> Result<(), String> {
         let n_tok = out.n_tok(n_embd)?;
         need(n_tok >= 1 && res.len == n_tok * n_embd * hc && inject.len >= (n_tok - 1) * stride + hc, "hc_combine_norm: size mismatch")?;
-        need(gain.len % n_embd == 0 && gain.len > 0 && res.len % gain.len == 0 && xn.len == res.len, "hc_combine_norm: gain size mismatch")?;
-        need(n_embd % 1024 == 0 && n_embd <= 4096 && q.len >= res.len && dq.len >= res.len / 32, "hc_combine_norm: bad width or quantized output too small")?;
+        need(gain.len.is_multiple_of(n_embd) && gain.len > 0 && res.len.is_multiple_of(gain.len) && xn.len == res.len, "hc_combine_norm: gain size mismatch")?;
+        need(
+            n_embd.is_multiple_of(1024) && n_embd <= 4096 && q.len >= res.len && dq.len >= res.len / 32,
+            "hc_combine_norm: bad width or quantized output too small",
+        )?;
         let (n, h, st, gs) = (n_embd as i32, hc as i32, stride as i32, (gain.len / n_embd) as i32);
         let null = ptr::null_mut::<c_void>();
         let (bo, down, weights, shexp, gate, top) = match out {
@@ -748,14 +750,13 @@ impl Gpu {
     /// elb_quant_q8_0(const float * x, int n_blk, int8_t * q, float * d)
     /// Quantizes the first `n` values of `x`.
     pub fn quant_q8_0(&self, k: &Kernel, x: &DevBuf<f32>, n: usize, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
-        need(n % 32 == 0 && n <= x.len && n <= q.len && n / 32 <= d.len, "quant_q8_0: size mismatch")?;
+        need(n.is_multiple_of(32) && n <= x.len && n <= q.len && n / 32 <= d.len, "quant_q8_0: size mismatch")?;
         let n_blk = (n / 32) as i32;
         unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![x.ptr, n_blk, q.ptr, d.ptr]) }
     }
 
     /// elb_mv_q8_0(const uint8_t * W, const int8_t * xq, const float * xd, float * y, int n_in, int n_out, float scale,
     ///             int silu_rows, int n_tok, int x_stride, int y_stride)
-    #[allow(clippy::too_many_arguments)]
     pub fn mv_q8_0_n(
         &self,
         k: &Kernel,
@@ -775,7 +776,6 @@ impl Gpu {
     }
 
     /// elb_mv_q8_0_rows: y[i] = W[rows[i], :] . x for the first `n_rows` of `rows`; W has `n_out` rows.
-    #[allow(clippy::too_many_arguments)]
     pub fn mv_q8_0_rows(
         &self,
         k: &Kernel,
@@ -788,14 +788,13 @@ impl Gpu {
         xd: &DevBuf<f32>,
         y: &DevBuf<f32>,
     ) -> Result<(), String> {
-        need(n_in % 32 == 0 && w.len == n_out * (n_in / 32 * 34), "mv_q8_0_rows: weight size mismatch")?;
+        need(n_in.is_multiple_of(32) && w.len == n_out * (n_in / 32 * 34), "mv_q8_0_rows: weight size mismatch")?;
         need(n_rows >= 1 && n_rows <= rows.len && xq.len >= n_in && xd.len >= n_in / 32 && y.len >= n_rows, "mv_q8_0_rows: size mismatch")?;
         let (nr, ni) = (n_rows as i32, n_in as i32);
         unsafe { self.launch(k, (n_rows as u32).div_ceil(32), 1024, &mut args![w.ptr, rows.ptr, nr, xq.ptr, xd.ptr, y.ptr, ni]) }
     }
 
     /// `mv_q8_0_n` that also writes the complete blocks of 32 rows of y quantized for a Q8_0 product, to `yq`.
-    #[allow(clippy::too_many_arguments)]
     pub fn mv_q8_0_q(
         &self,
         k: &Kernel,
@@ -812,14 +811,14 @@ impl Gpu {
         y_stride: usize,
         yq: Option<(&DevBuf<i8>, &DevBuf<f32>)>,
     ) -> Result<(), String> {
-        need(n_in % 32 == 0 && w.len == n_out * (n_in / 32 * 34), "mv_q8_0: weight size mismatch")?;
-        need(n_tok >= 1 && x_stride % 32 == 0 && x_stride >= n_in && y_stride >= n_out, "mv_q8_0: bad strides")?;
+        need(n_in.is_multiple_of(32) && w.len == n_out * (n_in / 32 * 34), "mv_q8_0: weight size mismatch")?;
+        need(n_tok >= 1 && x_stride.is_multiple_of(32) && x_stride >= n_in && y_stride >= n_out, "mv_q8_0: bad strides")?;
         let last = n_tok - 1;
         need(xq.len >= last * x_stride + n_in && xd.len >= (last * x_stride + n_in) / 32 && y.len >= last * y_stride + n_out, "mv_q8_0: vector size mismatch")?;
         let (n_in, n_out_i, silu) = (n_in as i32, n_out as i32, silu_rows as i32);
         let (nt, xs, ys) = (n_tok as i32, x_stride as i32, y_stride as i32);
         if let Some((q, d)) = yq {
-            need(y_stride % 32 == 0 && q.len >= n_tok * y_stride && d.len >= n_tok * y_stride / 32, "mv_q8_0: quantized output too small")?;
+            need(y_stride.is_multiple_of(32) && q.len >= n_tok * y_stride && d.len >= n_tok * y_stride / 32, "mv_q8_0: quantized output too small")?;
         }
         let (yq_p, yd_p) = yq.map_or((ptr::null_mut(), ptr::null_mut()), |(q, d)| (q.ptr, d.ptr));
         let grid = (n_tok.div_ceil(4) * n_out.div_ceil(32)) as u32;
@@ -829,7 +828,6 @@ impl Gpu {
     /// y[t][r] = scale * (W[r, :] . x[t]) for `n_tok` tokens, rows below `silu_rows` with SiLU after the scale. `w`
     /// is from `regroup_q8_0` and has `n_out` rows; x is as `quant_q8_0` writes it. The same bits for any number
     /// of tokens.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvg_q8_0(
         &self,
         w: &DevBuf<u8>,
@@ -873,8 +871,8 @@ impl Gpu {
             return Ok(());
         }
         let n_out: usize = parts.iter().map(|p| p.1).sum();
-        need(n_in % (32 * Q8G_SEG) == 0 && n_in <= 1024 * Q8G_SEG && w.len == rec(n_out), "mvg_q8_0_parts: weight size mismatch")?;
-        need(n_tok >= 1 && x_stride % 32 == 0 && x_stride >= n_in, "mvg_q8_0_parts: bad stride")?;
+        need(n_in.is_multiple_of(32 * Q8G_SEG) && n_in <= 1024 * Q8G_SEG && w.len == rec(n_out), "mvg_q8_0_parts: weight size mismatch")?;
+        need(n_tok >= 1 && x_stride.is_multiple_of(32) && x_stride >= n_in, "mvg_q8_0_parts: bad stride")?;
         let last = n_tok - 1;
         need(xq.len >= last * x_stride + n_in && xd.len >= (last * x_stride + n_in) / 32, "mvg_q8_0_parts: vector size mismatch")?;
         need(parts.iter().all(|&(y, rows, stride)| stride >= rows && y.len >= last * stride + rows), "mvg_q8_0_parts: output too small")?;
@@ -904,7 +902,6 @@ impl Gpu {
     }
 
     /// out[t] = silu(Wg . x[t]) * (Wu . x[t]) for `n_tok` tokens: [n_tok][n_ff]. `w` is from `regroup_q8_0_glu`.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvg_glu_q8_0(
         &self,
         w: &DevBuf<u8>,
@@ -916,11 +913,10 @@ impl Gpu {
         n_tok: usize,
         x_stride: usize,
     ) -> Result<(), String> {
-        need(n_ff % 8 == 0 && out.len >= n_tok * n_ff, "mvg_glu_q8_0: output too small")?;
+        need(n_ff.is_multiple_of(8) && out.len >= n_tok * n_ff, "mvg_glu_q8_0: output too small")?;
         self.mvg_launch(true, w, n_in, 2 * n_ff, xq, xd, out, 1.0, 0, n_tok, x_stride, n_ff)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn mvg_launch(
         &self,
         glu: bool,
@@ -937,8 +933,8 @@ impl Gpu {
         y_stride: usize,
     ) -> Result<(), String> {
         let (n_blk, n_rg) = (n_in / 32, n_out.div_ceil(16));
-        need(n_in % (32 * Q8G_SEG) == 0 && n_in <= 1024 * Q8G_SEG && w.len == n_rg * n_blk * Q8G_REC, "mvg_q8_0: weight size mismatch")?;
-        need(n_tok >= 1 && x_stride % 32 == 0 && x_stride >= n_in, "mvg_q8_0: bad stride")?;
+        need(n_in.is_multiple_of(32 * Q8G_SEG) && n_in <= 1024 * Q8G_SEG && w.len == n_rg * n_blk * Q8G_REC, "mvg_q8_0: weight size mismatch")?;
+        need(n_tok >= 1 && x_stride.is_multiple_of(32) && x_stride >= n_in, "mvg_q8_0: bad stride")?;
         let last = n_tok - 1;
         need(xq.len >= last * x_stride + n_in && xd.len >= (last * x_stride + n_in) / 32, "mvg_q8_0: vector size mismatch")?;
         let mut held = self.mvg.borrow_mut();
@@ -999,7 +995,6 @@ impl Gpu {
 
     /// The product of `mvw_q8_0_wide` with elb_mvt*_q8_0, the same bits: `kind` is from `mvt_kind`. The tokens go in
     /// runs that `part` has room for; each run first gets its scales as elb_xd_t writes them.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvt_q8_0(
         &self,
         kind: usize,
@@ -1017,12 +1012,12 @@ impl Gpu {
     ) -> Result<(), String> {
         let (nbv, m) = MVT_KINDS[kind];
         let n_blk = n_in / 32;
-        need(n_in % 32 == 0 && n_out % 16 == 0 && w.len == n_out * n_blk * 34, "mvt_q8_0: weight size mismatch")?;
+        need(n_in.is_multiple_of(32) && n_out.is_multiple_of(16) && w.len == n_out * n_blk * 34, "mvt_q8_0: weight size mismatch")?;
         need(
             n_blk.is_power_of_two() && n_blk >= nbv * m && (nbv == 1 || n_blk == 32 * nbv) && n_blk <= 32 * nbv,
             "mvt_q8_0: not the kind for this row length",
         )?;
-        need(n_tok >= 1 && x_stride % 32 == 0 && x_stride >= n_in && y_stride >= n_out, "mvt_q8_0: bad strides")?;
+        need(n_tok >= 1 && x_stride.is_multiple_of(32) && x_stride >= n_in && y_stride >= n_out, "mvt_q8_0: bad strides")?;
         let last = n_tok - 1;
         need(
             xq.len >= last * x_stride + n_in && xd.len >= (last * x_stride + n_in) / 32 && y.len >= last * y_stride + n_out,
@@ -1058,7 +1053,6 @@ impl Gpu {
 
     /// elb_mvw*_q8_0: `mv_q8_0_n` with a row read once per `chunk` tokens and a token's values once per `rows`
     /// rows. `k` is the kernel for this `n_in` and `rows`, see `mvw_name`.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvw_q8_0_wide(
         &self,
         k: &Kernel,
@@ -1076,8 +1070,8 @@ impl Gpu {
         chunk: usize,
         rows: usize,
     ) -> Result<(), String> {
-        need(n_in % 32 == 0 && n_in <= 8192 && w.len == n_out * (n_in / 32 * 34), "mvw_q8_0: weight size mismatch")?;
-        need(n_tok >= 1 && chunk >= 1 && x_stride % 32 == 0 && x_stride >= n_in && y_stride >= n_out, "mvw_q8_0: bad strides")?;
+        need(n_in.is_multiple_of(32) && n_in <= 8192 && w.len == n_out * (n_in / 32 * 34), "mvw_q8_0: weight size mismatch")?;
+        need(n_tok >= 1 && chunk >= 1 && x_stride.is_multiple_of(32) && x_stride >= n_in && y_stride >= n_out, "mvw_q8_0: bad strides")?;
         let last = n_tok - 1;
         need(
             xq.len >= last * x_stride + n_in && xd.len >= (last * x_stride + n_in) / 32 && y.len >= last * y_stride + n_out,
@@ -1091,7 +1085,6 @@ impl Gpu {
 
     /// elb_hc_mixed(const float * xn, const float * gate, int n_embd, int hc, float * mixed, int n_tok)
     /// `mixed` also quantized for a Q8_0 product (q0, d0) and for a Q6_K product (qk, dk).
-    #[allow(clippy::too_many_arguments)]
     pub fn hc_mixed(
         &self,
         k: &Kernel,
@@ -1106,7 +1099,7 @@ impl Gpu {
         dk: &DevBuf<f32>,
     ) -> Result<(), String> {
         let len = mixed.len;
-        need(len % n_embd == 0 && len % 256 == 0 && len > 0 && xn.len == len * hc && gate.len == xn.len, "hc_mixed: size mismatch")?;
+        need(len.is_multiple_of(n_embd) && len.is_multiple_of(256) && len > 0 && xn.len == len * hc && gate.len == xn.len, "hc_mixed: size mismatch")?;
         need(q0.len >= len && d0.len >= len / 32 && qk.len >= len && dk.len >= len / 256, "hc_mixed: quantized output too small")?;
         let (n, hc, nt) = (n_embd as i32, hc as i32, (len / n_embd) as i32);
         unsafe { self.launch(k, (len / 256) as u32, 256, &mut args![xn.ptr, gate.ptr, n, hc, mixed.ptr, nt, q0.ptr, d0.ptr, qk.ptr, dk.ptr]) }
@@ -1180,14 +1173,14 @@ impl Gpu {
         out: &DevBuf<f32>,
         pre: Option<&DevBuf<f32>>,
     ) -> Result<(), String> {
-        need(t >= 1 && t <= T_MAX && taps >= 2 && d % 32 == 0 && d > 0, "gdn_conv_l2: bad sizes")?;
+        need((1..=T_MAX).contains(&t) && taps >= 2 && d.is_multiple_of(32) && d > 0, "gdn_conv_l2: bad sizes")?;
         let channels = taps_w.len / taps;
         need(
-            channels % d == 0 && taps_w.len == channels * taps && hist.cur().len == channels * (taps - 1) && n_l2 <= channels / d,
+            channels.is_multiple_of(d) && taps_w.len == channels * taps && hist.cur().len == channels * (taps - 1) && n_l2 <= channels / d,
             "gdn_conv_l2: size mismatch",
         )?;
         need(
-            x_stride >= channels && x.len >= (t - 1) * x_stride + channels && out.len >= t * channels && pre.map_or(true, |p| p.len >= t * channels),
+            x_stride >= channels && x.len >= (t - 1) * x_stride + channels && out.len >= t * channels && pre.is_none_or(|p| p.len >= t * channels),
             "gdn_conv_l2: buffer too small",
         )?;
         let ho = Self::ring_outs(hist, t);
@@ -1204,7 +1197,6 @@ impl Gpu {
     }
 
     /// elb_gdn_conv_l2_w: `gdn_conv_l2` for any number of tokens; `hist_out` gets the history after the last one.
-    #[allow(clippy::too_many_arguments)]
     pub fn gdn_conv_l2_w(
         &self,
         k: &Kernel,
@@ -1220,10 +1212,14 @@ impl Gpu {
         t: usize,
         out: &DevBuf<f32>,
     ) -> Result<(), String> {
-        need(t >= 1 && taps >= 2 && d % 32 == 0 && d > 0, "gdn_conv_l2_w: bad sizes")?;
+        need(t >= 1 && taps >= 2 && d.is_multiple_of(32) && d > 0, "gdn_conv_l2_w: bad sizes")?;
         let channels = taps_w.len / taps;
         need(
-            channels % d == 0 && taps_w.len == channels * taps && hist.len == channels * (taps - 1) && hist_out.len == hist.len && n_l2 <= channels / d,
+            channels.is_multiple_of(d)
+                && taps_w.len == channels * taps
+                && hist.len == channels * (taps - 1)
+                && hist_out.len == hist.len
+                && n_l2 <= channels / d,
             "gdn_conv_l2_w: size mismatch",
         )?;
         need(x_stride >= channels && x.len >= (t - 1) * x_stride + channels && out.len >= t * channels, "gdn_conv_l2_w: buffer too small")?;
@@ -1241,13 +1237,12 @@ impl Gpu {
     /// True when the delta-net steps run with 4 state rows a wave (elb_gdn_steps_c and elb_gdn_steps_cw):
     /// another order of sums than the kernels of before, the same for a step and a read. ELBOW_GDN_OLD keeps those.
     fn gdn_rows4(&self, d: usize, vh: usize) -> bool {
-        !self.gdn_old && d % 8 == 0 && d <= 128 && (vh * d) % 4 == 0
+        !self.gdn_old && d.is_multiple_of(8) && d <= 128 && (vh * d).is_multiple_of(4)
     }
 
     /// elb_gdn_steps_w: `gdn_steps` for any number of tokens; `s_out` gets the state after the last one.
     /// `k` is elb_gdn_steps_w, elb_gdn_gates, elb_gdn_steps_w2 and elb_gdn_steps_cw; the last two take the gates
     /// worked out once per token and head in `gates`, [t][2 * v_heads]. ELBOW_GDN_SLOW keeps the first.
-    #[allow(clippy::too_many_arguments)]
     pub fn gdn_steps_w(
         &self,
         k: [&Kernel; 4],
@@ -1266,7 +1261,7 @@ impl Gpu {
         let vh = a.len;
         let channels = (2 * k_heads + vh) * d;
         need(
-            t >= 1 && d % 32 == 0 && d > 0 && d <= 256 && k_heads > 0 && dt_bias.len == vh && s.len == vh * d * d && s_out.len == s.len,
+            t >= 1 && d.is_multiple_of(32) && d > 0 && d <= 256 && k_heads > 0 && dt_bias.len == vh && s.len == vh * d * d && s_out.len == s.len,
             "gdn_steps_w: size mismatch",
         )?;
         need(qkv.len >= t * channels && ba.len >= t * 2 * vh && attn.len >= t * vh * d, "gdn_steps_w: buffer too small")?;
@@ -1312,7 +1307,10 @@ impl Gpu {
     ) -> Result<(), String> {
         let vh = a.len;
         let channels = (2 * k_heads + vh) * d;
-        need(t >= 1 && t <= T_MAX && d % 32 == 0 && d > 0 && k_heads > 0 && dt_bias.len == vh && s.cur().len == vh * d * d, "gdn_steps: size mismatch")?;
+        need(
+            (1..=T_MAX).contains(&t) && d.is_multiple_of(32) && d > 0 && k_heads > 0 && dt_bias.len == vh && s.cur().len == vh * d * d,
+            "gdn_steps: size mismatch",
+        )?;
         need(qkv.len >= t * channels && ba.len >= t * 2 * vh && attn.len >= t * vh * d, "gdn_steps: buffer too small")?;
         let so = Self::ring_outs(s, t);
         let (c, da, kh, vha, nt) = (channels as i32, d as i32, k_heads as i32, vh as i32, t as i32);
@@ -1345,7 +1343,7 @@ impl Gpu {
         dq: &DevBuf<f32>,
     ) -> Result<(), String> {
         let d = gain.len;
-        need(t >= 1 && d % 32 == 0 && d > 0 && inner % d == 0 && z_at + inner <= z_stride, "gdn_norm_gate_q: bad sizes")?;
+        need(t >= 1 && d.is_multiple_of(32) && d > 0 && inner.is_multiple_of(d) && z_at + inner <= z_stride, "gdn_norm_gate_q: bad sizes")?;
         need(
             attn.len >= t * inner && out.len >= t * inner && q.len >= t * inner && dq.len >= t * inner / 32 && qkvz.len >= t * z_stride,
             "gdn_norm_gate_q: buffer too small",
@@ -1373,7 +1371,6 @@ impl Gpu {
 impl Gpu {
     /// `mv_f32_n` for two matrices of one x, `k2` is elb_mv2_f32: one launch for fewer than 8 tokens, else and with
     /// ELBOW_NO_MERGE a launch each. The same bits.
-    #[allow(clippy::too_many_arguments)]
     pub fn mv2_f32_n(
         &self,
         k: &Kernel,
@@ -1389,7 +1386,7 @@ impl Gpu {
             self.mv_f32_n(k, w0, x, y0, n_tok)?;
             return self.mv_f32_n(k, w1, x, y1, n_tok);
         }
-        need(n_tok >= 1 && x.len % n_tok == 0 && y0.len % n_tok == 0 && y1.len % n_tok == 0, "mv2_f32: size mismatch")?;
+        need(n_tok >= 1 && x.len.is_multiple_of(n_tok) && y0.len.is_multiple_of(n_tok) && y1.len.is_multiple_of(n_tok), "mv2_f32: size mismatch")?;
         let (n_in, r1, r2) = (x.len / n_tok, y0.len / n_tok, y1.len / n_tok);
         need(n_in > 0 && w0.len == n_in * r1 && w1.len == n_in * r2, "mv2_f32: size mismatch")?;
         let grid = (n_tok * (r1 + r2).div_ceil(32)) as u32;
@@ -1399,7 +1396,7 @@ impl Gpu {
     /// elb_mv_f32(const float * W, const float * x, float * y, int n_in, int n_out, int n_tok)
     /// x is [n_tok][n_in], y is [n_tok][n_out].
     pub fn mv_f32_n(&self, k: &Kernel, w: &DevBuf<f32>, x: &DevBuf<f32>, y: &DevBuf<f32>, n_tok: usize) -> Result<(), String> {
-        need(n_tok >= 1 && x.len % n_tok == 0 && y.len % n_tok == 0, "mv_f32: size mismatch")?;
+        need(n_tok >= 1 && x.len.is_multiple_of(n_tok) && y.len.is_multiple_of(n_tok), "mv_f32: size mismatch")?;
         let (n_in, n_out) = (x.len / n_tok, y.len / n_tok);
         need(n_in > 0 && w.len == n_in * n_out, "mv_f32: size mismatch")?;
         let (ni, no, nt) = (n_in as i32, n_out as i32, n_tok as i32);
@@ -1415,7 +1412,7 @@ impl Gpu {
     /// elb_route(const float * logits, int n, int k, int * ids, float * weights)
     /// logits is [t][n], ids and weights are [t][top].
     pub fn route(&self, k: &Kernel, logits: &DevBuf<f32>, n: usize, top: usize, ids: &DevBuf<i32>, weights: &DevBuf<f32>) -> Result<(), String> {
-        need(n > 0 && logits.len % n == 0 && n % 32 == 0 && n <= 1024 && top <= 64 && top <= n, "route: size mismatch")?;
+        need(n > 0 && logits.len.is_multiple_of(n) && n.is_multiple_of(32) && n <= 1024 && top <= 64 && top <= n, "route: size mismatch")?;
         let t = logits.len / n;
         need(t >= 1 && ids.len == t * top && weights.len == t * top, "route: size mismatch")?;
         let (ni, ki) = (n as i32, top as i32);
@@ -1434,7 +1431,7 @@ impl Gpu {
         out: &DevBuf<f32>,
     ) -> Result<(), String> {
         let t = shared_gate.len;
-        need(t >= 1 && top >= 1 && weights.len == t * top && shexp.len % t == 0, "ffn_sum: size mismatch")?;
+        need(t >= 1 && top >= 1 && weights.len == t * top && shexp.len.is_multiple_of(t), "ffn_sum: size mismatch")?;
         let n = shexp.len / t;
         need(down.len == t * top * n && moe_out.len == t * n && out.len == t * n, "ffn_sum: size mismatch")?;
         let (ki, ni, ti) = (top as i32, n as i32, t as i32);
@@ -1444,14 +1441,13 @@ impl Gpu {
     }
     /// elb_quant_q8_k(const float * x, int8_t * q, float * d), over all of `x`
     pub fn quant_q8_k(&self, k: &Kernel, x: &DevBuf<f32>, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
-        need(x.len % 256 == 0 && q.len == x.len && d.len == x.len / 256, "quant_q8_k: size mismatch")?;
+        need(x.len.is_multiple_of(256) && q.len == x.len && d.len == x.len / 256, "quant_q8_k: size mismatch")?;
         unsafe { self.launch(k, (x.len / 256) as u32, 256, &mut args![x.ptr, q.ptr, d.ptr]) }
     }
 
     /// elb_mv_q6_k: `uniq` holds 5 values per distinct expert, its slot and the selections that chose it (see
     /// `uniq_slots`); `n_sel` selections in all. One x per selection, or one per token for all its selections.
     /// The caller guarantees that every slot in `uniq` is a slot of `bank` and every selection is below `n_sel`.
-    #[allow(clippy::too_many_arguments)]
     pub fn mv_q6_k(
         &self,
         k: &Kernel,
@@ -1467,17 +1463,16 @@ impl Gpu {
         y: &DevBuf<f32>,
     ) -> Result<(), String> {
         let n_uniq = uniq.len / 5;
-        let x_div = if xq.len > 0 && (n_sel * n_in) % xq.len == 0 { n_sel * n_in / xq.len } else { 0 };
-        need(n_in % 256 == 0 && mat_off + n_out * (n_in / 256 * 210) <= slot_bytes && bank.1 > 0, "mv_q6_k: matrix does not fit the slot")?;
-        need(uniq.len % 5 == 0 && n_uniq >= 1 && n_uniq <= n_sel, "mv_q6_k: bad list of experts")?;
-        need(x_div >= 1 && xq.len % n_in == 0 && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mv_q6_k: vector size mismatch")?;
+        let x_div = if xq.len > 0 && (n_sel * n_in).is_multiple_of(xq.len) { n_sel * n_in / xq.len } else { 0 };
+        need(n_in.is_multiple_of(256) && mat_off + n_out * (n_in / 256 * 210) <= slot_bytes && bank.1 > 0, "mv_q6_k: matrix does not fit the slot")?;
+        need(uniq.len.is_multiple_of(5) && n_uniq >= 1 && n_uniq <= n_sel, "mv_q6_k: bad list of experts")?;
+        need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mv_q6_k: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(32)) as u32;
         unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, uniq.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
     }
 
     /// elb_mv2_q6_k: `mv_q6_k` for the two matrices at the start of a slot, `mat_bytes` each, with the same x.
-    #[allow(clippy::too_many_arguments)]
     pub fn mv2_q6_k(
         &self,
         k: &Kernel,
@@ -1494,14 +1489,14 @@ impl Gpu {
         yb: &DevBuf<f32>,
     ) -> Result<(), String> {
         let n_uniq = uniq.len / 5;
-        let x_div = if xq.len > 0 && (n_sel * n_in) % xq.len == 0 { n_sel * n_in / xq.len } else { 0 };
+        let x_div = if xq.len > 0 && (n_sel * n_in).is_multiple_of(xq.len) { n_sel * n_in / xq.len } else { 0 };
         need(
-            n_in % 256 == 0 && mat_bytes == n_out * (n_in / 256 * 210) && 2 * mat_bytes <= slot_bytes && bank.1 > 0,
+            n_in.is_multiple_of(256) && mat_bytes == n_out * (n_in / 256 * 210) && 2 * mat_bytes <= slot_bytes && bank.1 > 0,
             "mv2_q6_k: matrices do not fit the slot",
         )?;
-        need(uniq.len % 5 == 0 && n_uniq >= 1 && n_uniq <= n_sel, "mv2_q6_k: bad list of experts")?;
+        need(uniq.len.is_multiple_of(5) && n_uniq >= 1 && n_uniq <= n_sel, "mv2_q6_k: bad list of experts")?;
         need(
-            x_div >= 1 && xq.len % n_in == 0 && xd.len == xq.len / 256 && ya.len == n_sel * n_out && yb.len == n_sel * n_out,
+            x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && ya.len == n_sel * n_out && yb.len == n_sel * n_out,
             "mv2_q6_k: vector size mismatch",
         )?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
@@ -1514,7 +1509,6 @@ impl Gpu {
     /// `span[2 * e + 1]` entries of `sels` from `span[2 * e]` on. x and y as in `mv_q6_k`, `n_sel` selections in all.
     /// `k` is the kernel for this `n_in`, `rows` and number of matrices, see `mvw_q6_name`.
     /// The caller guarantees the addresses, the spans and that every selection is below `n_sel`.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvw_q6_k(
         &self,
         k: &Kernel,
@@ -1533,11 +1527,11 @@ impl Gpu {
         yb: Option<&DevBuf<f32>>,
         rows: usize,
     ) -> Result<(), String> {
-        let x_div = if xq.len > 0 && (n_sel * n_in) % xq.len == 0 { n_sel * n_in / xq.len } else { 0 };
-        need(n_in % 256 == 0 && n_in <= 2048 && mat_bytes == n_out * (n_in / 256 * 210), "mvw_q6_k: bad matrix size")?;
+        let x_div = if xq.len > 0 && (n_sel * n_in).is_multiple_of(xq.len) { n_sel * n_in / xq.len } else { 0 };
+        need(n_in.is_multiple_of(256) && n_in <= 2048 && mat_bytes == n_out * (n_in / 256 * 210), "mvw_q6_k: bad matrix size")?;
         need(n_uniq >= 1 && addr.len >= n_uniq && span.len >= 2 * n_uniq && sels.len >= n_sel, "mvw_q6_k: bad lists")?;
         need(
-            x_div >= 1 && xq.len % n_in == 0 && xd.len == xq.len / 256 && ya.len == n_sel * n_out && yb.map_or(true, |y| y.len == ya.len),
+            x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && ya.len == n_sel * n_out && yb.is_none_or(|y| y.len == ya.len),
             "mvw_q6_k: vector size mismatch",
         )?;
         let (ps, ni, no) = (x_div as i32, n_in as i32, n_out as i32);
@@ -1567,7 +1561,6 @@ impl Gpu {
 
     /// elb_mvq_q6_k_b3 (rows of 2,048 values) or _b1 (rows of 512): one Q6_K matrix `mat_off` bytes into each
     /// expert at `addr` times the x of its selections, lists as in `mvw_q6_k`, `work` from `mvq_work`.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvq_q6_k(
         &self,
         k: &Kernel,
@@ -1583,15 +1576,17 @@ impl Gpu {
         n_out: usize,
         y: &DevBuf<f32>,
     ) -> Result<(), String> {
-        let x_div = if xq.len > 0 && (n_sel * n_in) % xq.len == 0 { n_sel * n_in / xq.len } else { 0 };
-        need((n_in == 2048 || n_in == 512) && n_out % 512 == 0 && work.len >= 3 && work.len % 3 == 0 && sels.len >= n_sel, "mvq_q6_k: bad lists")?;
-        need(x_div >= 1 && xq.len % n_in == 0 && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvq_q6_k: vector size mismatch")?;
+        let x_div = if xq.len > 0 && (n_sel * n_in).is_multiple_of(xq.len) { n_sel * n_in / xq.len } else { 0 };
+        need(
+            (n_in == 2048 || n_in == 512) && n_out.is_multiple_of(512) && work.len >= 3 && work.len.is_multiple_of(3) && sels.len >= n_sel,
+            "mvq_q6_k: bad lists",
+        )?;
+        need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvq_q6_k: vector size mismatch")?;
         let grid = (work.len / 3 * (n_out / 512)) as u32;
         unsafe { self.launch(k, grid, 1024, &mut args![addr.ptr, span.ptr, sels.ptr, work.ptr, mat_off, xq.ptr, xd.ptr, x_div as i32, n_out as i32, y.ptr]) }
     }
 
     /// elb_mvqs2_q6_k: `mv2_q6_k` in the order of sums of the tiles, for rows of 2,048 values.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvqs2_q6_k(
         &self,
         k: &Kernel,
@@ -1612,7 +1607,6 @@ impl Gpu {
     }
 
     /// elb_mvqs_q6_k: `mv_q6_k` in the order of sums of the tiles, for rows of 512 values, 4 rows a wave.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvqs_q6_k(
         &self,
         k: &Kernel,
@@ -1628,10 +1622,13 @@ impl Gpu {
         y: &DevBuf<f32>,
     ) -> Result<(), String> {
         let n_uniq = uniq.len / 5;
-        let x_div = if xq.len > 0 && (n_sel * n_in) % xq.len == 0 { n_sel * n_in / xq.len } else { 0 };
-        need(n_in == 512 && n_out % 4 == 0 && mat_off + n_out * (n_in / 256 * 210) <= slot_bytes && bank.1 > 0, "mvqs_q6_k: matrix does not fit the slot")?;
-        need(uniq.len % 5 == 0 && n_uniq >= 1 && n_uniq <= n_sel, "mvqs_q6_k: bad list of experts")?;
-        need(x_div >= 1 && xq.len % n_in == 0 && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvqs_q6_k: vector size mismatch")?;
+        let x_div = if xq.len > 0 && (n_sel * n_in).is_multiple_of(xq.len) { n_sel * n_in / xq.len } else { 0 };
+        need(
+            n_in == 512 && n_out.is_multiple_of(4) && mat_off + n_out * (n_in / 256 * 210) <= slot_bytes && bank.1 > 0,
+            "mvqs_q6_k: matrix does not fit the slot",
+        )?;
+        need(uniq.len.is_multiple_of(5) && n_uniq >= 1 && n_uniq <= n_sel, "mvqs_q6_k: bad list of experts")?;
+        need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvqs_q6_k: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(128)) as u32;
         unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, uniq.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
@@ -1668,7 +1665,6 @@ impl Gpu {
 
     /// elb_mvs_q6_k: the product of `mvw_q6_k` for one matrix with rows of 512 values and one x per selection,
     /// the same bits. `work` is one launch of `mvs_work`.
-    #[allow(clippy::too_many_arguments)]
     pub fn mvs_q6_k(
         &self,
         k: &Kernel,
@@ -1683,7 +1679,7 @@ impl Gpu {
         n_out: usize,
         y: &DevBuf<f32>,
     ) -> Result<(), String> {
-        need(n_out % 512 == 0 && work.len >= 4 && work.len % 4 == 0 && sels.len >= n_sel, "mvs_q6_k: bad lists")?;
+        need(n_out.is_multiple_of(512) && work.len >= 4 && work.len.is_multiple_of(4) && sels.len >= n_sel, "mvs_q6_k: bad lists")?;
         need(xq.len == n_sel * 512 && xd.len == n_sel * 2 && y.len == n_sel * n_out, "mvs_q6_k: vector size mismatch")?;
         let held = self.mvt_held()?;
         let part = &held.as_ref().unwrap().part;
@@ -1696,7 +1692,7 @@ impl Gpu {
     pub fn uniq_slots(slots: &[i32]) -> Result<Vec<i32>, String> {
         let mut uniq: Vec<i32> = Vec::with_capacity(slots.len() * 5);
         for (sel, &slot) in slots.iter().enumerate() {
-            match uniq.chunks_exact_mut(5).find(|e| e[0] == slot) {
+            match uniq.as_chunks_mut::<5>().0.iter_mut().find(|e| e[0] == slot) {
                 Some(e) => *e[1..].iter_mut().find(|s| **s < 0).ok_or("an expert was chosen more than four times in a step")? = sel as i32,
                 None => uniq.extend([slot, sel as i32, -1, -1, -1]),
             }
@@ -1705,7 +1701,6 @@ impl Gpu {
     }
 
     /// elb_mv_q8_0_sel, the same arguments as elb_mv_q6_k
-    #[allow(clippy::too_many_arguments)]
     pub fn mv_q8_0_sel(
         &self,
         k: &Kernel,
@@ -1721,9 +1716,9 @@ impl Gpu {
     ) -> Result<(), String> {
         let n_sel = slots.len;
         // x vectors: one per selection, or one per token for all of the token's selections
-        let x_div = if xq.len > 0 && (n_sel * n_in) % xq.len == 0 { n_sel * n_in / xq.len } else { 0 };
-        need(n_in % 32 == 0 && mat_off + n_out * (n_in / 32 * 34) <= slot_bytes && bank.1 > 0, "mv_q8_0_sel: matrix does not fit the slot")?;
-        need(x_div >= 1 && xq.len % n_in == 0 && xd.len == xq.len / 32 && y.len == n_sel * n_out, "mv_q8_0_sel: vector size mismatch")?;
+        let x_div = if xq.len > 0 && (n_sel * n_in).is_multiple_of(xq.len) { n_sel * n_in / xq.len } else { 0 };
+        need(n_in.is_multiple_of(32) && mat_off + n_out * (n_in / 32 * 34) <= slot_bytes && bank.1 > 0, "mv_q8_0_sel: matrix does not fit the slot")?;
+        need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 32 && y.len == n_sel * n_out, "mv_q8_0_sel: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_sel * n_out.div_ceil(32)) as u32;
         unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, slots.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
@@ -1731,7 +1726,7 @@ impl Gpu {
 
     /// elb_cat2(const float * a, const float * b, int n, int hc, float * out)
     pub fn cat2(&self, k: &Kernel, a: &DevBuf<f32>, b: &DevBuf<f32>, n: usize, out: &DevBuf<f32>) -> Result<(), String> {
-        need(a.len % n == 0 && b.len == a.len && out.len == 2 * a.len, "cat2: size mismatch")?;
+        need(a.len.is_multiple_of(n) && b.len == a.len && out.len == 2 * a.len, "cat2: size mismatch")?;
         let (n_arg, hc) = (n as i32, (a.len / n) as i32);
         unsafe { self.launch(k, (a.len as u32).div_ceil(256), 256, &mut args![a.ptr, b.ptr, n_arg, hc, out.ptr]) }
     }
@@ -1768,7 +1763,7 @@ impl Gpu {
             }
             spins += 1;
             // the runtime may hold launches back until it is asked to wait
-            if spins % 4096 == 0 && start.elapsed().as_micros() > micros {
+            if spins.is_multiple_of(4096) && start.elapsed().as_micros() > micros {
                 self.sync()?;
                 self.late_ids.set(self.late_ids.get() + 1);
                 return Ok(ids.read(n));
@@ -1783,7 +1778,6 @@ impl Gpu {
     }
 
     /// elb_plan: the slots of the `n_sel` experts in `ids`, for a layer whose keys start at `key0`; see the kernel.
-    #[allow(clippy::too_many_arguments)]
     pub fn plan(
         &self,
         k: &Kernel,
@@ -1806,12 +1800,15 @@ impl Gpu {
     ) -> Result<(), String> {
         need(split.is_none_or(|(held, brought)| held.len >= n_sel * 5 && brought.len >= n_sel * 5), "plan: split lists too small")?;
         let (held, brought) = split.map_or((ptr::null_mut::<c_void>(), ptr::null_mut::<c_void>()), |s| (s.0.ptr, s.1.ptr));
-        need(n_sel >= 1 && n_sel <= 64 && ids.len >= n_sel && slots.len >= n_sel && uniq.len >= n_sel * 5 && log.len >= 1 + 2 * n_sel, "plan: list too small")?;
+        need((1..=64).contains(&n_sel) && ids.len >= n_sel && slots.len >= n_sel && uniq.len >= n_sel * 5 && log.len > 2 * n_sel, "plan: list too small")?;
         need(
             key0 + n_expert <= slot_tab.len && n_victims >= 1 && n_victims <= victims.len && n_victims <= key_tab.len && cursor.len >= 1,
             "plan: table too small",
         )?;
-        need(slot_bytes % 16 == 0 && chunks.1 > 0 && fetch.0.len >= n_sel && fetch.1.len >= n_sel && fetch.2.len >= 1, "plan: bad slot size or fetch lists")?;
+        need(
+            slot_bytes.is_multiple_of(16) && chunks.1 > 0 && fetch.0.len >= n_sel && fetch.1.len >= n_sel && fetch.2.len >= 1,
+            "plan: bad slot size or fetch lists",
+        )?;
         let (ns, k0, ne, nv, per, slot16) = (n_sel as i32, key0 as i32, n_expert as i32, n_victims as i32, chunks.1 as i32, slot_bytes / 16);
         unsafe {
             self.launch(
@@ -1863,7 +1860,7 @@ impl Gpu {
         blocks: usize,
     ) -> Result<(), String> {
         let n = offs.len();
-        need(n >= 1 && n <= src_off.len && n <= dst.len && chunk % 16 == 0 && chunk > 0, "fetch: bad chunk list")?;
+        need(n >= 1 && n <= src_off.len && n <= dst.len && chunk.is_multiple_of(16) && chunk > 0, "fetch: bad chunk list")?;
         need(offs.iter().all(|&(s, d)| s % 16 == 0 && d % 16 == 0 && d != 0 && s + chunk <= src.len), "fetch: chunk outside the memory")?;
         src_off.write(&offs.iter().map(|o| (o.0 / 16) as u64).collect::<Vec<u64>>());
         dst.write(&offs.iter().map(|o| o.1).collect::<Vec<u64>>());
@@ -1873,7 +1870,6 @@ impl Gpu {
     }
 
     /// elb_fetch for the up to `max` chunks in the lists a kernel before it wrote, `count` of them.
-    #[allow(clippy::too_many_arguments)]
     pub fn fetch_listed(
         &self,
         k: &Kernel,
@@ -1886,7 +1882,7 @@ impl Gpu {
         blocks: usize,
     ) -> Result<(), String> {
         need(
-            max >= 1 && max <= src_off.len && max <= dst.len && count.len >= 1 && chunk % 16 == 0 && chunk > 0 && chunk <= src.len,
+            max >= 1 && max <= src_off.len && max <= dst.len && count.len >= 1 && chunk.is_multiple_of(16) && chunk > 0 && chunk <= src.len,
             "fetch_listed: bad lists",
         )?;
         let (chunk16, per) = (chunk / 16, blocks as i32);
@@ -1896,7 +1892,7 @@ impl Gpu {
     /// elb_fetch for the first `n` chunks of lists the host wrote: chunk m from `src_off[m]` * 16 bytes into `src`
     /// to the device address `dst[m]`.
     pub fn fetch_n(&self, k: &Kernel, src: &Pinned, src_off: &DevBuf<u64>, dst: &DevBuf<u64>, n: usize, chunk: usize, blocks: usize) -> Result<(), String> {
-        need(n >= 1 && n <= src_off.len && n <= dst.len && chunk % 16 == 0 && chunk > 0 && chunk <= src.len, "fetch_n: bad lists")?;
+        need(n >= 1 && n <= src_off.len && n <= dst.len && chunk.is_multiple_of(16) && chunk > 0 && chunk <= src.len, "fetch_n: bad lists")?;
         let (chunk16, per) = (chunk / 16, blocks as i32);
         let none = ptr::null_mut::<c_void>();
         unsafe { self.launch(k, (n * blocks) as u32, 256, &mut args![src.dev, src_off.ptr, dst.ptr, chunk16, per, none]) }
@@ -1905,31 +1901,27 @@ impl Gpu {
     /// elb_swiglu_q8_k: out = silu(gate) * up, float and quantized for a Q6_K product.
     pub fn swiglu_q8_k(&self, k: &Kernel, gate: &DevBuf<f32>, up: &DevBuf<f32>, out: &DevBuf<f32>, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
         let n = gate.len;
-        need(n % 256 == 0 && n > 0 && up.len == n && out.len == n && q.len == n && d.len == n / 256, "swiglu_q8_k: size mismatch")?;
+        need(n.is_multiple_of(256) && n > 0 && up.len == n && out.len == n && q.len == n && d.len == n / 256, "swiglu_q8_k: size mismatch")?;
         unsafe { self.launch(k, (n / 256) as u32, 256, &mut args![gate.ptr, up.ptr, out.ptr, q.ptr, d.ptr]) }
     }
 
     /// elb_swiglu_q8_0: out = silu(gate) * up, float and quantized for a Q8_0 product.
     pub fn swiglu_q8_0(&self, k: &Kernel, gate: &DevBuf<f32>, up: &DevBuf<f32>, out: &DevBuf<f32>, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
         let n = gate.len;
-        need(n % 32 == 0 && n > 0 && up.len == n && out.len == n && q.len >= n && d.len >= n / 32, "swiglu_q8_0: size mismatch")?;
+        need(n.is_multiple_of(32) && n > 0 && up.len == n && out.len == n && q.len >= n && d.len >= n / 32, "swiglu_q8_0: size mismatch")?;
         let ni = n as i32;
         unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![gate.ptr, up.ptr, ni, out.ptr, q.ptr, d.ptr]) }
     }
 
-    /// elb_ffn_sum(const float * down, const float * weights, const float * shexp, const float * shared_gate, int k, int n,
-    ///             float * moe_out, float * out)
-    #[allow(clippy::too_many_arguments)]
-
     /// Copies `data`, the bytes of whole values, to the start of a device buffer.
     pub fn write_any<T: Copy>(&self, buf: &DevBuf<T>, data: &[u8]) -> Result<(), String> {
-        need(data.len() % std::mem::size_of::<T>() == 0 && data.len() <= buf.len * std::mem::size_of::<T>(), "write_any: outside the buffer")?;
+        need(data.len().is_multiple_of(std::mem::size_of::<T>()) && data.len() <= buf.len * std::mem::size_of::<T>(), "write_any: outside the buffer")?;
         check("hipMemcpy", unsafe { hipMemcpy(buf.ptr, data.as_ptr() as *const c_void, data.len(), HIP_MEMCPY_HOST_TO_DEVICE) })
     }
 
     /// Copies `data` into a device byte buffer at `offset`.
     pub fn write(&self, buf: &DevBuf<u8>, offset: usize, data: &[u8]) -> Result<(), String> {
-        need(offset.checked_add(data.len()).map_or(false, |end| end <= buf.len), "write: outside the buffer")?;
+        need(offset.checked_add(data.len()).is_some_and(|end| end <= buf.len), "write: outside the buffer")?;
         self.timed(4, || {
             check("hipMemcpy", unsafe {
                 hipMemcpy((buf.ptr as *mut u8).add(offset) as *mut c_void, data.as_ptr() as *const c_void, data.len(), HIP_MEMCPY_HOST_TO_DEVICE)
@@ -1946,7 +1938,7 @@ impl Gpu {
 
     /// x is [t][n_in], y is [t][n_out].
     pub fn mv_bf16_n(&self, k: &Kernel, w: &DevBuf<u16>, x: &DevBuf<f32>, y: &DevBuf<f32>, t: usize) -> Result<(), String> {
-        need(t >= 1 && x.len % t == 0 && y.len % t == 0, "mv_bf16: size mismatch")?;
+        need(t >= 1 && x.len.is_multiple_of(t) && y.len.is_multiple_of(t), "mv_bf16: size mismatch")?;
         let (n_in, n_out) = (x.len / t, y.len / t);
         need(n_in > 0 && w.len == n_in * n_out, "mv_bf16: size mismatch")?;
         let (ni, no) = (n_in as i32, n_out as i32);
@@ -1974,7 +1966,6 @@ impl Gpu {
 
     /// elb_norm_rope(const float * x, int stride, const float * gain, int d, float eps, int pos, int rope_dims, float rope_step, float * out)
     /// `heads` heads of `gain.len` values each, head h read at h * stride.
-    #[allow(clippy::too_many_arguments)]
     /// Head h of token i is at x[i * tok_stride + h * stride], its position is pos + i; out is [t][heads][d].
     /// `pos3`: the three positions of each token, [t][3], in place of `pos`.
     pub fn norm_rope(
@@ -1996,7 +1987,7 @@ impl Gpu {
         let d = gain.len;
         need(pos3.is_none_or(|p| p.len >= 3 * t), "norm_rope: positions missing")?;
         let p3 = pos3.map_or(ptr::null_mut(), |p| p.ptr);
-        need(d % 32 == 0 && d <= 256 && rope_dims % 2 == 0 && rope_dims <= d, "norm_rope: unsupported head")?;
+        need(d.is_multiple_of(32) && d <= 256 && rope_dims.is_multiple_of(2) && rope_dims <= d, "norm_rope: unsupported head")?;
         need(
             t >= 1 && heads > 0 && stride >= d && (t - 1) * tok_stride + (heads - 1) * stride + d <= x.len && out.len == t * heads * d,
             "norm_rope: size mismatch",
@@ -2007,7 +1998,7 @@ impl Gpu {
 
     /// elb_store_f16(const float * src, int n, uint16_t * dst, size_t offset), all of `src`
     pub fn store_f16(&self, k: &Kernel, src: &DevBuf<f32>, dst: &DevBuf<u16>, offset: usize) -> Result<(), String> {
-        need(offset.checked_add(src.len).map_or(false, |end| end <= dst.len), "store_f16: outside the buffer")?;
+        need(offset.checked_add(src.len).is_some_and(|end| end <= dst.len), "store_f16: outside the buffer")?;
         let n = src.len as i32;
         unsafe { self.launch(k, (src.len as u32).div_ceil(256), 256, &mut args![src.ptr, n, dst.ptr, offset]) }
     }
@@ -2015,7 +2006,7 @@ impl Gpu {
     /// elb_store3_f16: `store_f16` for three (src, dst, offset) in one launch
     pub fn store3_f16(&self, k: &Kernel, rows: [(&DevBuf<f32>, &DevBuf<u16>, usize); 3]) -> Result<(), String> {
         for (src, dst, offset) in rows {
-            need(offset.checked_add(src.len).map_or(false, |end| end <= dst.len), "store3_f16: outside the buffer")?;
+            need(offset.checked_add(src.len).is_some_and(|end| end <= dst.len), "store3_f16: outside the buffer")?;
         }
         let [(s0, d0, o0), (s1, d1, o1), (s2, d2, o2)] = rows;
         let (n0, n1, n2) = (s0.len as i32, s1.len as i32, s2.len as i32);
@@ -2032,7 +2023,6 @@ impl Gpu {
     }
 
     /// elb_pool_w: the pooled keys of blocks `b0 .. b0 + n_b` from the indexer rows of their tokens.
-    #[allow(clippy::too_many_arguments)]
     /// `pos3`: the three positions of every cell, [cells][3], in place of a cell's index.
     pub fn pool_w(
         &self,
@@ -2059,7 +2049,6 @@ impl Gpu {
     /// elb_idx_score_w and elb_idx_pick_w: the cell lists of the tokens past the indexer limit among the `t`
     /// tokens from `pos0` on; token i is token `tok0 + i` of its step and its list goes to row `1 + tok0 + i` of
     /// `lists`. `q` is [t][heads][d]; `scores` is work room for t times the block count of the last token.
-    #[allow(clippy::too_many_arguments)]
     pub fn idx_lists_w(
         &self,
         k_score: &Kernel,
@@ -2093,7 +2082,6 @@ impl Gpu {
     /// elb_attn_scores_w (or elb_attn_scores_q), elb_attn_softmax_w and elb_attn_mix_w (or elb_attn_mix_8) for `t` tokens from `pos0` on: scores into `p`,
     /// softmax in place, the mix of the values into `out` [t][n_head][d]. `lists`: row 0 holds 0, 1, 2, ..., row
     /// 1 + i the list of token i if it is past the limit. `max_cells`: the most cells a token of the step reads.
-    #[allow(clippy::too_many_arguments)]
     pub fn attn_w(
         &self,
         k: [&Kernel; 6],
@@ -2115,7 +2103,10 @@ impl Gpu {
         p_stride: usize,
         out: &DevBuf<f32>,
     ) -> Result<(), String> {
-        need(t > 0 && n_head % n_head_kv == 0 && n_head / n_head_kv <= 8 && q.len == t * n_head * d && out.len == t * n_head * d, "attn_w: size mismatch")?;
+        need(
+            t > 0 && n_head.is_multiple_of(n_head_kv) && n_head / n_head_kv <= 8 && q.len == t * n_head * d && out.len == t * n_head * d,
+            "attn_w: size mismatch",
+        )?;
         need(
             max_cells <= cells_stride && lists.len >= (1 + t) * cells_stride && p_stride >= n_head * max_cells && p.len >= t * p_stride,
             "attn_w: buffers too small",
@@ -2198,7 +2189,6 @@ impl Gpu {
     }
 
     /// `attn_scores` with elb_attn_scores_m, for the sizes of `attn_m`.
-    #[allow(clippy::too_many_arguments)]
     pub fn attn_scores_m(
         &self,
         k: &Kernel,
@@ -2226,7 +2216,6 @@ impl Gpu {
 
     /// Token i reads `counts[i]` cells from the list at `cells[i * cells_stride]`, its query is q[i], its scores go
     /// to s[i * s_stride]. The caller guarantees that every cell listed is a written cell of the cache.
-    #[allow(clippy::too_many_arguments)]
     pub fn attn_scores(
         &self,
         k: &Kernel,
@@ -2244,7 +2233,7 @@ impl Gpu {
     ) -> Result<(), String> {
         let (t, last) = (counts.len(), counts.iter().copied().max().unwrap_or(0));
         need((1..=4).contains(&t) && counts.iter().all(|c| *c > 0) && (t - 1) * cells_stride + last <= cells.len, "attn_scores: size mismatch")?;
-        need(n_head % n_head_kv == 0 && n_head / n_head_kv <= 8 && q.len == t * n_head * d, "attn_scores: size mismatch")?;
+        need(n_head.is_multiple_of(n_head_kv) && n_head / n_head_kv <= 8 && q.len == t * n_head * d, "attn_scores: size mismatch")?;
         need(s_stride >= n_head * last && s.len >= (t - 1) * s_stride + n_head * last, "attn_scores: score buffer too small")?;
         let [n0, n1, n2, n3] = Self::tok_cells(counts);
         let (nh, nkv, di) = (n_head as i32, n_head_kv as i32, d as i32);
@@ -2267,7 +2256,6 @@ impl Gpu {
 
     /// elb_attn_mix: out[h] = sum over the cells of p[h, c] * V[cells[c], kv head of h].
     /// Tokens as in `attn_scores`; out is [t][n_head][d].
-    #[allow(clippy::too_many_arguments)]
     pub fn attn_mix(
         &self,
         k: &Kernel,
@@ -2284,7 +2272,7 @@ impl Gpu {
     ) -> Result<(), String> {
         let (t, last) = (counts.len(), counts.iter().copied().max().unwrap_or(0));
         need((1..=4).contains(&t) && counts.iter().all(|c| *c > 0) && (t - 1) * cells_stride + last <= cells.len, "attn_mix: size mismatch")?;
-        need(n_head % n_head_kv == 0 && n_head / n_head_kv <= 8 && out.len == t * n_head * d, "attn_mix: size mismatch")?;
+        need(n_head.is_multiple_of(n_head_kv) && n_head / n_head_kv <= 8 && out.len == t * n_head * d, "attn_mix: size mismatch")?;
         need(p_stride >= n_head * last && p.len >= (t - 1) * p_stride + n_head * last, "attn_mix: weight buffer too small")?;
         let [n0, n1, n2, n3] = Self::tok_cells(counts);
         let (nh, nkv, di, cs, ps) = (n_head as i32, n_head_kv as i32, d as i32, cells_stride as i32, p_stride as i32);
@@ -2306,7 +2294,10 @@ impl Gpu {
         dq: &DevBuf<f32>,
     ) -> Result<(), String> {
         let n = pregate.len;
-        need(d > 0 && n % d == 0 && n % 32 == 0 && q_full.len == 2 * n && out.len == n && q.len >= n && dq.len >= n / 32, "attn_gate: size mismatch")?;
+        need(
+            d > 0 && n.is_multiple_of(d) && n.is_multiple_of(32) && q_full.len == 2 * n && out.len == n && q.len >= n && dq.len >= n / 32,
+            "attn_gate: size mismatch",
+        )?;
         let (di, ni) = (d as i32, n as i32);
         unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![pregate.ptr, q_full.ptr, di, ni, out.ptr, q.ptr, dq.ptr]) }
     }
@@ -2340,13 +2331,12 @@ impl Gpu {
         hc: usize,
         gated: &DevBuf<f32>,
     ) -> Result<(), String> {
-        need(n > 0 && value.len % n == 0 && key.len == value.len * hc && query.len == key.len && gated.len == key.len, "ple_gate_w: size mismatch")?;
+        need(n > 0 && value.len.is_multiple_of(n) && key.len == value.len * hc && query.len == key.len && gated.len == key.len, "ple_gate_w: size mismatch")?;
         let (ni, h) = (n as i32, hc as i32);
         unsafe { self.launch(k, (key.len / n) as u32, 256, &mut args![key.ptr, query.ptr, value.ptr, ni, h, gated.ptr]) }
     }
 
     /// elb_ple_conv_w: `ple_conv` for `n_tok` tokens, one after the other; x, res, gated, res_out are [n_tok][ch].
-    #[allow(clippy::too_many_arguments)]
     pub fn ple_conv_w(
         &self,
         k: &Kernel,
@@ -2361,7 +2351,7 @@ impl Gpu {
         res_out: &DevBuf<f32>,
         n_tok: usize,
     ) -> Result<(), String> {
-        need(n_tok > 0 && taps >= 2 && dil >= 1 && taps_w.len % taps == 0, "ple_conv_w: size mismatch")?;
+        need(n_tok > 0 && taps >= 2 && dil >= 1 && taps_w.len.is_multiple_of(taps), "ple_conv_w: size mismatch")?;
         let ch = taps_w.len / taps;
         need(hist.len == ch * (taps - 1) * dil && hist_out.len == hist.len && hist_out.ptr != hist.ptr, "ple_conv_w: size mismatch")?;
         need(x.len == n_tok * ch && res.len == x.len && gated.len == x.len && res_out.len == x.len && res_out.ptr != res.ptr, "ple_conv_w: size mismatch")?;
@@ -2373,7 +2363,6 @@ impl Gpu {
 
     /// elb_ple_conv(float * hist, const float * x, const uint16_t * taps_w, int channels, int taps, int dil, const float * res,
     ///              const float * gated, float * conv_out, float * res_out)
-    #[allow(clippy::too_many_arguments)]
     pub fn ple_conv(
         &self,
         k: &Kernel,
@@ -2497,7 +2486,10 @@ pub fn bench_launch(n: usize) -> Result<(), String> {
 /// Products of one Q8_0 vector with `k` matrices of `n_out` rows, made-up weights: a launch each against one
 /// launch over the matrices end to end, which gives the same rows.
 pub fn bench_merge(n_in: usize, n_out: usize, k: usize, n_tok: usize) -> Result<(), String> {
-    need(n_out % 16 == 0 && n_in % (32 * Q8G_SEG) == 0 && k >= 1 && (1..=16).contains(&n_tok), "bench-merge: rows in 16s, inputs in 256s, 1 to 16 tokens")?;
+    need(
+        n_out.is_multiple_of(16) && n_in.is_multiple_of(32 * Q8G_SEG) && k >= 1 && (1..=16).contains(&n_tok),
+        "bench-merge: rows in 16s, inputs in 256s, 1 to 16 tokens",
+    )?;
     let gpu = Gpu::new()?;
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = move || {
@@ -2774,37 +2766,6 @@ pub fn selftest() -> Result<String, String> {
     Ok(format!("selftest ok: {n} values through elb_selftest_scale"))
 }
 
-#[cfg(test)]
-mod mvs_tests {
-    use super::*;
-
-    #[test]
-    fn work_list_covers_every_group_once() {
-        // 2,048 rows: the scratch memory has room for 128 groups
-        let experts = [(0, 8), (3, 16), (4, 17), (7, 1000), (9, 1024), (10, 300)];
-        let (work, runs) = Gpu::mvs_work(&experts, 2048);
-        let mut groups = std::collections::HashMap::new();
-        let mut next = 0;
-        for &(first, len) in &runs {
-            assert_eq!(first, next);
-            let mut at = 0;
-            for e in work[4 * first..4 * (first + len)].chunks(4) {
-                assert!(e[2] > e[1] && e[2] - e[1] <= 16 && e[3] == at);
-                at += e[2] - e[1];
-                let g = groups.entry(e[0]).or_insert(0);
-                assert_eq!(*g, e[1]);
-                *g = e[2];
-            }
-            assert!(at <= 128);
-            next = first + len;
-        }
-        assert_eq!(next, work.len() / 4);
-        for (place, count) in experts {
-            assert_eq!(groups[&(place as i32)], count.div_ceil(16) as i32);
-        }
-    }
-}
-
 /// The vision encoder's kernels.
 impl Gpu {
     /// elb_v_add(float * x, const float * a, int n)
@@ -2818,28 +2779,27 @@ impl Gpu {
     /// Rows of `gain.len` values.
     pub fn v_norm(&self, k: &Kernel, x: &DevBuf<f32>, gain: &DevBuf<f32>, bias: &DevBuf<f32>, eps: f32, out: &DevBuf<f32>) -> Result<(), String> {
         let d = gain.len;
-        need(d > 0 && bias.len == d && x.len % d == 0 && out.len == x.len, "v_norm: size mismatch")?;
+        need(d > 0 && bias.len == d && x.len.is_multiple_of(d) && out.len == x.len, "v_norm: size mismatch")?;
         let di = d as i32;
         unsafe { self.launch(k, (x.len / d) as u32, 256, &mut args![x.ptr, gain.ptr, bias.ptr, di, eps, out.ptr]) }
     }
 
     /// elb_v_bias(float * y, const float * b, int n_out, int n, int gelu)
     pub fn v_bias(&self, k: &Kernel, y: &DevBuf<f32>, b: &DevBuf<f32>, gelu: bool) -> Result<(), String> {
-        need(b.len > 0 && y.len % b.len == 0 && y.len <= i32::MAX as usize, "v_bias: size mismatch")?;
+        need(b.len > 0 && y.len.is_multiple_of(b.len) && y.len <= i32::MAX as usize, "v_bias: size mismatch")?;
         let (no, n, g) = (b.len as i32, y.len as i32, gelu as i32);
         unsafe { self.launch(k, (y.len as u32).div_ceil(256), 256, &mut args![y.ptr, b.ptr, no, n, g]) }
     }
 
     /// elb_v_add_bias(float * x, const float * y, const float * b, int n_out, int n)
     pub fn v_add_bias(&self, k: &Kernel, x: &DevBuf<f32>, y: &DevBuf<f32>, b: &DevBuf<f32>) -> Result<(), String> {
-        need(b.len > 0 && x.len == y.len && x.len % b.len == 0 && x.len <= i32::MAX as usize, "v_add_bias: size mismatch")?;
+        need(b.len > 0 && x.len == y.len && x.len.is_multiple_of(b.len) && x.len <= i32::MAX as usize, "v_add_bias: size mismatch")?;
         let (no, n) = (b.len as i32, x.len as i32);
         unsafe { self.launch(k, (x.len as u32).div_ceil(256), 256, &mut args![x.ptr, y.ptr, b.ptr, no, n]) }
     }
 
     /// elb_v_split(const float * qkv, const float * bias, const float * cs, float * Q, _Float16 * Kh, _Float16 * Vt, int n)
     /// `n` patches of 16 heads of 72 values; Kh and Vt hold 16 * 80 values for each of n rounded up to 16.
-    #[allow(clippy::too_many_arguments)]
     pub fn v_split(
         &self,
         k: &Kernel,
@@ -3036,4 +2996,35 @@ pub fn bench_free(card: &str, mib: usize, reps: usize) -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod mvs_tests {
+    use super::*;
+
+    #[test]
+    fn work_list_covers_every_group_once() {
+        // 2,048 rows: the scratch memory has room for 128 groups
+        let experts = [(0, 8), (3, 16), (4, 17), (7, 1000), (9, 1024), (10, 300)];
+        let (work, runs) = Gpu::mvs_work(&experts, 2048);
+        let mut groups = std::collections::HashMap::new();
+        let mut next = 0;
+        for &(first, len) in &runs {
+            assert_eq!(first, next);
+            let mut at = 0;
+            for e in work[4 * first..4 * (first + len)].chunks(4) {
+                assert!(e[2] > e[1] && e[2] - e[1] <= 16 && e[3] == at);
+                at += e[2] - e[1];
+                let g = groups.entry(e[0]).or_insert(0);
+                assert_eq!(*g, e[1]);
+                *g = e[2];
+            }
+            assert!(at <= 128);
+            next = first + len;
+        }
+        assert_eq!(next, work.len() / 4);
+        for (place, count) in experts {
+            assert_eq!(groups[&(place as i32)], count.div_ceil(16) as i32);
+        }
+    }
 }

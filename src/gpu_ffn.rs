@@ -452,7 +452,7 @@ impl<'a> GpuFfn<'a> {
         }
         // round 0 fetches into the slots that hold nothing this call needs, the empty ones first; a later round
         // may write over any slot, since what was there is done
-        let needed = |slot: usize, slot_exp: &[Option<usize>]| slot_exp[slot].map_or(false, |e| !by_exp[e].is_empty());
+        let needed = |slot: usize, slot_exp: &[Option<usize>]| slot_exp[slot].is_some_and(|e| !by_exp[e].is_empty());
         let mut free: Vec<usize> = (0..w.scratch_slots).filter(|s| w.slot_exp[*s].is_none()).collect();
         free.extend((0..w.scratch_slots).filter(|s| w.slot_exp[*s].is_some() && !needed(*s, &w.slot_exp)));
         let fetch0 = misses.len().min(free.len());

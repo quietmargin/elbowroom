@@ -360,7 +360,7 @@ impl GpuAttn {
         for i in 0..t {
             let pos = pos0 + i;
             let n_pools = (pos + 1) / self.ratio;
-            let pooled = (pos + 1) % self.ratio == 0;
+            let pooled = (pos + 1).is_multiple_of(self.ratio);
             if pooled {
                 let first = pos + 1 - self.ratio;
                 gpu.mean_f16(&k.mean, &self.idx_raw, first * di, self.ratio, &self.mean)?;
@@ -446,7 +446,6 @@ impl GpuAttn {
 
     /// `run` for up to `w.cap` tokens with the wide kernels: the same values, nothing read back.
     /// `rows_only`: only leave the tokens' rows in the caches; there is no output then.
-    #[allow(clippy::too_many_arguments)]
     pub fn run_wide(
         &mut self,
         gpu: &Gpu,

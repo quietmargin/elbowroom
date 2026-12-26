@@ -70,10 +70,10 @@ impl Dump {
         let dims = self.entries.get(file).ok_or_else(|| format!("{file} is not in the dump"))?;
         let n: usize = dims.iter().product();
         let bytes = std::fs::read(self.dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
-        if bytes.len() != n * 4 || rows == 0 || n % rows != 0 {
+        if bytes.len() != n * 4 || rows == 0 || !n.is_multiple_of(rows) {
             return Err(format!("{file}: {} bytes do not fit dimensions {dims:?} in columns of {rows}", bytes.len()));
         }
-        let data = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let data = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
         Ok(Tensor { rows, cols: n / rows, data })
     }
 
@@ -83,7 +83,7 @@ impl Dump {
             return Err(format!("{file} is not in the dump"));
         }
         let bytes = std::fs::read(self.dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
-        Ok(bytes.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap())).collect())
+        Ok(bytes.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b)).collect())
     }
 
     /// Loads an f16 tensor as a flat list of f32.
@@ -92,12 +92,12 @@ impl Dump {
             return Err(format!("{file} is not in the dump"));
         }
         let bytes = std::fs::read(self.dir.join(file)).map_err(|e| format!("{file}: {e}"))?;
-        Ok(bytes.chunks_exact(2).map(|b| crate::quant::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
+        Ok(bytes.as_chunks::<2>().0.iter().map(|b| crate::quant::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
     }
 
     /// The raw logits of the last token.
     pub fn logits(&self) -> Result<Vec<f32>, String> {
         let bytes = std::fs::read(self.dir.join("logits.bin")).map_err(|e| format!("logits.bin: {e}"))?;
-        Ok(bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+        Ok(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
 }

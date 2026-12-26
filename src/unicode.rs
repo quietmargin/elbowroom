@@ -122,7 +122,7 @@ pub fn split_qwen35(cpts: &[u32]) -> Vec<usize> {
         // (?i:'s|'t|'re|'ve|'m|'ll|'d)
         if cpt == '\'' as u32 && pos + 1 < end {
             let n1 = lower(get(pos + 1));
-            if [b's', b't', b'm', b'd'].iter().any(|&c| c as u32 == n1) {
+            if b"stmd".iter().any(|&c| c as u32 == n1) {
                 pos += 2;
                 add(pos, &mut words);
                 continue;

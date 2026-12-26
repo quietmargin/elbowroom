@@ -90,7 +90,7 @@ impl Tokenizer {
 
         let bos = g.meta.get("tokenizer.ggml.bos_token_id").and_then(Value::as_u64).map(|v| v as u32);
         let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").and_then(Value::as_bool).unwrap_or(false);
-        if add_bos && bos.map_or(true, |b| b as usize >= tokens.len()) {
+        if add_bos && bos.is_none_or(|b| b as usize >= tokens.len()) {
             return Err("add_bos_token is set but there is no valid BOS token".into());
         }
 

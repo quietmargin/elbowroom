@@ -128,7 +128,6 @@ struct Eye<'a> {
 /// Copies of the carried state are kept at `marks` (places in the prompt, text, rising), every `COPY_EVERY`
 /// tokens and before the prompt's last token.
 /// Returns also the images encoded, the seconds that took, and the place of the copy the reading went on from.
-#[allow(clippy::too_many_arguments)]
 fn feed_pictures(
     fwd: &mut GpuForward,
     ctx: &mut Vec<u32>,
@@ -534,11 +533,11 @@ impl Engine<'_> {
         let mut done = 0;
         for &(at, file) in &places {
             let p = &pictures[of_file[file]];
-            prompt.extend(self.tok.tokenize(text[done..at].as_bytes(), done == 0, true));
+            prompt.extend(self.tok.tokenize(&text.as_bytes()[done..at], done == 0, true));
             prompt.extend((0..p.nx * p.ny).map(|r| row_id(p.number, r)));
             done = at;
         }
-        prompt.extend(self.tok.tokenize(text[done..].as_bytes(), done == 0, true));
+        prompt.extend(self.tok.tokenize(&text.as_bytes()[done..], done == 0, true));
         if prompt.len() + self.draft + 1 > self.n_ctx {
             return Err(Fail::Request(400, "exceed_context_size_error", format!("the request has {} tokens, the context holds {}", prompt.len(), self.n_ctx)));
         }

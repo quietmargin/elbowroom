@@ -80,7 +80,7 @@ impl<'a> Q8Matrix<'a> {
     }
 
     pub fn dequant_row(&self, r: usize, out: &mut [f32]) {
-        for (block, o) in self.row(r).chunks_exact(Q8_BLOCK_BYTES).zip(out.chunks_exact_mut(Q8_BLOCK)) {
+        for (block, o) in self.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().zip(out.as_chunks_mut::<Q8_BLOCK>().0) {
             let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             for (q, v) in block[2..].iter().zip(o) {
                 *v = d * (*q as i8) as f32;
@@ -96,9 +96,9 @@ pub struct Q8Vec {
 }
 
 pub fn quantize_q8_0(x: &[f32]) -> Q8Vec {
-    assert!(x.len() % Q8_BLOCK == 0);
+    assert!(x.len().is_multiple_of(Q8_BLOCK));
     let mut out = Q8Vec { d: Vec::with_capacity(x.len() / Q8_BLOCK), q: Vec::with_capacity(x.len()) };
-    for block in x.chunks_exact(Q8_BLOCK) {
+    for block in x.as_chunks::<Q8_BLOCK>().0 {
         let amax = block.iter().fold(0f32, |m, v| m.max(v.abs()));
         let mul = if amax > 0.0 { 127.0 / amax } else { 0.0 };
         out.d.push(f16_to_f32(f32_to_f16(amax / 127.0)));
@@ -113,7 +113,7 @@ pub fn matvec_q8_0(w: &Q8Matrix, x: &[f32], y: &mut [f32]) {
     let xq = quantize_q8_0(x);
     for (r, out) in y.iter_mut().enumerate() {
         let mut sum = 0f32;
-        for (b, block) in w.row(r).chunks_exact(Q8_BLOCK_BYTES).enumerate() {
+        for (b, block) in w.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().enumerate() {
             let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
             let qx = &xq.q[b * Q8_BLOCK..(b + 1) * Q8_BLOCK];
             let dot: i32 = block[2..].iter().zip(qx).map(|(a, b)| (*a as i8) as i32 * *b as i32).sum();
@@ -171,14 +171,14 @@ pub struct Q8KVec {
 }
 
 pub fn quantize_q8_k(x: &[f32]) -> Q8KVec {
-    assert!(x.len() % Q6K_BLOCK == 0);
+    assert!(x.len().is_multiple_of(Q6K_BLOCK));
     let mut out = Q8KVec { d: Vec::with_capacity(x.len() / Q6K_BLOCK), q: Vec::with_capacity(x.len()) };
-    for block in x.chunks_exact(Q6K_BLOCK) {
+    for block in x.as_chunks::<Q6K_BLOCK>().0 {
         // the first value with the largest magnitude, with its sign
         let max = block.iter().fold(0f32, |m, &v| if v.abs() > m.abs() { v } else { m });
         if max == 0.0 {
             out.d.push(0.0);
-            out.q.extend(std::iter::repeat(0).take(Q6K_BLOCK));
+            out.q.extend(std::iter::repeat_n(0, Q6K_BLOCK));
             continue;
         }
         let iscale = -127.0 / max;
@@ -196,7 +196,7 @@ pub fn matvec_q6_k(w: &Q6Matrix, x: &[f32], y: &mut [f32]) {
     for (r, out) in y.iter_mut().enumerate() {
         let row = &w.data[r * w.row_bytes()..(r + 1) * w.row_bytes()];
         let mut sum = 0f32;
-        for (b, block) in row.chunks_exact(Q6K_BLOCK_BYTES).enumerate() {
+        for (b, block) in row.as_chunks::<Q6K_BLOCK_BYTES>().0.iter().enumerate() {
             q6k_block_ints(block, &mut ints);
             let qx = &xq.q[b * Q6K_BLOCK..(b + 1) * Q6K_BLOCK];
             let dot: i32 = ints.iter().zip(qx).map(|(a, b)| a * *b as i32).sum();

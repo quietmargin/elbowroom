@@ -183,7 +183,7 @@ impl GpuVision {
     /// the result.
     pub fn encode(&self, gpu: &Gpu, v: &Vision, px: &[f32], w: usize, h: usize, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
         let (p, e) = (v.patch, v.n_embd);
-        if px.len() != w * h * 3 || w == 0 || h == 0 || w % (2 * p) != 0 || h % (2 * p) != 0 {
+        if px.len() != w * h * 3 || w == 0 || h == 0 || !w.is_multiple_of(2 * p) || !h.is_multiple_of(2 * p) {
             return Err(format!("{w} x {h} pixels with {} values: both edges must be multiples of {}", px.len(), 2 * p));
         }
         let (gw, gh) = (w / p, h / p);

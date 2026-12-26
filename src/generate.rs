@@ -52,7 +52,6 @@ struct Pick {
 /// so this counts how many it would accept and does not make the run faster.
 /// `verify`: run the drafted tokens through the trunk before it is known whether they hold, and take back the
 /// ones that do not, as a step that checks them all at once will have to.
-#[allow(clippy::too_many_arguments)]
 pub fn generate(
     model_path: &str,
     prompt_path: &str,
@@ -366,7 +365,6 @@ pub const DRAFT_MAX: usize = crate::hip::T_MAX - 1;
 /// `ctx` gets every token the trunk has taken; on return the trunk holds exactly `ctx`.
 /// `on` gets the tokens as they become final, each once, and ends the reply by returning false.
 /// `think`: the reply begins inside the reasoning, which gets a budget.
-#[allow(clippy::too_many_arguments)]
 pub fn reply(
     fwd: &mut GpuForward,
     mut logits: Vec<f32>,
@@ -526,7 +524,6 @@ pub const VRAM_NOT_BUFFERS_MIB: usize = 950;
 /// `draft_vocab`: see `GpuForward::set_draft_vocab`.
 /// `vram`: MiB of device memory the engine may take; then the slots are what fits next to the context so far,
 /// and `n_slots` is not used.
-#[allow(clippy::too_many_arguments)]
 pub fn converse(
     model_path: &str,
     files: &[&str],

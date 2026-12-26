@@ -108,7 +108,7 @@ impl Sim {
                 let mut best: Option<(usize, f64)> = None;
                 for &s in cand.iter().filter(|&&s| s != usize::MAX) {
                     let score = self.score(s);
-                    if best.map_or(true, |b| score > b.1) {
+                    if best.is_none_or(|b| score > b.1) {
                         best = Some((s, score));
                     }
                 }
@@ -124,7 +124,7 @@ impl Sim {
                         continue;
                     }
                     let c = self.count_now(self.key_tab[s] as usize);
-                    if best.map_or(true, |b| c < b.1) {
+                    if best.is_none_or(|b| c < b.1) {
                         best = Some((s, c));
                     }
                 }

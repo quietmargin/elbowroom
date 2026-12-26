@@ -111,7 +111,7 @@ impl Math {
         let x = self.act(x, Q8_BLOCK);
         par(w.n_out, |r| {
             let mut sum = 0f64;
-            for (block, xb) in w.row(r).chunks_exact(Q8_BLOCK_BYTES).zip(x.chunks_exact(Q8_BLOCK)) {
+            for (block, xb) in w.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().zip(x.as_chunks::<Q8_BLOCK>().0) {
                 let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]])) as f64;
                 sum += d * block[2..].iter().zip(xb).map(|(a, b)| (*a as i8) as f64 * b).sum::<f64>();
             }
@@ -126,7 +126,7 @@ impl Math {
         par(w.n_out, |r| {
             let mut ints = [0i32; Q6K_BLOCK];
             let mut sum = 0f64;
-            for (block, xb) in w.data[r * bytes..(r + 1) * bytes].chunks_exact(Q6K_BLOCK_BYTES).zip(x.chunks_exact(Q6K_BLOCK)) {
+            for (block, xb) in w.data[r * bytes..(r + 1) * bytes].as_chunks::<Q6K_BLOCK_BYTES>().0.iter().zip(x.as_chunks::<Q6K_BLOCK>().0) {
                 q6k_block_ints(block, &mut ints);
                 sum += f16_to_f32(u16::from_le_bytes([block[208], block[209]])) as f64 * ints.iter().zip(xb).map(|(a, b)| *a as f64 * b).sum::<f64>();
             }
@@ -213,7 +213,7 @@ fn attn(hp: &Hparams, math: Math, w: &AttnWeights, st: &mut AttnState, x: &[f64]
 
     let raw = math.mv_f(&w.idx_k, x, true);
     st.idx_raw.extend(raw.iter().map(|v| math.kept(*v)));
-    if (pos + 1) % st.ratio == 0 {
+    if (pos + 1).is_multiple_of(st.ratio) {
         let first = pos + 1 - st.ratio;
         let mut pooled = vec![0f64; di];
         for cell in first..=pos {

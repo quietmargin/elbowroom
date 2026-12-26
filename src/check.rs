@@ -67,7 +67,7 @@ impl<'a> Backend<'a> {
     fn mix(&mut self, prefix: &str, res: &[f32]) -> Result<HcMix, String> {
         match self {
             Backend::Host(m, cache) => {
-                if cache.as_ref().map_or(true, |c| c.0 != prefix) {
+                if cache.as_ref().is_none_or(|c| c.0 != prefix) {
                     *cache = Some((prefix.to_string(), m.hc(prefix)?));
                 }
                 Ok(hc::mix(&m.hp, &cache.as_ref().unwrap().1, res))
@@ -512,11 +512,8 @@ pub fn check_forward(model_path: &str, dump_dir: &str, on_gpu: bool) -> Result<(
     println!("KL(llama.cpp || engine): mean {:.2e}, largest {kl_max:.2e}; same top token on {same_top} of {n}", kl_sum / n as f64);
 
     // the last token against the logits llama.cpp wrote itself
-    let want: Vec<f32> = std::fs::read(dir.join("logits.bin"))
-        .map_err(|e| format!("logits.bin: {e}"))?
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
+    let want: Vec<f32> =
+        std::fs::read(dir.join("logits.bin")).map_err(|e| format!("logits.bin: {e}"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     if want.len() != last.0.len() {
         return Err("logits.bin does not match the vocabulary".into());
     }
@@ -778,11 +775,7 @@ fn check_image_pass(
     let own = rows.is_some();
     let rows = match rows {
         Some(r) => r,
-        None => std::fs::read(dir.join("rows.bin"))
-            .map_err(|e| format!("rows.bin: {e}"))?
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-            .collect(),
+        None => std::fs::read(dir.join("rows.bin")).map_err(|e| format!("rows.bin: {e}"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
     };
     let cells: usize = items.iter().map(|i| if i[0] == "img" { i[3].parse().unwrap_or(0) } else { 1 }).sum();
     let mut mtp = false;
@@ -911,11 +904,8 @@ fn check_image_pass(
         "worst layer of a text token before the image {worst_before:.1e}, of the image's rows {worst_image:.1e}, of a text token after it {worst_after:.1e}"
     );
     println!("KL(llama.cpp || engine): mean {:.2e}; same top token on {same_top} of {n_text}", kl_sum / n_text.max(1) as f64);
-    let want: Vec<f32> = std::fs::read(dir.join("logits.bin"))
-        .map_err(|e| format!("logits.bin: {e}"))?
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
-        .collect();
+    let want: Vec<f32> =
+        std::fs::read(dir.join("logits.bin")).map_err(|e| format!("logits.bin: {e}"))?.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     if want.len() != last.len() {
         return Err("logits.bin does not match the vocabulary".into());
     }
@@ -1056,7 +1046,7 @@ struct Got {
 }
 
 fn floats(path: &Path) -> Vec<f32> {
-    std::fs::read(path).map_or(Vec::new(), |b| b.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+    std::fs::read(path).map_or(Vec::new(), |b| b.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
 }
 
 /// Row `col` of a dump tensor of `of` rows of `wide` values; a tensor with one row holds the last one.
@@ -1252,7 +1242,6 @@ struct Session {
 
 /// A turn of text, then a turn with `images`, in one session. `hold`: the encoder is on the card from the
 /// start and stays; else it is there only while the images are encoded.
-#[allow(clippy::too_many_arguments)]
 fn ondemand_session(
     m: &Model,
     tok: &crate::tokenizer::Tokenizer,
@@ -1341,7 +1330,6 @@ fn ondemand_session(
 /// The same prompt read from the start `reps` times as the server reads it: the images encoded with the encoder
 /// loaded for that, then text, an image, text and so on through the trunk. Every reading must leave the bits
 /// of the first: the images' rows, and the state after the prompt. Says which part differs, for each reading.
-#[allow(clippy::too_many_arguments)]
 pub fn check_repeat(
     model_path: &str,
     mmproj: &str,

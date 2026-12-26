@@ -106,6 +106,8 @@ impl Sampler {
         if k * 8 < logits.len() {
             let mut floor = f32::NEG_INFINITY;
             for (i, &l) in logits.iter().enumerate() {
+                // not `l <= floor`: a NaN has to be passed over too
+                #[allow(clippy::neg_cmp_op_on_partial_ord)]
                 if self.cand.len() == k && !(l > floor) {
                     continue;
                 }

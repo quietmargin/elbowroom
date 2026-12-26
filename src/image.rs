@@ -88,7 +88,7 @@ impl Prep {
 
     /// (value / 255 - mean) / std per channel, pixels and channels in the order of `img`.
     pub fn normalize(&self, img: &Rgb) -> Vec<f32> {
-        img.px.chunks_exact(3).flat_map(|p| [0, 1, 2].map(|c| (p[c] as f32 / 255.0 - self.mean[c]) / self.std[c])).collect()
+        img.px.as_chunks::<3>().0.iter().flat_map(|p| [0, 1, 2].map(|c| (p[c] as f32 / 255.0 - self.mean[c]) / self.std[c])).collect()
     }
 }
 
@@ -277,7 +277,7 @@ mod tests {
         let src = Rgb { w: 50, h: 30, px: [10u8, 200, 77].repeat(50 * 30) };
         let out = resize(&src, 64, 32);
         assert_eq!((out.w, out.h, out.px.len()), (64, 32, 64 * 32 * 3));
-        assert!(out.px.chunks_exact(3).all(|p| p == [10, 200, 77]));
+        assert!(out.px.as_chunks::<3>().0.iter().all(|p| *p == [10, 200, 77]));
         let same = resize(&src, 50, 30);
         assert_eq!(same.px, src.px);
     }

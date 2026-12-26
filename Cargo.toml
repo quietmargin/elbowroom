@@ -15,5 +15,13 @@ zune-jpeg = "0.5.17"
 name = "elbowroom"
 path = "src/main.rs"
 
+# Rules that do not suit code which mirrors formulas and passes many sizes to kernels.
+[lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"
+excessive_precision = "allow"
+
 [profile.release]
 debug = 1

@@ -21,7 +21,7 @@ const KL_ROOM: f64 = 1.17;
 const TOP_ROOM: f64 = 1.0;
 
 fn record_len(n_vocab: usize) -> usize {
-    2 * ((n_vocab + 1) / 2) + 4
+    2 * n_vocab.div_ceil(2) + 4
 }
 
 /// One position's distribution in the file's form.
@@ -33,7 +33,7 @@ fn encode(logits: &[f32], out: &mut Vec<u16>) {
     let scale = (max - min) / 65535.0;
     out.clear();
     for v in [scale, lowest] {
-        out.extend(v.to_le_bytes().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])));
+        out.extend(v.to_le_bytes().as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes([b[0], b[1]])));
     }
     let inv = if scale != 0.0 { 1.0 / scale } else { 0.0 };
     out.extend(logits.iter().map(|v| if *v > min { (inv * (v - min)).round_ties_even() as u16 } else { 0 }));
@@ -175,7 +175,7 @@ pub fn gate(model_path: &str, base_path: &str, other: Option<&str>, on_gpu: bool
             let step = fwd.step(tok, scored)?;
             if let Some(logits) = step.logits {
                 r.read_exact(&mut rec_bytes).map_err(|e| format!("{base_path}: {e}"))?;
-                rec.iter_mut().zip(rec_bytes.chunks_exact(2)).for_each(|(v, b)| *v = u16::from_le_bytes([b[0], b[1]]));
+                rec.iter_mut().zip(rec_bytes.as_chunks::<2>().0).for_each(|(v, b)| *v = u16::from_le_bytes(*b));
                 let (kl, top, a, b) = compare(&logits, &rec, chunk[pos + 1] as usize);
                 kls.push(kl);
                 same += top as usize;
@@ -275,7 +275,6 @@ pub fn bench(model_path: &str, tokens_path: &str, n: usize, n_slots: usize, per_
 /// Reads the first `n` tokens of a token id file three ways and checks that all leave the same bits behind (the
 /// state, the drafts and the logits of the tokens after): in one go; in two parts split at `at`; and from a copy
 /// kept at `at`, after the pass went on past it twice, once with the right tokens and once with others.
-#[allow(clippy::too_many_arguments)]
 pub fn check_copies(
     model_path: &str,
     tokens_path: &str,
@@ -368,7 +367,6 @@ pub fn check_copies(
 
 /// Reads the first `n` tokens of a token id file with steps of `T_MAX` tokens and again with wide steps of `wide`
 /// tokens, and checks that both leave the same bits behind: the state, the drafts and the logits of the tokens after.
-#[allow(clippy::too_many_arguments)]
 pub fn check_wide(
     model_path: &str,
     tokens_path: &str,
@@ -464,7 +462,7 @@ pub fn base_kl(base_path: &str, other_path: &str) -> Result<(f64, f64), String> 
     let (mut bytes, mut rec, mut logits) = (vec![0u8; 2 * len], vec![0u16; len], vec![0f32; n_vocab]);
     let mut read = |r: &mut BufReader<std::fs::File>, rec: &mut [u16]| -> Result<(), String> {
         r.read_exact(&mut bytes).map_err(|e| format!("reference file: {e}"))?;
-        rec.iter_mut().zip(bytes.chunks_exact(2)).for_each(|(v, b)| *v = u16::from_le_bytes([b[0], b[1]]));
+        rec.iter_mut().zip(bytes.as_chunks::<2>().0).for_each(|(v, b)| *v = u16::from_le_bytes(*b));
         Ok(())
     };
     let (mut kl_sum, mut same, mut n) = (0f64, 0usize, 0usize);

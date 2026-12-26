@@ -382,7 +382,7 @@ impl Gguf {
             if rel % align != 0 {
                 return Err(format!("tensor {name}: offset {rel} is not aligned to {align}"));
             }
-            if offset.checked_add(size).map_or(true, |end| end > buf.len() as u64) {
+            if offset.checked_add(size).is_none_or(|end| end > buf.len() as u64) {
                 return Err(format!("tensor {name}: data [{offset}, +{size}) is outside the file"));
             }
             if self.index.insert(name.clone(), self.tensors.len()).is_some() {

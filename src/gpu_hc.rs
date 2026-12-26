@@ -105,7 +105,7 @@ impl<'a> GpuHc<'a> {
         let gpu = Gpu::new()?;
         let hp = &m.hp;
         let (n, wide) = (hp.n_embd, hp.n_embd * hp.hc);
-        if hp.hc_rank % 32 != 0 {
+        if !hp.hc_rank.is_multiple_of(32) {
             return Err("unsupported hyper-connection rank".into());
         }
         // whole blocks of 32, so that one call quantizes the low-rank values of every token

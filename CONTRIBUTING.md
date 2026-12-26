@@ -88,6 +88,6 @@ tools/check.sh gate base.bin base-256.bin
 
 ## Style
 
-Match the code around you, and run `cargo fmt` before a commit (`rustup component add rustfmt` if it is missing). Comments are short, say what the code cannot, and make sense to someone who was not there. A new dependency needs a reason and a permissive licence.
+Match the code around you, and before a commit run `cargo fmt` and `cargo clippy --all-targets`, which should have nothing to say (`rustup component add rustfmt clippy` if they are missing). Comments are short, say what the code cannot, and make sense to someone who was not there. A new dependency needs a reason and a permissive licence.
 
 Code written with AI help is welcome. You answer for every line of it, and you have run the checks yourself.

@@ -124,7 +124,7 @@ pub fn step_at(hp: &Hparams, w: &AttnWeights, st: &mut AttnState, x: &[f32], at:
     matvec_bf16(&w.idx_k, x, &mut idx_k_raw);
     st.idx_raw.extend(idx_k_raw.iter().map(|v| f32_to_f16(*v)));
     let mut pool_new = None;
-    if (pos + 1) % st.ratio == 0 {
+    if (pos + 1).is_multiple_of(st.ratio) {
         let first = pos + 1 - st.ratio;
         let mut pooled = vec![0f32; di];
         for cell in first..=pos {

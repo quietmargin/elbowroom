@@ -199,7 +199,7 @@ impl<'a> Model<'a> {
             },
             // llama.cpp gives pair p to section p % 3 while that section has pairs left
             rope_axes: match g.meta.get("qwen4exp.rope.dimension_sections") {
-                Some(Value::Ints(s)) if s.len() >= 3 => (0..int("rope.dimension_count")? / 2).all(|p| (p as i64) < 3 * s[p % 3] as i64),
+                Some(Value::Ints(s)) if s.len() >= 3 => (0..int("rope.dimension_count")? / 2).all(|p| (p as i64) < 3 * s[p % 3]),
                 _ => false,
             },
             ple_mult: ints("ple.layer_multipliers")?,
@@ -217,7 +217,7 @@ impl<'a> Model<'a> {
         if int("expert_shared_feed_forward_length")? != hp.n_ff {
             return Err("the shared expert's width differs from the routed experts'".into());
         }
-        if int("attention.value_length")? != hp.head_dim || hp.n_head % hp.n_head_kv != 0 || hp.rope_dims > hp.idx_dim.min(hp.head_dim) {
+        if int("attention.value_length")? != hp.head_dim || !hp.n_head.is_multiple_of(hp.n_head_kv) || hp.rope_dims > hp.idx_dim.min(hp.head_dim) {
             return Err("unsupported attention shape".into());
         }
         if hp.compress.len() < hp.n_layer || (0..hp.n_layer).any(|il| !hp.recurrent[il] && hp.compress[il] == 0) {
@@ -252,7 +252,7 @@ impl<'a> Model<'a> {
         if type_info(t.ty).unwrap().0 != "F32" || t.dims.iter().product::<u64>() != n as u64 {
             return Err(format!("{name}: expected F32 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
         }
-        Ok(self.g.data(t).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+        Ok(self.g.data(t).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
 
     /// `prefix` is "blk.<il>.hc_attn", "blk.<il>.hc_ffn" or "output_hc".
@@ -262,7 +262,7 @@ impl<'a> Model<'a> {
         if type_info(t.ty).unwrap().0 != "BF16" || t.dims.iter().product::<u64>() != n as u64 {
             return Err(format!("{name}: expected BF16 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
         }
-        Ok(self.g.data(t).chunks_exact(2).map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect())
+        Ok(self.g.data(t).as_chunks::<2>().0.iter().map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect())
     }
 
     /// An F16 tensor as f32 values.
@@ -271,7 +271,7 @@ impl<'a> Model<'a> {
         if type_info(t.ty).unwrap().0 != "F16" || t.dims.iter().product::<u64>() != n as u64 {
             return Err(format!("{name}: expected F16 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
         }
-        Ok(self.g.data(t).chunks_exact(2).map(|b| crate::quant::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
+        Ok(self.g.data(t).as_chunks::<2>().0.iter().map(|b| crate::quant::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
     }
 
     pub fn engram(&self) -> Result<EngramWeights<'a>, String> {

@@ -230,7 +230,7 @@ impl ExpertBank {
             let key = self.key_of[s];
             let age = self.clock[key / self.n_expert] - self.last_use[key];
             let score = age as f64 / (1u64 << c) as f64;
-            if best.map_or(true, |b| score > b.1) {
+            if best.is_none_or(|b| score > b.1) {
                 best = Some((s, score));
             }
         }

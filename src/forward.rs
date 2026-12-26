@@ -152,7 +152,6 @@ impl GpuMtp<'_> {
     /// Tokens through the block. `hs`: per token the streams of the position before.
     /// `full`: also the experts, and the mix for the head; without them the call only leaves the tokens' rows in
     /// the attention caches.
-    #[allow(clippy::too_many_arguments)]
     fn block(
         &mut self,
         hc: &mut GpuHc,

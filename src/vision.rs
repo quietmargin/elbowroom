@@ -72,9 +72,9 @@ fn tensor(g: &Gguf, name: &str, dims: &[usize]) -> Result<(Vec<f32>, u32), Strin
     }
     let d = g.data(t);
     let v = match t.ty {
-        TYPE_F32 => d.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect(),
-        TYPE_F16 => d.chunks_exact(2).map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
-        TYPE_BF16 => d.chunks_exact(2).map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect(),
+        TYPE_F32 => d.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect(),
+        TYPE_F16 => d.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect(),
+        TYPE_BF16 => d.as_chunks::<2>().0.iter().map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect(),
         ty => return Err(format!("{name}: tensor type {ty} is not read")),
     };
     Ok((v, t.ty))
@@ -108,9 +108,9 @@ fn to_f16(x: f32) -> f32 {
 
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 16];
-    let (ca, cb) = (a.chunks_exact(16), b.chunks_exact(16));
-    let tail: f32 = ca.remainder().iter().zip(cb.remainder()).map(|(x, y)| x * y).sum();
-    for (x, y) in ca.zip(cb) {
+    let ((ca, ra), (cb, rb)) = (a.as_chunks::<16>(), b.as_chunks::<16>());
+    let tail: f32 = ra.iter().zip(rb).map(|(x, y)| x * y).sum();
+    for (x, y) in ca.iter().zip(cb) {
         for i in 0..16 {
             acc[i] += x[i] * y[i];
         }
@@ -428,7 +428,7 @@ impl Vision {
     /// `tap` gets every tensor llama.cpp names, under that name; the encoder goes on with what `tap` leaves in it.
     pub fn encode(&self, px: &[f32], w: usize, h: usize, rounding: Rounding, tap: &mut dyn FnMut(&str, &mut [f32])) -> Result<Vec<f32>, String> {
         let (p, e) = (self.patch, self.n_embd);
-        if px.len() != w * h * 3 || w == 0 || h == 0 || w % (2 * p) != 0 || h % (2 * p) != 0 {
+        if px.len() != w * h * 3 || w == 0 || h == 0 || !w.is_multiple_of(2 * p) || !h.is_multiple_of(2 * p) {
             return Err(format!("{w} x {h} pixels with {} values: both edges must be multiples of {}", px.len(), 2 * p));
         }
         if self.mm0.w.is_empty() {
