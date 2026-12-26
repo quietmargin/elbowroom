@@ -89,9 +89,10 @@ impl<'a> GpuEngram<'a> {
     pub fn grow(&mut self, gpu: &Gpu, m: &Model, cap: usize) -> Result<(), String> {
         if cap * m.hp.n_embd > self.emb.len() {
             gpu.sync()?;
-            self.emb = gpu.alloc(cap * m.hp.n_embd)?;
             self.wide = (0..4).map(|_| gpu.alloc(cap * m.hp.hc * m.hp.n_embd)).collect::<Result<_, _>>()?;
             self.wide_value = Some(gpu.alloc(cap * m.hp.n_embd)?);
+            // last, as its size says that the others are there too
+            self.emb = gpu.alloc(cap * m.hp.n_embd)?;
         }
         Ok(())
     }
@@ -161,7 +162,8 @@ impl<'a> GpuEngram<'a> {
         if t > T_MAX {
             // all tokens per launch, the same values; the convolution goes through the tokens in order
             let [key_p, key_n, query, gated] = [0, 1, 2, 3].map(|i| self.wide[i].slice(0, t * wide));
-            let (emb_d, value_p, res) = (self.emb.slice(0, t * n), self.wide_value.as_ref().unwrap().slice(0, t * n), res.slice(0, t * wide));
+            let (emb_d, value_p, res) =
+                (self.emb.slice(0, t * n), self.wide_value.as_ref().unwrap().slice(0, t * n), res.slice(0, t * wide));
             gpu.mv_bf16_n(&k.mv_bf16, &self.key, &emb_d, &key_p, t)?;
             gpu.mv_bf16_n(&k.mv_bf16, &self.value, &emb_d, &value_p, t)?;
             gpu.hc_norm(&k.norm, &key_p, &self.norm_key, n, hp.rms_eps, &key_n, None)?;
