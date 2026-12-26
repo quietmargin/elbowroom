@@ -61,12 +61,12 @@ The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b`. 
 
 | setting | default | what it does |
 |---|---|---|
-| `LEAVE_MIB` | 2048 | card memory left for everything else. 0 gives the engine the whole card |
-| `VRAM_MIB` | from the driver | the card's memory, if the driver's answer is not the one you want, as with two cards |
+| `LEAVE_MIB` | 2048 | card memory left for everything else, in MiB. The engine gets the rest; 0 gives it the whole card |
 | `CTX` | 131072 | the longest context, in tokens. Memory for it is taken as it grows |
 | `DRAFT` | 3 | tokens guessed ahead per step, 0 to 3. They change the speed, not the reply |
 | `PORT` | 9931 | the server's port |
 | `MODEL`, `MMPROJ` | set by the installer | the model's first file, and the image encoder's (empty: no images) |
+| `VRAM_MIB` | empty: ask the driver | how much memory the card has in total, in MiB. Only needed if the driver gives no size or that of another card. `LEAVE_MIB` is taken off it |
 
 A lower `LEAVE_MIB` gains perhaps 3 to 5% on a 16 GB card, and risks stutter when another program needs the memory. By our sums a 32 GB card holds every Q6 expert at once.
 

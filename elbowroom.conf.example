@@ -5,10 +5,11 @@
 MODEL=
 MMPROJ=
 
-# card memory left for everything else, in MiB. 0 gives the engine the whole card
+# card memory left for everything else, in MiB. The engine gets the rest; 0 gives it the whole card
 LEAVE_MIB=2048
 
-# the card's memory in MiB (empty: read from the AMD driver, the card with the most)
+# how much memory the card has in total, in MiB; LEAVE_MIB is taken off it. Empty: the driver is asked, and the
+# card with the most counts. Only needed if that gives no size or that of another card
 VRAM_MIB=
 
 # the longest context, in tokens
