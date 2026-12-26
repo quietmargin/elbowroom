@@ -40,6 +40,8 @@ The R9700 uses the same chip as the RX 9070 XT, and the kernels also compile for
 ## Install
 
 ```sh
+git clone https://github.com/quietmargin/elbowroom.git
+cd elbowroom
 ./install.sh
 ```
 
