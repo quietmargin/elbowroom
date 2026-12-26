@@ -1,0 +1,4 @@
+<|im_start|>user
+Write a Python module that implements an LRU cache with a time-to-live per entry, then unit tests for it, then explain every part of the code in detail, section by section.<|im_end|>
+<|im_start|>assistant
+<think></think>

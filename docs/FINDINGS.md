@@ -1,0 +1,127 @@
+# What was tried
+
+The short form of the development log: what helped, what did not, and what might turn out differently on your card. Everything was measured on one RX 9070 XT (16 GB) with PCIe 5 x16 at Q6, between 14 and 25 December 2026. "A round" is one step of drafting and verifying, about 21 to 27 ms. Figures from different days are not exactly comparable; those side by side in one line are.
+
+The marks in the tables and lists: **[memory]** may turn out differently with more memory on the card, **[link]** with a slower or faster PCIe link, **[instr]** needs RDNA 4's matrix instructions, **[any]** should hold on any card.
+
+## Numbers worth knowing
+
+| what | measured |
+|---|---|
+| copying an expert (2.46 MiB) to the card | about 41 to 47 µs, 52 to 55 GB/s: the link's limit |
+| launching a kernel | 3 to 4.4 µs on the card, 0.6 µs on the host |
+| waiting for the card | 16 to 20 µs |
+| a round | 1,370 to 1,500 launches |
+| one more drafted token in a round | 2.4 to 3.7 ms on a step of about 15 ms |
+| experts missing in a long reply | 22 to 28 per token of 320 chosen |
+| copies in a 381-token reply | 12.6% of its time |
+| the card holds on to a freed buffer | about 20 ms per GiB |
+| estimated ceiling with every expert on the card | about 190 tokens/s (from an early model of the work, not measured) |
+
+**Slots against speed [memory].** Fewer slots mean more copies. A short greedy chat, the same reply each time:
+
+| slots per layer | 24 | 36 | 64 | 85 |
+|---|---|---|---|---|
+| tokens/s | 71 | 88 | 112 | 119 |
+
+A replay of a longer session: 0.75, 1.25, 1.5 and 2 times the slots give +56%, -33%, -55% and -79% copies. With all 256 there are none once they have been fetched.
+
+## Replies: what helped
+
+In the order they were made. Each gain is over the build just before it.
+
+| change | tokens/s | mark |
+|---|--:|---|
+| Experts in page-locked memory, copied by a kernel | +16 to 23% | link |
+| All tokens of a step in one launch per product: 1,303 launches in place of 2,718 | +18% | any |
+| Router results through memory both sides see, not copy calls | +8% | any |
+| Each distinct expert read once per step (20 of 32 choices are distinct) | +4% | any |
+| 90 slots per layer in place of 64 | +7% | memory |
+| Drafts chosen from the first 65,536 tokens of the vocabulary and those seen so far | +6% | any |
+| Three small stream kernels merged, blocks kept as wide as before | +2% | any |
+| The card plans the expert cache itself | +1 to 3% | any |
+| Q8_0 products in segments, weights regrouped at load | +8% | any |
+| Independent products that share an input in one launch | +3% | any |
+| Copies of missing experts run beside the products of those present | +5% | memory, link |
+
+With every expert on the card there is nothing left to copy, so the changes to copying, slots, cache planning and overlap no longer matter. The time then goes to memory bandwidth and launches.
+
+## Replies: what did not help
+
+- **A draft window deeper than 3 [memory].** Only text that repeats its input gains. Each further token costs about 63 MiB of kept state. With all experts resident a drafted token is cheaper, so this is worth another look on a 32 GB card.
+- **A window that adapts to how sure the draft is.** About 2%; not built.
+- **Copying drafts from the context (prompt lookup).** Good on whole files returned unchanged, nothing elsewhere. In real agent sessions about 7% of the output was long copies.
+- **DFlash2, a separate drafter [memory].** Measured in llama.cpp, not here. Over nine kinds of text it gave 95 tokens/s with 4 drafted and 87 with 7, against 82 for MTP: far better on maths, code and JSON, worse on prose with 7 drafted. MTP drafts are much cheaper in this engine, and by our estimate DFlash2 would come out 4 to 8% slower overall. On a card with memory to spare it deserves a real test.
+- **Smarter cache rules.** Admitting an expert only if it is used often: 27 to 40% more copies. Evicting the least used: 18% more. An exact ClassLRU: 2.7% fewer, about 0.3% of speed. Slots are the lever, not the rule.
+- **Filling the cache from the prompt's routing.** At most 2% on the first reply after a change of subject.
+- **Merging a small kernel into the next one in a chain.** Slower when the work is then done more than once, or when the merged kernel runs on fewer threads than the ones it replaces.
+- **More threads per row for small matrices.** Nothing, or worse, since a row is then read more than once.
+
+## Reading a prompt: what helped
+
+Tokens/s, in the order the changes were made. Each before and after was measured side by side, but the rows on different days, so a row can start a little away from where the last one ended. The first row is the exception: its two figures are from separate runs.
+
+A prompt of 2,048 tokens:
+
+| change | before | after | gain | mark |
+|---|--:|--:|--:|---|
+| Steps of 256 tokens in place of 4, with kernels made for them (before: at 4,096 tokens) | 173 | 638 | 3.7x | any |
+| Layer by layer, so an expert is fetched about once per read | 659 | 899 | +36% | link |
+| Q8_0 products with the matrix instruction | 899 | 994 | +11% | instr |
+| Attention: a query held for 16 cells, a probability loaded once for 8 values | 1,005 | 1,203 | +20% | any |
+| Recurrent layers: gates and decay worked out once per token | 1,202 | 1,282 | +7% | any |
+
+A prompt of 4,096 tokens, all with room for a layer's experts (the next table):
+
+| change | before | after | gain | mark |
+|---|--:|--:|--:|---|
+| A layer's experts over 2,048 tokens at once, not 256 | 1,355 | 1,506 | +11% | memory |
+| Float products tiled over rows and tokens; BF16 with the matrix instruction | 1,506 | 1,776 | +18% | instr, in part |
+| Q8_0 weights regrouped, sums in segments | 1,750 | 2,056 | +17% | instr |
+| Recurrent layers: four rows of the state at a time | 2,052 | 2,262 | +10% | any |
+| Q6_K experts in tiles (costs replies about 2%) | 2,260 | 2,685 | +19% | instr |
+| A layer's experts over 4,096 tokens at once | 2,682 | 2,791 | +4% | memory |
+| Attention scores with the matrix instruction | 2,785 | 2,956 | +6% | instr |
+
+Two changes depend on the setup too much for one figure:
+
+| change | gain | mark |
+|---|--:|---|
+| Room for all of a layer's experts during a read | +33% with 8 slots per layer, +3% with 80 | memory |
+| Reads of 16,384 tokens, 8,192 at a time through the experts | +12 to 22% on longer prompts | memory |
+
+With all of them, prompts of 7,000 to 15,000 tokens are read at 3,038 to 3,149 tokens/s through the server.
+
+## Reading a prompt: what did not help
+
+- **rocBLAS.** Its ideas did (see [credits](../NOTICES.md)), but its results depend on the number of tokens per call, which breaks the same-bits rule. It is also slow for few tokens and takes 117 MiB of the card.
+- **Copying the next layer's experts on a second stream while this one computes.** The card takes turns: at most 4% of a read.
+- **The value half of attention with the matrix instruction.** Faster for reads, but slower for single tokens and far less exact.
+- **Skipping the last layer for all but the last tokens.** One layer in 40, and the draft block needs its output.
+- **Tiles that keep the old order of sums.** No faster. Changing the order once, for reads and steps alike, is what paid.
+
+## Memory
+
+- **The driver's count lags behind.** A freed buffer stays counted for a while. Before the engine waited for it, long reads went 1.0 to 1.5 GB over their budget for some milliseconds.
+- **Selecting attention blocks by comparing each with every other** cost 14 ms a round at 53,000 tokens. A histogram over the key's bytes made it flat.
+- **Page-locked experts were in RAM twice,** once in the page cache. Giving the file's pages back freed over 20 GB and shortened the pauses seen when a desktop program wants memory.
+- **The driver pauses the queue now and then** when the machine is short of memory. That shows as a slow moment in a reply.
+
+## Traps in measuring
+
+- The first run of a series is slower. Compare from the second on, and run both builds within the same hour.
+- Text whose table rows are already in the page cache runs up to 12% faster than new text.
+- Another order of sums changes a reply's words, and with them how many drafts hold. That moves tokens/s by several percent without the engine being faster. Compare time per round.
+- The profile (`ELBOW_PROFILE=1`) adds 16 to 20 µs to every launch.
+
+## If you have an R9700 or another 32 GB card
+
+In the order we would try it:
+
+1. Run it as it is with `LEAVE_MIB=2048`. By our sums about 30 GB holds every Q6 expert at a short context.
+2. See where the time goes with `ELBOW_PROFILE=1`. The estimate of 190 tokens/s says memory bandwidth, then launches.
+3. Try more drafted tokens, and DFlash2. Both lost here mainly for want of memory.
+
+## If you have an RDNA 3 or RDNA 2 card
+
+The rows marked [any] are the ones to count on. Those marked [instr] need another form of the kernel, so expect prompt reading to suffer more than replies. See [porting](PORTING.md).

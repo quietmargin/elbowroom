@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# Starts the server with the settings in elbowroom.conf. Flags given here go before those settings: ./run.sh --temp=0 --port=8080
+#   ./run.sh --show    print the command and do not run it
+set -euo pipefail
+cd "$(dirname "$0")"
+die() { echo "run.sh: $*" >&2; exit 1; }
+[ -f elbowroom.conf ] || die "no elbowroom.conf here. Run ./install.sh first, or copy elbowroom.conf.example and fill in MODEL."
+LEAVE_MIB=2048 VRAM_MIB='' CTX=131072 DRAFT=3 PORT=9931 MODEL='' MMPROJ=''
+. ./elbowroom.conf
+bin=target/release/elbowroom
+[ -x "$bin" ] || die "the engine is not built. Run ./install.sh, or cargo build --release."
+[ -n "$MODEL" ] || die "MODEL is empty in elbowroom.conf."
+[ -f "$MODEL" ] || die "no such model file: $MODEL"
+[ -z "$MMPROJ" ] || [ -f "$MMPROJ" ] || die "no such image encoder file: $MMPROJ"
+for v in ${VRAM_MIB:+VRAM_MIB} LEAVE_MIB CTX DRAFT PORT; do [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number, not '${!v}'."; done
+
+# the card with the most memory, as an integrated GPU has little of its own
+total=${VRAM_MIB:-0}
+[ -n "$VRAM_MIB" ] || for f in /sys/class/drm/card*/device/mem_info_vram_total; do
+  [ -r "$f" ] || continue
+  mib=$(( $(<"$f") >> 20 ))
+  if (( mib > total )); then total=$mib; fi
+done
+(( total > 0 )) || die "no AMD card found. For another card, set VRAM_MIB in elbowroom.conf."
+vram=$(( total - LEAVE_MIB ))
+(( vram >= 9000 )) || die "only $vram MiB would be left for the engine; it has not been run with less than 9000."
+
+# the engine takes the first of two equal flags, so the ones given here go before those of the file
+show=0; if [ "${1:-}" = --show ]; then show=1; shift; fi
+args=(serve "$MODEL" "$@" --port="$PORT" --ctx="$CTX" --vram="$vram" --pin --draft="$DRAFT" --draft-vocab=65536)
+[ -z "$MMPROJ" ] || args+=(--mmproj="$MMPROJ")
+if (( show )); then printf '%q ' "$bin" "${args[@]}"; echo; exit 0; fi
+echo "card: $total MiB, $vram for the engine, $LEAVE_MIB left for everything else"
+exec "$bin" "${args[@]}"

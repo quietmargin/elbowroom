@@ -1,0 +1,19 @@
+[package]
+name = "elbowroom"
+version = "0.1.0"
+description = "A local inference engine for Qwen4-35B-A3B that leaves room on the graphics card for the desktop"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+
+# Image files to pixels. Both are MIT or Apache-2.0 (zune-jpeg also Zlib), and so is all they pull in.
+[dependencies]
+png = "0.18.1"
+zune-jpeg = "0.5.17"
+
+[[bin]]
+name = "elbowroom"
+path = "src/main.rs"
+
+[profile.release]
+debug = 1

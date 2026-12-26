@@ -1,0 +1,405 @@
+//! The model's weights as typed views of the GGUF, and its hyperparameters.
+
+use crate::gguf::{type_info, Gguf, Value};
+use crate::quant::{Q8Matrix, Q6K_BLOCK, Q6K_BLOCK_BYTES};
+
+pub struct Hparams {
+    pub n_layer: usize,
+    pub n_embd: usize,
+    /// number of parallel residual streams
+    pub hc: usize,
+    pub hc_rank: usize,
+    pub n_vocab: usize,
+    pub rms_eps: f32,
+    pub n_expert: usize,
+    pub n_expert_used: usize,
+    /// inner width of a routed expert and of the shared expert
+    pub n_ff: usize,
+    /// attention: query heads, key/value heads (each serves n_head / n_head_kv query heads), width of a head
+    pub n_head: usize,
+    pub n_head_kv: usize,
+    pub head_dim: usize,
+    /// indexer: heads and width of the query, cells the attention may read per token
+    pub idx_heads: usize,
+    pub idx_dim: usize,
+    pub idx_top_k: usize,
+    /// per layer: cells per indexer block, 0 where the layer has no sparse attention
+    pub compress: Vec<usize>,
+    /// rotary positions: values of a head that rotate, and the base of the frequencies
+    pub rope_dims: usize,
+    pub rope_base: f32,
+    /// engram: the layer whose input it is added to, tokens per n-gram, table rows gathered per n-gram length,
+    /// width of a table row, taps of its convolution, the token that ends a context
+    pub ple_layer: usize,
+    pub ple_ngram: usize,
+    pub ple_heads_per_ngram: usize,
+    pub ple_dim: usize,
+    pub ple_conv: usize,
+    pub ple_eos: u32,
+    /// the token an image's row counts as in the lookup
+    pub ple_image: u32,
+    /// the rotary pairs go to three positions in turn (in time, by row, by column), which a row of an image needs
+    pub rope_axes: bool,
+    /// one hash multiplier per token of the n-gram, newest first
+    pub ple_mult: Vec<u64>,
+    /// per gathered row: where its part of the table starts, and how many rows the part has
+    pub ple_offsets: Vec<u64>,
+    pub ple_vocab: Vec<u64>,
+    /// delta-net: width of a head, for keys and for values
+    pub gdn_head: usize,
+    pub gdn_k_heads: usize,
+    pub gdn_v_heads: usize,
+    pub gdn_conv: usize,
+    /// true for a delta-net layer, false for a sparse-attention layer
+    pub recurrent: Vec<bool>,
+}
+
+impl Hparams {
+    /// channels of the convolution: q and k (k_heads each) and v (v_heads), all of gdn_head values
+    pub fn gdn_channels(&self) -> usize {
+        self.gdn_head * (2 * self.gdn_k_heads + self.gdn_v_heads)
+    }
+    pub fn gdn_inner(&self) -> usize {
+        self.gdn_head * self.gdn_v_heads
+    }
+}
+
+/// The weights of one layer's feed-forward part: 256 routed experts, of which 8 run per token, and one shared expert.
+pub struct FfnWeights<'a> {
+    /// [n_embd] per expert
+    pub router: Vec<f32>,
+    /// the experts are Q8_0, as in the draft block, and not Q6_K
+    pub q8_experts: bool,
+    /// all experts of the layer, expert after expert: gate and up are [n_embd -> n_ff], down is [n_ff -> n_embd]
+    pub gate_exps: &'a [u8],
+    pub up_exps: &'a [u8],
+    pub down_exps: &'a [u8],
+    pub gate_sh: Q8Matrix<'a>,
+    pub up_sh: Q8Matrix<'a>,
+    pub down_sh: Q8Matrix<'a>,
+    /// [n_embd], its product with the input is the shared expert's gate before the sigmoid
+    pub gate_inp_sh: Vec<f32>,
+}
+
+/// The weights of the engram lookup.
+pub struct EngramWeights<'a> {
+    /// [ple_dim] per row; the heads' parts one after the other
+    pub table: Q8Matrix<'a>,
+    /// stored as BF16: [n_embd -> hc * n_embd] and [n_embd -> n_embd]
+    pub key: Vec<f32>,
+    pub value: Vec<f32>,
+    /// [hc * n_embd] each
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    /// stored as F16: per channel `ple_conv` taps, oldest input first
+    pub conv: Vec<f32>,
+}
+
+/// The weights of one sparse attention layer.
+pub struct AttnWeights<'a> {
+    /// [n_embd -> n_head * 2 * head_dim]: per head the query, then its output gate
+    pub q: Q8Matrix<'a>,
+    /// [n_embd -> n_head_kv * head_dim]
+    pub k: Q8Matrix<'a>,
+    pub v: Q8Matrix<'a>,
+    /// [n_head * head_dim -> n_embd]
+    pub out: Q8Matrix<'a>,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    /// indexer, stored as BF16: [n_embd -> idx_dim] and [n_embd -> idx_heads * idx_dim], rows one after the other
+    pub idx_k: Vec<f32>,
+    pub idx_q: Vec<f32>,
+    pub idx_k_norm: Vec<f32>,
+    pub idx_q_norm: Vec<f32>,
+}
+
+/// The weights of one delta-net layer.
+pub struct GdnWeights<'a> {
+    /// input -> q, k, v (gdn_channels rows), then the output gate z (gdn_inner rows)
+    pub qkv_gate: Q8Matrix<'a>,
+    /// input -> beta (v_heads rows), then alpha (v_heads rows)
+    pub beta_alpha: Q8Matrix<'a>,
+    pub dt_bias: Vec<f32>,
+    pub a: Vec<f32>,
+    /// [gdn_conv taps] per channel
+    pub conv: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub out: Q8Matrix<'a>,
+}
+
+/// The weights of one hyper-connection mixer. The output head's mixer has no injection rows.
+pub struct HcWeights<'a> {
+    /// [n_embd * hc], the converter folded it to (1 + w)
+    pub norm: Vec<f32>,
+    /// rows 0..hc_rank go to the gate, the last hc rows (if present) are the scatter weights
+    pub down: Q8Matrix<'a>,
+    pub up: Q8Matrix<'a>,
+}
+
+pub struct Model<'a> {
+    pub g: &'a Gguf,
+    pub hp: Hparams,
+}
+
+impl<'a> Model<'a> {
+    pub fn new(g: &'a Gguf) -> Result<Model<'a>, String> {
+        let arch = g.meta.get("general.architecture").and_then(Value::as_str).unwrap_or("");
+        if arch != "qwen4exp" {
+            return Err(format!("unsupported architecture {arch:?}"));
+        }
+        let int = |key: &str| {
+            g.meta.get(&format!("qwen4exp.{key}")).and_then(Value::as_u64).map(|v| v as usize).ok_or(format!("missing qwen4exp.{key}"))
+        };
+        let eps = match g.meta.get("qwen4exp.attention.layer_norm_rms_epsilon") {
+            Some(Value::F64(v)) => *v as f32,
+            _ => return Err("missing qwen4exp.attention.layer_norm_rms_epsilon".into()),
+        };
+        let ints = |key: &str| match g.meta.get(&format!("qwen4exp.{key}")) {
+            Some(Value::Ints(v)) => Ok(v.iter().map(|x| *x as u64).collect::<Vec<u64>>()),
+            _ => Err(format!("missing qwen4exp.{key}")),
+        };
+        let ple_layers = ints("ple.layers")?;
+        if ple_layers.len() != 1 {
+            return Err("expected one engram layer".into());
+        }
+        let hp = Hparams {
+            // block_count includes the MTP block
+            n_layer: int("block_count")? - int("nextn_predict_layers")?,
+            n_embd: int("embedding_length")?,
+            hc: int("hyper_connection.count")?,
+            hc_rank: int("hyper_connection.low_rank")?,
+            n_vocab: g.tensor("token_embd.weight").and_then(|t| t.dims.get(1).copied()).ok_or("missing token_embd.weight")? as usize,
+            rms_eps: eps,
+            n_expert: int("expert_count")?,
+            n_expert_used: int("expert_used_count")?,
+            n_ff: int("expert_feed_forward_length")?,
+            n_head: int("attention.head_count")?,
+            n_head_kv: int("attention.head_count_kv")?,
+            head_dim: int("attention.key_length")?,
+            idx_heads: int("attention.indexer.head_count")?,
+            idx_dim: int("attention.indexer.key_length")?,
+            idx_top_k: int("attention.indexer.top_k")?,
+            compress: match g.meta.get("qwen4exp.attention.compress_ratios") {
+                Some(Value::Ints(v)) => v.iter().map(|r| *r as usize).collect(),
+                _ => return Err("missing qwen4exp.attention.compress_ratios".into()),
+            },
+            rope_dims: int("rope.dimension_count")?,
+            rope_base: match g.meta.get("qwen4exp.rope.freq_base") {
+                Some(Value::F64(v)) => *v as f32,
+                _ => return Err("missing qwen4exp.rope.freq_base".into()),
+            },
+            ple_layer: ple_layers[0] as usize,
+            ple_ngram: int("ple.ngram_size")?,
+            ple_heads_per_ngram: int("ple.heads_per_ngram")?,
+            ple_dim: int("embedding_length_per_layer_input")?,
+            ple_conv: int("ple.conv_kernel")?,
+            ple_eos: int("ple.eos_token_id")? as u32,
+            ple_image: match int("ple.image_token_id") {
+                Ok(t) if t != 0 => t as u32,
+                _ => int("ple.eos_token_id")? as u32,
+            },
+            // llama.cpp gives pair p to section p % 3 while that section has pairs left
+            rope_axes: match g.meta.get("qwen4exp.rope.dimension_sections") {
+                Some(Value::Ints(s)) if s.len() >= 3 => (0..int("rope.dimension_count")? / 2).all(|p| (p as i64) < 3 * s[p % 3] as i64),
+                _ => false,
+            },
+            ple_mult: ints("ple.layer_multipliers")?,
+            ple_offsets: ints("ple.head_offsets")?,
+            ple_vocab: ints("ple.head_vocab_sizes")?,
+            gdn_head: int("ssm.state_size")?,
+            gdn_k_heads: int("ssm.group_count")?,
+            gdn_v_heads: int("ssm.time_step_rank")?,
+            gdn_conv: int("ssm.conv_kernel")?,
+            recurrent: match g.meta.get("qwen4exp.attention.recurrent_layers") {
+                Some(Value::Other(v)) => v.iter().map(|b| b.as_bool().ok_or("bad recurrent_layers")).collect::<Result<_, _>>()?,
+                _ => return Err("missing qwen4exp.attention.recurrent_layers".into()),
+            },
+        };
+        if int("expert_shared_feed_forward_length")? != hp.n_ff {
+            return Err("the shared expert's width differs from the routed experts'".into());
+        }
+        if int("attention.value_length")? != hp.head_dim || hp.n_head % hp.n_head_kv != 0 || hp.rope_dims > hp.idx_dim.min(hp.head_dim) {
+            return Err("unsupported attention shape".into());
+        }
+        if hp.compress.len() < hp.n_layer || (0..hp.n_layer).any(|il| !hp.recurrent[il] && hp.compress[il] == 0) {
+            return Err("an attention layer without an indexer block size".into());
+        }
+        let ple_heads = (hp.ple_ngram.max(1) - 1) * hp.ple_heads_per_ngram;
+        if hp.ple_ngram < 2 || hp.ple_mult.len() != hp.ple_ngram || hp.ple_offsets.len() != ple_heads || hp.ple_vocab.len() != ple_heads {
+            return Err("engram metadata does not fit together".into());
+        }
+        if ple_heads * hp.ple_dim != hp.n_embd || hp.ple_vocab.contains(&0) || hp.ple_conv < 2 || hp.ple_layer >= hp.n_layer {
+            return Err("unsupported engram shape".into());
+        }
+        if g.tensor("per_layer_token_embd.scale").is_some() {
+            return Err("per_layer_token_embd.scale is not supported".into());
+        }
+        if hp.recurrent.len() < hp.n_layer {
+            return Err("recurrent_layers is shorter than the layer count".into());
+        }
+        Ok(Model { g, hp })
+    }
+
+    pub fn q8(&self, name: &str, n_in: usize, n_out: usize) -> Result<Q8Matrix<'a>, String> {
+        let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        if type_info(t.ty).unwrap().0 != "Q8_0" || t.dims != [n_in as u64, n_out as u64] {
+            return Err(format!("{name}: expected Q8_0 [{n_in}, {n_out}], found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
+        }
+        Ok(Q8Matrix { data: self.g.data(t), n_in, n_out })
+    }
+
+    pub fn f32s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
+        let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        if type_info(t.ty).unwrap().0 != "F32" || t.dims.iter().product::<u64>() != n as u64 {
+            return Err(format!("{name}: expected F32 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
+        }
+        Ok(self.g.data(t).chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect())
+    }
+
+    /// `prefix` is "blk.<il>.hc_attn", "blk.<il>.hc_ffn" or "output_hc".
+    /// A BF16 tensor as f32 values.
+    pub fn bf16s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
+        let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        if type_info(t.ty).unwrap().0 != "BF16" || t.dims.iter().product::<u64>() != n as u64 {
+            return Err(format!("{name}: expected BF16 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
+        }
+        Ok(self.g.data(t).chunks_exact(2).map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect())
+    }
+
+    /// An F16 tensor as f32 values.
+    pub fn f16s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
+        let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        if type_info(t.ty).unwrap().0 != "F16" || t.dims.iter().product::<u64>() != n as u64 {
+            return Err(format!("{name}: expected F16 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
+        }
+        Ok(self.g.data(t).chunks_exact(2).map(|b| crate::quant::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
+    }
+
+    pub fn engram(&self) -> Result<EngramWeights<'a>, String> {
+        let hp = &self.hp;
+        let name = |n: &str| format!("blk.{}.{n}", hp.ple_layer);
+        let (n, wide) = (hp.n_embd, hp.hc * hp.n_embd);
+        let rows = hp.ple_offsets.iter().zip(&hp.ple_vocab).map(|(o, v)| o + v).max().unwrap_or(0);
+        let t = self.g.tensor("per_layer_token_embd.weight").ok_or("missing tensor per_layer_token_embd.weight")?;
+        if t.dims.len() != 2 || t.dims[0] != hp.ple_dim as u64 || t.dims[1] < rows {
+            return Err(format!("per_layer_token_embd.weight: {:?} does not hold {rows} rows of {}", t.dims, hp.ple_dim));
+        }
+        Ok(EngramWeights {
+            table: self.q8("per_layer_token_embd.weight", hp.ple_dim, t.dims[1] as usize)?,
+            key: self.bf16s(&name("ple_key.weight"), n * wide)?,
+            value: self.bf16s(&name("ple_value.weight"), n * n)?,
+            norm_key: self.f32s(&name("ple_norm_key.weight"), wide)?,
+            norm_query: self.f32s(&name("ple_norm_query.weight"), wide)?,
+            norm_conv: self.f32s(&name("ple_norm_conv.weight"), wide)?,
+            conv: self.f16s(&name("ple_conv1d.weight"), hp.ple_conv * wide)?,
+        })
+    }
+
+    pub fn attn(&self, il: usize) -> Result<AttnWeights<'a>, String> {
+        let hp = &self.hp;
+        let name = |n: &str| format!("blk.{il}.{n}");
+        let (n, d) = (hp.n_embd, hp.head_dim);
+        Ok(AttnWeights {
+            q: self.q8(&name("attn_q.weight"), n, hp.n_head * 2 * d)?,
+            k: self.q8(&name("attn_k.weight"), n, hp.n_head_kv * d)?,
+            v: self.q8(&name("attn_v.weight"), n, hp.n_head_kv * d)?,
+            out: self.q8(&name("attn_output.weight"), hp.n_head * d, n)?,
+            q_norm: self.f32s(&name("attn_q_norm.weight"), d)?,
+            k_norm: self.f32s(&name("attn_k_norm.weight"), d)?,
+            idx_k: self.bf16s(&name("indexer.k_proj.weight"), n * hp.idx_dim)?,
+            idx_q: self.bf16s(&name("indexer.q_proj.weight"), n * hp.idx_heads * hp.idx_dim)?,
+            idx_k_norm: self.f32s(&name("indexer.k_norm.weight"), hp.idx_dim)?,
+            idx_q_norm: self.f32s(&name("indexer.q_norm.weight"), hp.idx_dim)?,
+        })
+    }
+
+    pub fn hc(&self, prefix: &str) -> Result<HcWeights<'a>, String> {
+        let hp = &self.hp;
+        let wide = hp.n_embd * hp.hc;
+        // a head's mixer writes nothing back to the streams, so it has no scatter rows
+        let down = if prefix == "output_hc" || prefix.ends_with("nextn.hc_head") {
+            self.q8(&format!("{prefix}_down.weight"), wide, hp.hc_rank)?
+        } else {
+            self.q8(&format!("{prefix}_down_inject.weight"), wide, hp.hc_rank + hp.hc)?
+        };
+        Ok(HcWeights {
+            norm: self.f32s(&format!("{prefix}_norm.weight"), wide)?,
+            down,
+            up: self.q8(&format!("{prefix}_up.weight"), hp.hc_rank, wide)?,
+        })
+    }
+
+    pub fn gdn(&self, il: usize) -> Result<GdnWeights<'a>, String> {
+        let hp = &self.hp;
+        let name = |n: &str| format!("blk.{il}.{n}");
+        Ok(GdnWeights {
+            qkv_gate: self.q8(&name("attn_qkv_gate.weight"), hp.n_embd, hp.gdn_channels() + hp.gdn_inner())?,
+            beta_alpha: self.q8(&name("ssm_beta_alpha.weight"), hp.n_embd, 2 * hp.gdn_v_heads)?,
+            dt_bias: self.f32s(&name("ssm_dt.bias"), hp.gdn_v_heads)?,
+            a: self.f32s(&name("ssm_a"), hp.gdn_v_heads)?,
+            conv: self.f32s(&name("ssm_conv1d.weight"), hp.gdn_conv * hp.gdn_channels())?,
+            norm: self.f32s(&name("ssm_norm.weight"), hp.gdn_head)?,
+            out: self.q8(&name("ssm_out.weight"), hp.gdn_inner(), hp.n_embd)?,
+        })
+    }
+
+    /// A stack of `n_expert` Q6_K matrices [n_in -> n_out].
+    /// The data of an expert stack, and whether it is Q8_0 (the other type allowed is Q6_K).
+    fn stack(&self, name: &str, n_in: usize, n_out: usize) -> Result<(&'a [u8], bool), String> {
+        let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        let dims = [n_in as u64, n_out as u64, self.hp.n_expert as u64];
+        let ty = type_info(t.ty).unwrap().0;
+        if !matches!(ty, "Q6_K" | "Q8_0") || t.dims != dims {
+            return Err(format!("{name}: expected Q6_K or Q8_0 {dims:?}, found {ty} {:?}", t.dims));
+        }
+        Ok((self.g.data(t), ty == "Q8_0"))
+    }
+
+    /// Bytes of one expert's gate (or up) matrix and of its down matrix.
+    pub fn expert_bytes(&self, q8: bool) -> (usize, usize) {
+        let hp = &self.hp;
+        if q8 {
+            (hp.n_ff * (hp.n_embd / 32 * 34), hp.n_embd * (hp.n_ff / 32 * 34))
+        } else {
+            (hp.n_ff * (hp.n_embd / Q6K_BLOCK * Q6K_BLOCK_BYTES), hp.n_embd * (hp.n_ff / Q6K_BLOCK * Q6K_BLOCK_BYTES))
+        }
+    }
+
+    pub fn ffn(&self, il: usize) -> Result<FfnWeights<'a>, String> {
+        let hp = &self.hp;
+        let name = |n: &str| format!("blk.{il}.{n}");
+        let (gate_exps, q8) = self.stack(&name("ffn_gate_exps.weight"), hp.n_embd, hp.n_ff)?;
+        let (up_exps, q8_up) = self.stack(&name("ffn_up_exps.weight"), hp.n_embd, hp.n_ff)?;
+        let (down_exps, q8_down) = self.stack(&name("ffn_down_exps.weight"), hp.n_ff, hp.n_embd)?;
+        if q8_up != q8 || q8_down != q8 {
+            return Err(format!("layer {il}: the expert stacks have different types"));
+        }
+        Ok(FfnWeights {
+            router: self.f32s(&name("ffn_gate_inp.weight"), hp.n_embd * hp.n_expert)?,
+            q8_experts: q8,
+            gate_exps,
+            up_exps,
+            down_exps,
+            gate_sh: self.q8(&name("ffn_gate_shexp.weight"), hp.n_embd, hp.n_ff)?,
+            up_sh: self.q8(&name("ffn_up_shexp.weight"), hp.n_embd, hp.n_ff)?,
+            down_sh: self.q8(&name("ffn_down_shexp.weight"), hp.n_ff, hp.n_embd)?,
+            gate_inp_sh: self.f32s(&name("ffn_gate_inp_shexp.weight"), hp.n_embd)?,
+        })
+    }
+
+    /// The weights of the draft block's input: eh_proj [2 n_embd -> n_embd], enorm [n_embd], hnorm [hc n_embd].
+    pub fn mtp_input(&self) -> Result<(Q8Matrix<'a>, Vec<f32>, Vec<f32>), String> {
+        let hp = &self.hp;
+        let name = |n: &str| format!("blk.{}.nextn.{n}.weight", hp.n_layer);
+        Ok((self.q8(&name("eh_proj"), 2 * hp.n_embd, hp.n_embd)?, self.f32s(&name("enorm"), hp.n_embd)?, self.f32s(&name("hnorm"), hp.hc * hp.n_embd)?))
+    }
+
+    pub fn tok_embd(&self) -> Result<Q8Matrix<'a>, String> {
+        self.q8("token_embd.weight", self.hp.n_embd, self.hp.n_vocab)
+    }
+
+    pub fn output(&self) -> Result<Q8Matrix<'a>, String> {
+        self.q8("output.weight", self.hp.n_embd, self.hp.n_vocab)
+    }
+}

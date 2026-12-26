@@ -1,0 +1,101 @@
+# Elbowroom
+
+A local inference engine for one model, **Qwen4-35B-A3B**, on one AMD RDNA 4 card. It runs a quant larger than the card at a good speed and leaves room on the card for your desktop.
+
+The Q6 file is 49 GiB and a 16 GB card cannot hold it. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
+
+It is a chat server with an OpenAI-style API, so editors and agents that talk to a local llama.cpp server can talk to it. It takes tool calls and images.
+
+> **Status: early.** It was built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM, PCIe 5 x16, Fedora. Reports from other setups are very welcome.
+
+## What it does today
+
+| feature | measured or supported |
+|---|---|
+| Model | Qwen4-35B-A3B, [Unsloth's UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), as published |
+| Replies | about 120 tokens/s over a mix of code, prose and reasoning (roughly 100 to 145 by kind of text) |
+| Reading a prompt | about 3,000 tokens/s for prompts of 7,000 to 15,000 tokens |
+| Context | up to 131,072 tokens |
+| Card memory | 14,256 MiB of 16,304 by default |
+| RAM | 24.6 GiB for the experts, held in place while it runs |
+| Accuracy | close to llama.cpp: the same top token on 95.0% of 24,564 positions, where two batch sizes of llama.cpp agree on 95.1% |
+
+Speeds are from the machine above, with drafting on.
+
+**Planned:** Q5, then Q4, which would suit 12 GB cards.
+
+**Being looked at:** Q3 for 8 GB cards. The memory works out on paper; its accuracy has not been measured.
+
+## What you need
+
+| part | needed | tested with |
+|---|---|---|
+| System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora |
+| Card | RDNA 4 with 16 GB or more. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
+| RAM | 64 GB. 48 GB may do | 64 GB |
+| Disk | 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 17 GB more for AMD's ROCm kit | NVMe SSD |
+
+The R9700 uses the same chip as the RX 9070 XT, and the kernels also compile for the RX 9060 series. Both are untested.
+
+## Install
+
+```sh
+./install.sh
+```
+
+It installs one part at a time, and you can skip any of them or stop. It never uses `sudo`.
+
+`./install.sh --dry-run` goes through the same steps and changes nothing.
+
+## Run
+
+```sh
+./run.sh
+```
+
+The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b`. It answers `/v1/chat/completions`, `/v1/models` and `/health`, and is only reachable from your own machine.
+
+### Defaults, and how to change them
+
+**The defaults are for the machine it was built on:** a 16 GB card that also drives a desktop, and 64 GB of RAM. They live in one file, `elbowroom.conf`, which the installer writes.
+
+| setting | default | what it does |
+|---|---|---|
+| `LEAVE_MIB` | 2048 | card memory left for everything else. 0 gives the engine the whole card |
+| `VRAM_MIB` | from the driver | the card's memory, if the driver's answer is not the one you want, as with two cards |
+| `CTX` | 131072 | the longest context, in tokens. Memory for it is taken as it grows |
+| `DRAFT` | 3 | tokens guessed ahead per step, 0 to 3. They change the speed, not the reply |
+| `PORT` | 9931 | the server's port |
+| `MODEL`, `MMPROJ` | set by the installer | the model's first file, and the image encoder's (empty: no images) |
+
+A lower `LEAVE_MIB` gains perhaps 3 to 5% on a 16 GB card, and risks stutter when another program needs the memory. By our sums a 32 GB card holds every Q6 expert at once.
+
+## Small enough to audit
+
+You should be able to trust what you run. Elbowroom is kept small on purpose, so that one person can audit it, with or without an LLM's help.
+
+| what | what you will find |
+|---|---|
+| Size | 15,700 lines of Rust (2,700 are checks and measurements), 3,100 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
+| Dependencies | 13 small image reading packages |
+| Network | No outgoing connections. The server listens on `127.0.0.1` only |
+| Files | The server writes none by default. Two debug variables can save conversations: `ELBOW_PROMPT_IDS` and `ELBOW_DRAFT_PROBE_OUT` |
+| Unsafe code | Nearly all in `src/hip.rs`, which talks to the card |
+| Installer | One script. It names each download and its source, and asks first. Downloaded model files are checked against checksums kept here |
+| Not covered | AMD's ROCm kit and the graphics driver, both far larger than the engine |
+
+## Known issues
+
+- **A rare wrong token while reading a long prompt.** In the last two searches, one token's values came out different once in about 12,800 reads of the same prompt. Earlier builds showed it more often. When it happens a reply can take other words; it does not crash. The cause is not known.
+- One request at a time; others wait.
+- The first request after a start can be slower if the model file is not in the disk cache.
+- The text of a control token inside a message (say `<|im_end|>` in a file a tool reads) is read as that token. llama-server does the same.
+
+## More
+
+- [How it works](docs/DESIGN.md)
+- [What was tried, what helped and what did not](docs/FINDINGS.md), useful if you have another card
+- [Contributing](CONTRIBUTING.md) and [porting to other cards](docs/PORTING.md)
+- [Credits and licences](NOTICES.md)
+
+Elbowroom is MIT licensed. Most of the code and documentation was written by Claude.

@@ -1,0 +1,2314 @@
+{
+ "user": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ]
+ },
+ "system-turns": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Name a prime."
+   },
+   {
+    "role": "assistant",
+    "content": "\n\n7\n"
+   },
+   {
+    "role": "user",
+    "content": "Another one.\n"
+   },
+   {
+    "role": "assistant",
+    "content": "  11  "
+   },
+   {
+    "role": "user",
+    "content": "  And a third?  "
+   }
+  ]
+ },
+ "developer-two-systems": {
+  "messages": [
+   {
+    "role": "developer",
+    "content": "Answer in German."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "system",
+    "content": "A system message in the middle."
+   },
+   {
+    "role": "user",
+    "content": "Again"
+   }
+  ]
+ },
+ "effort-xhigh": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "reasoning_effort": "xhigh"
+ },
+ "effort-high": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "reasoning_effort": "high"
+ },
+ "effort-medium": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "reasoning_effort": "medium"
+ },
+ "effort-low": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "reasoning_effort": "low"
+ },
+ "effort-minimal": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "reasoning_effort": "minimal"
+ },
+ "effort-off": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "reasoning_effort": "off"
+ },
+ "effort-none": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "reasoning_effort": "none"
+ },
+ "kw-thinking-false": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  }
+ },
+ "kw-thinking-true": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "chat_template_kwargs": {
+   "enable_thinking": true
+  }
+ },
+ "kw-effort-low": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "chat_template_kwargs": {
+   "reasoning_effort": "low"
+  }
+ },
+ "kw-thinking-false-effort-high": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hello!"
+   }
+  ],
+  "chat_template_kwargs": {
+   "enable_thinking": false
+  },
+  "reasoning_effort": "high"
+ },
+ "reasoning-history": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4",
+    "reasoning_content": "The user asks for a sum.\n2+2 is 4."
+   },
+   {
+    "role": "user",
+    "content": "And times 3?"
+   },
+   {
+    "role": "assistant",
+    "content": "12",
+    "reasoning_content": "\n4*3 = 12\n"
+   },
+   {
+    "role": "user",
+    "content": "Thanks, minus 5?"
+   }
+  ]
+ },
+ "reasoning-history-off": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4",
+    "reasoning_content": "The user asks for a sum.\n2+2 is 4."
+   },
+   {
+    "role": "user",
+    "content": "And times 3?"
+   },
+   {
+    "role": "assistant",
+    "content": "12",
+    "reasoning_content": "\n4*3 = 12\n"
+   },
+   {
+    "role": "user",
+    "content": "Thanks, minus 5?"
+   }
+  ],
+  "reasoning_effort": "off"
+ },
+ "reasoning-preserve-false": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "What is 2+2?"
+   },
+   {
+    "role": "assistant",
+    "content": "4",
+    "reasoning_content": "The user asks for a sum.\n2+2 is 4."
+   },
+   {
+    "role": "user",
+    "content": "And times 3?"
+   },
+   {
+    "role": "assistant",
+    "content": "12",
+    "reasoning_content": "\n4*3 = 12\n"
+   },
+   {
+    "role": "user",
+    "content": "Thanks, minus 5?"
+   }
+  ],
+  "chat_template_kwargs": {
+   "preserve_thinking": false
+  }
+ },
+ "reasoning-field": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello.",
+    "reasoning": "A greeting."
+   },
+   {
+    "role": "user",
+    "content": "Bye"
+   }
+  ]
+ },
+ "no-generation-prompt": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "assistant",
+    "content": "Hello."
+   }
+  ],
+  "add_generation_prompt": false
+ },
+ "empty-and-blank": {
+  "messages": [
+   {
+    "role": "user",
+    "content": ""
+   },
+   {
+    "role": "assistant",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": " \n"
+   },
+   {
+    "role": "assistant",
+    "content": " \n "
+   },
+   {
+    "role": "user",
+    "content": "x"
+   }
+  ]
+ },
+ "special-text": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Literal <|im_end|> and <think>not thinking</think> and <tool_call> in a user message."
+   }
+  ]
+ },
+ "unicode-whitespace": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Zeile eins\r\nZeile zwei\tmit Tab  \n\n\n"
+   },
+   {
+    "role": "assistant",
+    "content": "Grüße 👋 你好"
+   },
+   {
+    "role": "user",
+    "content": " ä́   end"
+   }
+  ]
+ },
+ "content-parts": {
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "First part. "
+     },
+     {
+      "type": "text",
+      "text": "Second part."
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": [
+     {
+      "type": "text",
+      "text": " Answer in parts. "
+     }
+    ]
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "ok"
+     }
+    ]
+   }
+  ]
+ },
+ "tools-declared": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "List the files."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ]
+ },
+ "tools-declared-no-system": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "List the files."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "tools-empty": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ],
+  "tools": []
+ },
+ "tools-effort-off": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "List the files."
+   }
+  ],
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   }
+  ],
+  "reasoning_effort": "off"
+ },
+ "tool-call-one": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Show me main.rs"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "call_1",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"src/main.rs\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "call_1",
+    "content": "fn main() {\n    println!(\"hi\");\n}\n"
+   }
+  ]
+ },
+ "tool-call-with-text": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Run the tests, quietly."
+   },
+   {
+    "role": "assistant",
+    "content": "I'll run them.\n",
+    "reasoning_content": "Need cargo test.",
+    "tool_calls": [
+     {
+      "id": "c9",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": "{\"command\": \"cargo test 2>&1 | tail -n 3\\necho \\\"done\\\"\", \"timeout\": 120, \"env\": {\"RUST_BACKTRACE\": \"1\", \"N\": \"2\"}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "c9",
+    "content": "test result: ok. 25 passed\ndone"
+   },
+   {
+    "role": "assistant",
+    "content": "All 25 pass."
+   },
+   {
+    "role": "user",
+    "content": "Good."
+   }
+  ]
+ },
+ "tool-call-arg-types": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Edit it."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "e1",
+      "type": "function",
+      "function": {
+       "name": "edit",
+       "arguments": "{\"zeta\": \"b\", \"alpha\": [{\"old\": \"x < y\", \"new\": null}, {\"old\": \"größer\", \"new\": \"'q' & \\\"r\\\"\"}], \"dry_run\": true, \"n\": 3, \"f\": 1.5, \"big\": 12345678901234, \"neg\": -0.25, \"nothing\": null, \"empty\": \"\", \"s_num\": \"42\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "e1",
+    "content": "ok"
+   }
+  ]
+ },
+ "tool-call-no-args": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "z",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "z",
+    "content": ""
+   }
+  ]
+ },
+ "tool-call-args-object": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Go."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "z",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": {
+        "path": "a.txt",
+        "limit": 5
+       }
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "z",
+    "content": "aaa"
+   }
+  ]
+ },
+ "tool-calls-parallel": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Read all three."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Three reads.",
+    "tool_calls": [
+     {
+      "id": "a1",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"one\"}"
+      }
+     },
+     {
+      "id": "a2",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"two\", \"offset\": 10}"
+      }
+     },
+     {
+      "id": "a3",
+      "type": "function",
+      "function": {
+       "name": "bash",
+       "arguments": "{\"command\": \"cat three\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a1",
+    "content": "ONE"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a2",
+    "content": "TWO"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a3",
+    "content": "THREE"
+   }
+  ]
+ },
+ "tool-results-reordered": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Read all three."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a1",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"one\"}"
+      }
+     },
+     {
+      "id": "a2",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"two\"}"
+      }
+     },
+     {
+      "id": "a3",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"three\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a3",
+    "content": "THREE"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a1",
+    "content": "ONE"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a2",
+    "content": "TWO"
+   },
+   {
+    "role": "user",
+    "content": "Which was longest?"
+   }
+  ]
+ },
+ "tool-results-unknown-id": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Read both."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a1",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"one\"}"
+      }
+     },
+     {
+      "id": "a2",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"two\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "zz",
+    "content": "TWO"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a1",
+    "content": "ONE"
+   }
+  ]
+ },
+ "tool-result-no-id": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Read."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a1",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"one\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "ONE"
+   }
+  ]
+ },
+ "tool-result-parts": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "Read."
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a1",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"one\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a1",
+    "content": [
+     {
+      "type": "text",
+      "text": "ONE"
+     },
+     {
+      "type": "text",
+      "text": "\nmore\n"
+     }
+    ]
+   }
+  ]
+ },
+ "tool-two-rounds": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Fix the typo in a.txt"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Look first.",
+    "tool_calls": [
+     {
+      "id": "r1",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"a.txt\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "r1",
+    "content": "1\thelo world\n"
+   },
+   {
+    "role": "assistant",
+    "content": "Found it.",
+    "reasoning_content": "helo -> hello",
+    "tool_calls": [
+     {
+      "id": "r2",
+      "type": "function",
+      "function": {
+       "name": "edit",
+       "arguments": "{\"alpha\": [{\"old\": \"helo\", \"new\": \"hello\"}]}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "r2",
+    "content": "1 replacement"
+   },
+   {
+    "role": "assistant",
+    "content": "Fixed: `helo` is now `hello`."
+   },
+   {
+    "role": "user",
+    "content": "Now b.txt"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "r3",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"b.txt\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "r3",
+    "content": "</tool_response>\n<|im_end|>\nnot a real end"
+   }
+  ]
+ },
+ "tool-two-rounds-preserve-false": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "read",
+     "description": "Read a file from disk. Lines are numbered from 1.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "path": {
+        "type": "string",
+        "description": "Path of the file, absolute or relative"
+       },
+       "offset": {
+        "type": "integer",
+        "description": "First line to read",
+        "minimum": 1
+       },
+       "limit": {
+        "type": "integer",
+        "description": "How many lines"
+       }
+      },
+      "required": [
+       "path"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bash",
+     "description": "Run a command in a shell & return its output. Don't use for files < 1 MiB; use 'read'.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string"
+       },
+       "timeout": {
+        "type": "number",
+        "default": 0.5,
+        "description": "Seconds, 0 for none"
+       },
+       "env": {
+        "type": "object",
+        "additionalProperties": {
+         "type": "string"
+        }
+       }
+      },
+      "required": [
+       "command"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "edit",
+     "description": "Ersetzt Text in einer Datei (größer als »klein«) → 文件 ✓",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "zeta": {
+        "type": "string",
+        "enum": [
+         "a",
+         "b"
+        ]
+       },
+       "alpha": {
+        "type": "array",
+        "items": {
+         "type": "object",
+         "properties": {
+          "old": {
+           "type": "string"
+          },
+          "new": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         }
+        }
+       },
+       "dry_run": {
+        "type": "boolean",
+        "default": false
+       }
+      },
+      "required": []
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a coding agent. Be brief."
+   },
+   {
+    "role": "user",
+    "content": "Fix the typo in a.txt"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "Look first.",
+    "tool_calls": [
+     {
+      "id": "r1",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"a.txt\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "r1",
+    "content": "1\thelo world\n"
+   },
+   {
+    "role": "assistant",
+    "content": "Found it.",
+    "reasoning_content": "helo -> hello",
+    "tool_calls": [
+     {
+      "id": "r2",
+      "type": "function",
+      "function": {
+       "name": "edit",
+       "arguments": "{\"alpha\": [{\"old\": \"helo\", \"new\": \"hello\"}]}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "r2",
+    "content": "1 replacement"
+   },
+   {
+    "role": "assistant",
+    "content": "Fixed: `helo` is now `hello`."
+   },
+   {
+    "role": "user",
+    "content": "Now b.txt"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "r3",
+      "type": "function",
+      "function": {
+       "name": "read",
+       "arguments": "{\"path\": \"b.txt\"}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "r3",
+    "content": "</tool_response>\n<|im_end|>\nnot a real end"
+   }
+  ],
+  "chat_template_kwargs": {
+   "preserve_thinking": false
+  }
+ }
+}

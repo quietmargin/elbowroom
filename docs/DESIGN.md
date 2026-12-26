@@ -1,0 +1,51 @@
+# How it works
+
+Rust on the host, HIP C++ kernels on the card, and few dependencies: the HIP runtime and two crates that decode images.
+
+## The problem
+
+Qwen4-35B-A3B has 40 layers. In each, a router picks 8 of 256 experts for every token. At Q6 the parts are:
+
+| part | size | where it lives |
+|---|---|---|
+| experts of the 40 layers | 24.6 GiB | RAM, page-locked; the ones in use on the card |
+| engram table (looked up by the last few tokens) | 20.3 GiB | the file on disk, 16 rows read per token |
+| everything else, the draft block's experts included | 3.7 GiB | the card |
+
+A 16 GB card with a desktop on it has room for about a third of the experts.
+
+## A step
+
+1. **Draft.** The model's own draft block (MTP) guesses up to 3 tokens.
+2. **Verify.** The trunk takes the last token and the guesses in one pass. A guess holds only if the trunk picks the same token, so drafting changes the speed and not the text. Wrong guesses are taken back: the state that carries over from token to token lives in rings of buffers.
+3. **In each layer** the router's choice stays on the card. A small kernel finds which chosen experts are already there, gives the missing ones a slot, and launches their copy out of page-locked memory. Experts already on the card are computed while the copies run.
+
+## The expert bank
+
+One pool of slots for all layers. A slot goes to the expert used least lately, weighted by how often it was used (llama.cpp's ClassLRU rule). The host keeps the counts and hands the card a list of slots to take at each step, so the card never waits for the host.
+
+**Memory is elastic.** `--vram` is the most the engine may use. The attention caches start small and grow with the conversation; the bank has what is left and gives slots back as they grow. The image encoder is on the card only while an image is encoded. Where an expert sits never changes a result, only the time.
+
+## Reading a prompt
+
+A prompt is read up to 16,384 tokens at a time, layer by layer: all of them go through one layer before the next, so an expert is copied about once per read and its weights serve many tokens. Kernels for this path use the card's matrix instructions.
+
+**One rule holds throughout: reading in one piece and going token by token give the same bits.** Every sum has one fixed order, whatever the number of tokens. That makes most faults visible as a plain difference, and `check-wide` tests it.
+
+## Accuracy
+
+llama.cpp is the reference. Weights are used as the file has them, and speed is not bought with accuracy. Adding the same numbers in another order already moves this model's output a little, so two batch sizes of llama.cpp differ too, and Elbowroom differs from llama.cpp by slightly more than that. A pass in 64-bit arithmetic (`check-exact`) found neither of the two nearer to the exact result. The figures and limits are in [CONTRIBUTING.md](../CONTRIBUTING.md#the-accuracy-gate).
+
+## The source
+
+| file | what is in it |
+|---|---|
+| `src/hip.rs` | the only file that calls the HIP runtime |
+| `kernels/kernels.hip` | every kernel |
+| `src/forward.rs` | the forward pass: steps, reads, rollback, elastic memory |
+| `src/bank.rs` | the expert bank |
+| `src/gpu_*.rs` | the layers on the card |
+| `src/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels |
+| `src/exact.rs` | the forward pass in 64-bit arithmetic, for checks |
+| `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
+| `src/check.rs`, `gate.rs`, `replay.rs` | checks and measurements |

@@ -1,0 +1,24 @@
+# Settings of ./run.sh. install.sh writes elbowroom.conf from this file; edit that one.
+# The defaults are for a 16 GB RDNA 4 card that also drives a desktop, and 64 GB of RAM.
+
+# the model's first file, and the image encoder's (empty: no images)
+MODEL=
+MMPROJ=
+
+# card memory left for everything else, in MiB. 0 gives the engine the whole card
+LEAVE_MIB=2048
+
+# the card's memory in MiB (empty: read from the AMD driver, the card with the most)
+VRAM_MIB=
+
+# the longest context, in tokens
+CTX=131072
+
+# tokens guessed ahead per step, 0 to 3
+DRAFT=3
+
+PORT=9931
+
+# the site-packages folder that holds AMD's ROCm kit (empty: ./rocm and ~/.local are searched), and the card's target
+ROCM_SDK=
+GPU_ARCH=gfx1201

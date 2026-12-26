@@ -1,0 +1,93 @@
+# Contributing
+
+Reports from other machines help as much as code, even "it ran" or "it did not start".
+
+## Reporting a result
+
+Please include the card, the system RAM, the PCIe link, the kernel version, your `elbowroom.conf`, and what `tools/check.sh quick` and `tools/check.sh speed` print.
+
+If replies look wrong, add the lines the server printed for that request. **Read them before posting:** the log can name fields of your requests, though not their text.
+
+## The three rules
+
+1. **Accuracy is not traded for speed.** llama.cpp is the reference. A change that alters results must pass the accuracy gate, and the change of text is stated in the pull request.
+2. **Reading in one piece and going token by token give the same bits.** `check-wide` says whether they do.
+3. **Room for the desktop is the point.** Nothing may go over the memory limit the user set, not even for a moment.
+
+A change made for speed comes with figures from before and after, taken within the same hour, from the second run on. One that gains nothing is still worth writing down in [FINDINGS.md](docs/FINDINGS.md).
+
+## The checks
+
+```sh
+tools/check.sh quick                     # about a minute: unit tests, the card, reads against single steps, two known texts
+tools/check.sh speed <llama.cpp folder>  # gdepth: tokens/s over code, prose and reasoning
+tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
+tools/check.sh gate <base file>          # accuracy against llama.cpp, see below
+```
+
+Run `quick` before every pull request, and `speed` as well if you touched the forward pass or a kernel. Stop the server first: two copies do not fit on one card.
+
+The two known texts were made on `gfx1201`. On another chip a near tie may go the other way, which is no fault by itself; `gate` decides then.
+
+`quick` and `gate` need about 9 GB of card memory for the engine. On a 12 GB card `quick` takes fewer slots by itself, which changes the time and not the result.
+
+### The accuracy gate
+
+It compares the engine with llama.cpp on 24,564 positions of `tests/gate-text.txt`.
+
+| limit, for this text at Q6 only | to pass |
+|---|--:|
+| mean KL divergence | at most 0.045 |
+| same top token | at least 94% |
+
+First llama.cpp writes its side, on any card or backend it supports, or on the CPU. Then the gate runs, about 20 minutes on an RX 9070 XT:
+
+```sh
+llama-perplexity -m <model> -f tests/gate-text.txt -c 4096 --chunks 12 -b 4096 -ub 1024 \
+  -ngl 99 -cmoe -ot per_layer_token_embd=CPU --kl-divergence-base base.bin
+tools/check.sh gate base.bin
+```
+
+`base.bin` is 12 GB. `-cmoe` and `-ot` keep the experts and the lookup table in RAM, so this fits a small card. The gate goes one token at a time, so run `quick` first: it shows that prompt reading gives the same bits.
+
+**What to expect.** The same measure on this text:
+
+| compared | mean KL | same top token |
+|---|--:|--:|
+| llama.cpp with `-ub 1024` and with `-ub 256` | 0.038 | 95.1% |
+| llama.cpp and Elbowroom, by llama.cpp build and `-ub` | 0.041 to 0.043 | 94.9 to 95.0% |
+
+Harmless changes, such as another order of sums, have moved the engine's figure by up to 0.001, and the choice of llama.cpp file by up to 0.002. A port that lands just above the limit is not wrong for that alone: make both files on your own hardware, and say in the pull request where the difference comes from.
+
+**For another text or quant,** make a second file with `-ub 256` and give both. The limits then come from the two files: 1.17 times their KL divergence, and one point less than their share of same top tokens.
+
+```sh
+tools/check.sh gate base.bin base-256.bin
+```
+
+### Other tools
+
+| tool | what it shows |
+|---|---|
+| `ELBOW_PROFILE=1` | time per kernel, with `bench`, `converse` or `check-wide` |
+| `ELBOW_MEM=1` | the server prints its memory peak and the experts copied, per request |
+| `ELBOW_SERVE_HASH=1` | the server prints a digest of its state per request: two builds, the same requests, the same digests |
+| `ELBOW_ROUTE_LOG=<file>`, then `bank-replay <file>` | what another number of slots or another cache rule would copy, without running the model |
+| `check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram` | one kind of layer against a dump from llama.cpp (`tools/dump-ref.cpp`) |
+| `check-exact` | the engine and llama.cpp against a pass in 64-bit arithmetic |
+| `bench-launch`, `bench-merge`, `bench-overlap`, `bench-free` | what the card itself costs: a launch, a merge, a copy beside a product, a freed buffer. No model needed |
+
+`target/release/elbowroom` without arguments lists everything.
+
+## Good first jobs
+
+- **R9700 or another 32 GB RDNA 4 card:** run it and tell us. The order we would try things in is at the end of [FINDINGS.md](docs/FINDINGS.md).
+- **Stop the bank at 256 slots per layer.** Given more memory than all experts need (above 32 GB), it goes on reserving slots nothing will use. `GpuForward::settle` in `src/forward.rs`.
+- **Give back the RAM copy** of the experts once every one of them is on the card.
+- **RDNA 3 and RDNA 2:** see [PORTING.md](docs/PORTING.md).
+
+## Style
+
+Match the code around you. Comments are short, say what the code cannot, and make sense to someone who was not there. A new dependency needs a reason and a permissive licence.
+
+Code written with AI help is welcome. You answer for every line of it, and you have run the checks yourself.

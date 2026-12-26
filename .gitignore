@@ -1,0 +1,5 @@
+/target
+/ref
+/elbowroom.conf
+/.clangd
+__pycache__/

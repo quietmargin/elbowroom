@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# The checks used most, with the settings of elbowroom.conf.
+#   tools/check.sh quick                      unit tests, the card, reads against single steps, two known texts; about a minute
+#   tools/check.sh speed <llama.cpp folder>   gdepth: tokens/s over code, prose and reasoning, twice
+#   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn (60 turns)
+#   tools/check.sh gate <base file> [<other>]  accuracy against llama.cpp, see CONTRIBUTING.md
+# What they write goes to ref/, which git leaves alone. Stop the server first: two copies do not fit on one card.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+die() { echo "check.sh: $*" >&2; exit 1; }
+[ -f elbowroom.conf ] || die "no elbowroom.conf; run ./install.sh first"
+LEAVE_MIB=2048 CTX=131072 MODEL='' ROCM_SDK='' GPU_ARCH=gfx1201
+. ./elbowroom.conf
+[ -f "$MODEL" ] || die "MODEL in elbowroom.conf is not a file: '$MODEL'"
+[ -z "$ROCM_SDK" ] || export ELBOW_ROCM_SDK=$ROCM_SDK
+export ELBOW_GPU_ARCH=$GPU_ARCH
+E=target/release/elbowroom
+if pgrep -x elbowroom > /dev/null; then die "the engine is running; stop it first"; fi
+vram=$(./run.sh --show | grep -oE -- '--vram=[0-9]+') || exit 1
+# slots per layer for the checks that take a fixed number; fewer on a smaller card. They change the time, not the result
+slots=$(( (${vram#--vram=} - 5600) / 100 )); (( slots <= 64 )) || slots=64
+(( slots >= 32 )) || die "too little memory for the checks: ${vram#--vram=} MiB, 8800 needed"
+failed=0
+result() { if [ "$1" = 0 ]; then echo "ok      $2"; else echo "FAILED  $2"; failed=1; fi; }
+
+what=${1:-}
+case "$what" in
+  quick)
+    out=ref/check; mkdir -p "$out"
+    cargo build --release --locked 2>&1 | tail -1
+    r=0; cargo test --release --locked > "$out/unit.log" 2>&1 || r=1; result $r "unit tests: $(grep -oE '[0-9]+ passed; [0-9]+ failed' "$out/unit.log" || echo 'did not build')"
+    r=0; "$E" selftest > "$out/selftest.log" 2>&1 || r=1; result $r "a kernel on the card"
+    r=0; "$E" check-pick > "$out/pick.log" 2>&1 || r=1; result $r "choice of attention blocks, card against host"
+    "$E" tokenize "$MODEL" src/hip.rs > "$out/read.ids"
+    r=0; "$E" check-wide "$MODEL" "$out/read.ids" --n=4096 --layerwise=4096 --pin --draft=3 "$vram" > "$out/wide.log" 2>&1 || r=1; result $r "a read against steps of 4, bit for bit"
+    for p in chat-hip raw-build; do
+      r=0; "$E" generate "$MODEL" "prompts/$p.txt" --n=128 --draft=3 --verify --pin --slots=$slots --trace="$out/$p.trace" > "$out/$p.txt" 2> "$out/$p.err" || r=1
+      cmp -s "$out/$p.trace" "tests/traces/$p.trace" || r=1
+      result $r "known text $p"
+    done
+    [ $failed = 0 ] || die "something failed; the logs are in $out/"
+    ;;
+  speed)
+    [ -f "${2:-}/src/llama-moe-cache.cpp" ] || die "give a llama.cpp folder that has src/llama-moe-cache.cpp"
+    out=ref/gdepth; mkdir -p "$out"
+    python3 -I tools/gdepth-convs.py "$2" "$out"
+    for i in 1 2; do
+      "$E" converse "$MODEL" "$out/code.conv" "$out/prose.conv" "$out/reason.conv" --n=400 --ctx="$CTX" "$vram" --draft=3 --pin --draft-vocab=65536 > "$out/run-$i.log" 2>&1 || die "it stopped: $(tail -1 "$out/run-$i.log")"
+      echo "run $i"; grep '^==' "$out/run-$i.log"
+    done
+    ;;
+  soak)
+    out=ref/soak; mkdir -p "$out"
+    python3 -I tools/soak.py conv "$out/soak.conv" "${2:-60}"
+    "$E" converse "$MODEL" "$out/soak.conv" --n=700 --ctx="$CTX" "$vram" --draft=3 --pin --draft-vocab=65536 > "$out/run.log" 2>&1 || die "it stopped: $(tail -1 "$out/run.log")"
+    python3 -I tools/soak.py table "$out/run.log"
+    ;;
+  gate)
+    [ -f "${2:-}" ] || die "give the base file, see CONTRIBUTING.md"
+    [ -z "${3:-}" ] || [ -f "$3" ] || die "no such file: $3"
+    "$E" gate "$MODEL" "$2" ${3:+"$3"} --gpu
+    ;;
+  *) sed -n '2,7p' "$0" | cut -c3-; exit 2 ;;
+esac
