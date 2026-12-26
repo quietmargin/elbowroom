@@ -90,7 +90,7 @@ missing=()
 # c++ for its headers: the kernels are compiled with them
 for t in cc c++ curl python3; do command -v "$t" > /dev/null || missing+=("$t"); done
 if [ ${#missing[@]} -eq 0 ]; then
-  ok "C and C++ compilers, curl and python3 are here"
+  ok "C and C++ compilers, curl and python3 are already here; nothing to install."
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || stop "python3 is too old; 3.10 or newer is needed."
 else
   echo "  missing: ${missing[*]}. These come from your system, so install them yourself, for example:"
@@ -119,7 +119,7 @@ look_at_rust() {
 had=''
 if command -v cargo > /dev/null; then
   had=1; look_at_rust
-  [ -z "$rust" ] || ok "Rust $rust"
+  [ -z "$rust" ] || ok "Rust $rust is already here ($(command -v cargo)) and new enough; nothing to install."
 fi
 # a rustup that is here is the user's to update; a system's own package may have nothing newer
 if [ -z "$rust" ] && ! { [ -n "$had" ] && command -v rustup > /dev/null; }; then
@@ -146,7 +146,7 @@ if [ -z "$sdk" ] || ! has_kit "$sdk"; then
   done
 fi
 if [ -n "$sdk" ]; then
-  ok "found in $sdk"
+  ok "the ROCm kit is already here; nothing to install. It is in $sdk"
   kit=$(head -1 "$sdk/_rocm_sdk_devel/.info/version" 2> /dev/null)
   [ "$kit" = "$ROCM_VERSION" ] || note "its version is ${kit:-unknown}; the engine was tested with $ROCM_VERSION. It may work all the same."
 else
@@ -186,18 +186,22 @@ bold "6 of 6: the model"
 model=''
 [ ! -f elbowroom.conf ] || model=$(. ./elbowroom.conf; echo "${MODEL:-}")
 if [ -n "$model" ] && python3 -I tools/model.py check "$model" > /dev/null; then
-  ok "$model"
+  ok "the model is already set up: $model"
 else
-  model=''
+  model='' usual=$HOME/models/Qwen4-35B-A3B-UD-Q6_K_XL; into=$usual
   echo "  Qwen4-35B-A3B, UD-Q6_K_XL, by Unsloth (Apache 2.0). 49 GiB in two files from huggingface.co."
   while [ -z "$model" ]; do
-    ask "[d]ownload it to ~/models, [p]oint to a folder that has it, [s]kip or [q]uit? (p)" pdsq
+    ask "[d]ownload it to a folder you choose, [p]oint to a folder that has it, [s]kip or [q]uit? (p)" pdsq
     case "$answer" in
       q) stop ;;
       s) break ;;
       d)
-        if (( dry )); then echo "  would run: tools/model.py download"; break; fi
-        model=$(python3 -I tools/model.py download) || model='' ;;
+        echo "  It can be any folder, on any disk; other programs, such as llama.cpp, can use the files from there too."
+        printf '  folder (%s): ' "${into/#$HOME/\~}"; read -r where || stop "No answer to read."
+        into=${where:-$into}; into=${into/#\~/$HOME}
+        if (( dry )); then echo "  would fetch it into $into"; break; fi
+        # the folder of a download that broke off is offered again
+        model=$(python3 -I tools/model.py download "$into") || { model=''; compgen -G "$into/*.part" > /dev/null || into=$usual; } ;;
       p)
         printf '  folder (~/models): '; read -r where || stop "No answer to read."
         where=${where:-$HOME/models}; where=${where/#\~/$HOME}
@@ -216,11 +220,22 @@ if [ -n "$model" ]; then
   [ ! -f elbowroom.conf ] || enc=$(. ./elbowroom.conf; echo "${MMPROJ:-}")
   [ -f "$enc" ] || enc=$(find "$(dirname "$model")" "$HOME/models" -maxdepth 3 -name mmproj-BF16.gguf -size 902822144c 2> /dev/null | head -1)
   if [ -n "$enc" ]; then
-    ok "found $enc"; keep MMPROJ "$enc"
-  elif offer; then
-    if (( dry )); then echo "  would fetch it next to the model"; else
-      if enc=$(python3 -I tools/model.py image-encoder "$(dirname "$model")"); then keep MMPROJ "$enc"; else note "not fetched; images are off for now."; fi
-    fi
+    ok "already here: $enc"; keep MMPROJ "$enc"
+  else
+    while [ -z "$enc" ]; do
+      ask "[d]ownload it next to the model, [p]oint to a file or folder that has it, [s]kip or [q]uit? (d)" dpsq
+      case "$answer" in
+        q) stop ;;
+        s) break ;;
+        d)
+          if (( dry )); then echo "  would fetch it next to the model"; break; fi
+          enc=$(python3 -I tools/model.py image-encoder "$(dirname "$model")") || enc='' ;;
+        p)
+          printf '  file or folder: '; read -r where || stop "No answer to read."
+          [ -z "$where" ] || enc=$(python3 -I tools/model.py find-encoder "$where") || enc='' ;;
+      esac
+    done
+    if [ -n "$enc" ]; then ok "$enc"; keep MMPROJ "$enc"; elif [ "$answer" = s ]; then note "images are off for now."; fi
   fi
 fi
 

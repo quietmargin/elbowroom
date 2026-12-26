@@ -4,6 +4,7 @@
   model.py check <folder or first file> [--sha]   is it the right quant, and complete? --sha also reads every byte
   model.py download [<folder>]                    fetch it, to ~/models/ unless given; a broken-off download goes on
   model.py image-encoder <folder>                 fetch the image encoder
+  model.py find-encoder <folder or file>          is the image encoder there? Under any name
 
 The last line printed on success is the path of the first file. Standard library only."""
 import hashlib
@@ -145,6 +146,22 @@ def check(where, sha):
     return first
 
 
+def find_encoder(where):
+    where = os.path.abspath(os.path.expanduser(where))
+    if not os.path.exists(where):
+        raise Bad(f'no such file or folder: {where}')
+    _, size, digest = ENCODER
+    paths = [where] if os.path.isfile(where) else []
+    for folder, dirs, files in os.walk(where):
+        if folder[len(where):].count(os.sep) >= 3:
+            dirs.clear()
+        paths += [os.path.join(folder, name) for name in sorted(files) if name.endswith('.gguf')]
+    for p in paths:
+        if os.path.isfile(p) and os.path.getsize(p) == size and sha256(p) == digest:
+            return p
+    raise Bad(f'{where} is not the image encoder Elbowroom runs' if os.path.isfile(where) else f'the image encoder is not under {where}')
+
+
 def sha256(path):
     with open(path, 'rb') as f:
         return hashlib.file_digest(f, 'sha256').hexdigest() if hasattr(hashlib, 'file_digest') else _sha256(f)
@@ -178,7 +195,7 @@ def fetch(folder, files):
         if not (os.path.exists(part) and os.path.getsize(part) == size):
             say(f'fetching {os.path.basename(at)}, {size / 2**30:.1f} GiB')
             if subprocess.run(['curl', '-fL', '--retry', '5', '-C', '-', '-o', part, BASE + path]).returncode != 0:
-                raise Bad('the download broke off; run this again and it goes on from there')
+                raise Bad('the download broke off; run this again with the same folder and it goes on from there')
         say('checking its checksum ...')
         if os.path.getsize(part) != size or sha256(part) != digest:
             raise Bad(f'{part}: the checksum is wrong; delete it and run this again')
@@ -201,6 +218,8 @@ def main(args):
             folder = os.path.abspath(os.path.expanduser(folder))
             fetch(folder, [ENCODER])
             print(os.path.join(folder, ENCODER[0]))
+        case ['find-encoder', where]:
+            print(find_encoder(where))
         case _:
             raise Bad(__doc__)
 
@@ -210,5 +229,7 @@ if __name__ == '__main__':
         main(sys.argv[1:])
     except Bad as e:
         sys.exit(str(e))
+    except OSError as e:
+        sys.exit(f'{e.filename}: {e.strerror}' if e.filename else str(e))
     except KeyboardInterrupt:
         sys.exit('stopped')
