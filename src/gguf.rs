@@ -45,6 +45,8 @@ impl Mmap {
         Ok(Mmap { ptr, len, file })
     }
 
+    /// The whole file. Pages are read from disk when they are first touched. If the file is cut short while it is
+    /// mapped, reading past its new end kills the program (SIGBUS).
     pub fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
     }
@@ -85,6 +87,7 @@ pub enum Value {
 }
 
 impl Value {
+    /// For integers of any width; None for a negative one.
     pub fn as_u64(&self) -> Option<u64> {
         match *self {
             Value::U64(v) => Some(v),
@@ -98,6 +101,7 @@ impl Value {
             _ => None,
         }
     }
+    /// None also for a string that is not UTF-8.
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Value::Str(v) => std::str::from_utf8(v).ok(),
@@ -397,6 +401,7 @@ impl Gguf {
         self.index.get(name).map(|&i| &self.tensors[i])
     }
 
+    /// The bytes as the file has them, in its mapping.
     pub fn data(&self, t: &TensorInfo) -> &[u8] {
         &self.maps[t.shard].bytes()[t.offset..t.offset + t.size]
     }

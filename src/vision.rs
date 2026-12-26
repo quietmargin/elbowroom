@@ -289,6 +289,7 @@ fn attention(q: &[f32], k: &[f32], v: &[f32], d_head: usize, n_head: usize) -> V
 }
 
 impl Vision {
+    /// The encoder with its matrices on the host, for `encode`.
     pub fn from_gguf(g: &Gguf) -> Result<Vision, String> {
         Vision::read(g, true)
     }

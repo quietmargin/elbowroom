@@ -25,6 +25,7 @@ impl Json {
         Json::Str(s.to_string())
     }
 
+    /// One value, with nothing but white space around it. An error names the byte where it is.
     pub fn parse(text: &str) -> Result<Json, String> {
         let mut r = Reader { s: text.as_bytes(), i: 0 };
         r.space();
@@ -150,6 +151,7 @@ fn write_float(out: &mut String, f: f64) {
     }
 }
 
+/// Appends `s` as a JSON string, with its quotes.
 pub fn write_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {

@@ -16,6 +16,7 @@ pub struct SampleOpts {
     pub seed: Option<u64>,
 }
 
+/// Two samplers with the same values and seed draw the same tokens from the same logits.
 pub struct Sampler {
     /// 0 or less: the token with the largest logit, the lower id of equals
     pub temp: f32,

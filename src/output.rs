@@ -106,6 +106,7 @@ impl<'a> Output<'a> {
         }
     }
 
+    /// Takes the next token and returns the parts that are ready now, often none.
     pub fn push(&mut self, t: Tok) -> Vec<Part> {
         let mut out = Vec::new();
         match (&self.state, t) {

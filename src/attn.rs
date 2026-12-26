@@ -109,6 +109,7 @@ pub fn select(scores: &[f32], pos: usize, ratio: usize, top_k: usize) -> Vec<u32
     cells
 }
 
+/// One token of text: its three positions are all its index. `st` takes the token in.
 pub fn step(hp: &Hparams, w: &AttnWeights, st: &mut AttnState, x: &[f32]) -> AttnOut {
     step_at(hp, w, st, x, [st.n as u32; 3])
 }

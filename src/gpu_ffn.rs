@@ -195,6 +195,7 @@ impl<'a> GpuFfn<'a> {
         GpuFfn::with_bank(gpu, m, il, Rc::new(RefCell::new(bank)))
     }
 
+    /// A layer that shares `bank` with others.
     pub fn with_bank(gpu: &Gpu, m: &Model<'a>, il: usize, bank: Rc<RefCell<ExpertBank>>) -> Result<GpuFfn<'a>, String> {
         let w = m.ffn(il)?;
         // values per activation block of the experts' weight type

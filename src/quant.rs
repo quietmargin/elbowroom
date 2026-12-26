@@ -43,6 +43,7 @@ pub fn f32_to_f16(f: f32) -> u16 {
     sign | round((e as u32) << 10 | man >> 13, man & 0x1FFF, 0x1000) as u16
 }
 
+/// Values in a Q8_0 block, and the bytes it takes: an f16 scale and 32 x i8.
 pub const Q8_BLOCK: usize = 32;
 pub const Q8_BLOCK_BYTES: usize = 34;
 
@@ -95,6 +96,7 @@ pub struct Q8Vec {
     pub q: Vec<i8>,
 }
 
+/// Panics if the length is not a multiple of 32.
 pub fn quantize_q8_0(x: &[f32]) -> Q8Vec {
     assert!(x.len().is_multiple_of(Q8_BLOCK));
     let mut out = Q8Vec { d: Vec::with_capacity(x.len() / Q8_BLOCK), q: Vec::with_capacity(x.len()) };
@@ -123,6 +125,7 @@ pub fn matvec_q8_0(w: &Q8Matrix, x: &[f32], y: &mut [f32]) {
     }
 }
 
+/// Values in a Q6_K block, and the bytes it takes.
 pub const Q6K_BLOCK: usize = 256;
 pub const Q6K_BLOCK_BYTES: usize = 210;
 
@@ -170,6 +173,7 @@ pub struct Q8KVec {
     pub q: Vec<i8>,
 }
 
+/// Panics if the length is not a multiple of 256.
 pub fn quantize_q8_k(x: &[f32]) -> Q8KVec {
     assert!(x.len().is_multiple_of(Q6K_BLOCK));
     let mut out = Q8KVec { d: Vec::with_capacity(x.len() / Q6K_BLOCK), q: Vec::with_capacity(x.len()) };

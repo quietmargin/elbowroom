@@ -143,6 +143,7 @@ pub struct Model<'a> {
 }
 
 impl<'a> Model<'a> {
+    /// Fails for another architecture, or if a hyperparameter the engine needs is missing.
     pub fn new(g: &'a Gguf) -> Result<Model<'a>, String> {
         let arch = g.meta.get("general.architecture").and_then(Value::as_str).unwrap_or("");
         if arch != "qwen4exp" {
@@ -239,6 +240,7 @@ impl<'a> Model<'a> {
         Ok(Model { g, hp })
     }
 
+    /// A Q8_0 matrix, left in the file's mapping. Fails if the tensor has another type or shape.
     pub fn q8(&self, name: &str, n_in: usize, n_out: usize) -> Result<Q8Matrix<'a>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
         if type_info(t.ty).unwrap().0 != "Q8_0" || t.dims != [n_in as u64, n_out as u64] {
@@ -247,6 +249,7 @@ impl<'a> Model<'a> {
         Ok(Q8Matrix { data: self.g.data(t), n_in, n_out })
     }
 
+    /// An F32 tensor of `n` values, copied out of the file.
     pub fn f32s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
         if type_info(t.ty).unwrap().0 != "F32" || t.dims.iter().product::<u64>() != n as u64 {
@@ -255,7 +258,6 @@ impl<'a> Model<'a> {
         Ok(self.g.data(t).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
 
-    /// `prefix` is "blk.<il>.hc_attn", "blk.<il>.hc_ffn" or "output_hc".
     /// A BF16 tensor as f32 values.
     pub fn bf16s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
@@ -312,6 +314,7 @@ impl<'a> Model<'a> {
         })
     }
 
+    /// `prefix` is "blk.<il>.hc_attn", "blk.<il>.hc_ffn", "output_hc" or, for the draft block, one that ends in "nextn.hc_head".
     pub fn hc(&self, prefix: &str) -> Result<HcWeights<'a>, String> {
         let hp = &self.hp;
         let wide = hp.n_embd * hp.hc;
@@ -338,8 +341,7 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// A stack of `n_expert` Q6_K matrices [n_in -> n_out].
-    /// The data of an expert stack, and whether it is Q8_0 (the other type allowed is Q6_K).
+    /// The data of a stack of `n_expert` matrices [n_in -> n_out], and whether it is Q8_0 (the other type allowed is Q6_K).
     fn stack(&self, name: &str, n_in: usize, n_out: usize) -> Result<(&'a [u8], bool), String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
         let dims = [n_in as u64, n_out as u64, self.hp.n_expert as u64];

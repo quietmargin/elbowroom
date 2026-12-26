@@ -6,6 +6,7 @@
 use crate::model::{HcWeights, Hparams};
 use crate::quant::matvec_q8_0;
 
+/// What a mixer makes of the streams.
 pub struct HcMix {
     /// the normed streams, [n_embd * hc]
     pub xn: Vec<f32>,
@@ -15,6 +16,7 @@ pub struct HcMix {
     pub inject: Vec<f32>,
 }
 
+/// `res` is [hc][n_embd]; panics if it has another length.
 pub fn mix(hp: &Hparams, w: &HcWeights, res: &[f32]) -> HcMix {
     let (n, hc) = (hp.n_embd, hp.hc);
     assert!(res.len() == n * hc);

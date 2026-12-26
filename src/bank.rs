@@ -153,6 +153,7 @@ impl ExpertBank {
         self.n_slots
     }
 
+    /// Bytes of one allocation: what `drop_chunk` gives back.
     pub fn chunk_bytes(&self) -> usize {
         self.per_chunk * self.slot_bytes
     }

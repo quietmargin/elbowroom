@@ -29,6 +29,7 @@ pub struct ServeOpts {
     pub draft: usize,
     pub pin: bool,
     pub n_ctx: usize,
+    /// MiB of card memory the engine may take; then `n_slots` is not used and the slots are what fits
     pub vram: Option<usize>,
     pub draft_vocab: usize,
     pub sample: SampleOpts,

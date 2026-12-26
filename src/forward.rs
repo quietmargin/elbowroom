@@ -35,6 +35,7 @@ pub struct Step {
     pub logits: Option<Vec<f32>>,
 }
 
+/// One sequence, token by token: each step goes on from the one before.
 pub trait Forward {
     /// Runs one token. The logits cost a product with the whole vocabulary, so they are optional.
     fn step(&mut self, token: u32, want_logits: bool) -> Result<Step, String>;
@@ -52,6 +53,7 @@ struct HostLayer<'a> {
     ffn: FfnWeights<'a>,
 }
 
+/// The forward pass on the host: slow and plain, the reference for the one on the card.
 pub struct HostForward<'a> {
     m: &'a Model<'a>,
     layers: Vec<HostLayer<'a>>,
@@ -178,6 +180,7 @@ impl GpuMtp<'_> {
     }
 }
 
+/// The forward pass on the card. It holds one sequence, which `rollback` and `reset` can shorten.
 pub struct GpuForward<'a> {
     m: &'a Model<'a>,
     hc: GpuHc<'a>,
@@ -938,7 +941,6 @@ impl<'a> GpuForward<'a> {
         Ok(out)
     }
 
-    /// Takes back the last `n` tokens of the last step: every layer's state, the attention caches and the streams.
     /// Forgets every token: the state of a new pass. The expert bank keeps what it holds.
     pub fn reset(&mut self) -> Result<(), String> {
         let gpu = self.hc.gpu();
@@ -983,6 +985,8 @@ impl<'a> GpuForward<'a> {
         self.undo
     }
 
+    /// Takes back the last `n` tokens of the last step: every layer's state, the attention caches and the streams.
+    /// Fails if `n` is more than `undo()`.
     pub fn rollback(&mut self, n: usize) -> Result<(), String> {
         if n > self.undo {
             return Err(format!("cannot take back {n} tokens, only {}", self.undo));

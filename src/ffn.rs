@@ -40,6 +40,7 @@ pub fn route(logits: &[f32], k: usize) -> (Vec<u32>, Vec<f32>) {
     (order, weights)
 }
 
+/// Panics if the experts are Q8_0: the host has only the Q6_K product.
 pub fn step(hp: &Hparams, w: &FfnWeights, x: &[f32]) -> FfnOut {
     assert!(!w.q8_experts, "the host path reads Q6_K experts only");
     let (n, ff, k) = (hp.n_embd, hp.n_ff, hp.n_expert_used);

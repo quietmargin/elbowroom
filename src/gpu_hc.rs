@@ -496,6 +496,7 @@ impl<'a> GpuHc<'a> {
         Ok(if best < n_first { best as u32 } else { more[best - n_first] })
     }
 
+    /// For checks: the streams of one token, copied to the host.
     pub fn embd(&mut self, token: u32) -> Result<Vec<f32>, String> {
         let res = self.gpu.alloc::<f32>(self.m.hp.n_embd * self.m.hp.hc)?;
         self.embd_dev(&[token], &res)?;
@@ -503,6 +504,7 @@ impl<'a> GpuHc<'a> {
         self.gpu.download(&res)
     }
 
+    /// For checks: `hc::mix` on the card, from host values to host values.
     pub fn mix(&mut self, prefix: &str, res: &[f32]) -> Result<HcMix, String> {
         let hp = &self.m.hp;
         let res = self.gpu.upload(res)?;
@@ -516,6 +518,7 @@ impl<'a> GpuHc<'a> {
         })
     }
 
+    /// For checks: `hc::combine` on the card, from host values to host values.
     pub fn combine(&mut self, res: &[f32], block_out: &[f32], inject: &[f32]) -> Result<Vec<f32>, String> {
         let hp = &self.m.hp;
         let res = self.gpu.upload(res)?;
@@ -526,6 +529,7 @@ impl<'a> GpuHc<'a> {
         self.gpu.download(&res)
     }
 
+    /// For checks: the logits of one mixed row, from host values to host values.
     pub fn logits(&mut self, x: &[f32]) -> Result<Vec<f32>, String> {
         self.gpu.put(&self.mixed, x)?;
         self.gpu.quant_q8_0(&self.k_quant, &self.mixed, x.len(), &self.mq, &self.md)?;

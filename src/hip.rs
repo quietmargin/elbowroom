@@ -325,6 +325,7 @@ impl<T: Copy> DevBuf<T> {
     }
 }
 
+/// A kernel of the engine's code object. It must not be launched after its `Gpu` is dropped, which unloads the code.
 pub struct Kernel(*mut c_void);
 
 /// Page-locked host memory that kernels can read.
@@ -477,6 +478,7 @@ impl Gpu {
         })
     }
 
+    /// Looks a kernel up by its name in `kernels.hip`.
     pub fn kernel(&self, name: &str) -> Result<Kernel, String> {
         let cname = CString::new(name).map_err(|e| e.to_string())?;
         let mut func = ptr::null_mut();
@@ -487,6 +489,8 @@ impl Gpu {
         Ok(Kernel(func))
     }
 
+    /// A new buffer. What is in it is not defined. A large one first waits until the card has given up the large
+    /// buffers freed before, see `wait_freed`.
     pub fn alloc<T: Copy>(&self, len: usize) -> Result<DevBuf<T>, String> {
         let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or("allocation size overflow")?;
         if bytes >= FREE_WAIT_MIN {
@@ -529,6 +533,7 @@ impl Gpu {
         check("hipMemcpy", unsafe { hipMemcpy(dst.ptr, src.ptr, src.len * std::mem::size_of::<T>(), HIP_MEMCPY_DEVICE_TO_DEVICE) })
     }
 
+    /// A new buffer with a copy of `data`.
     pub fn upload<T: Copy>(&self, data: &[T]) -> Result<DevBuf<T>, String> {
         let buf = self.alloc::<T>(data.len())?;
         let bytes = std::mem::size_of_val(data);
@@ -536,6 +541,7 @@ impl Gpu {
         Ok(buf)
     }
 
+    /// The whole buffer, copied to the host.
     pub fn download<T: Copy + Default>(&self, buf: &DevBuf<T>) -> Result<Vec<T>, String> {
         let mut out = vec![T::default(); buf.len];
         let bytes = std::mem::size_of_val(out.as_slice());
@@ -553,6 +559,7 @@ impl Gpu {
         r
     }
 
+    /// Waits until everything launched so far is done.
     pub fn sync(&self) -> Result<(), String> {
         self.timed(1, || check("hipDeviceSynchronize", unsafe { hipDeviceSynchronize() }))
     }
@@ -2158,6 +2165,8 @@ impl Gpu {
         Ok(n_cells)
     }
 
+    /// elb_idx_score: per block key, `weight` times the sum over the heads of max(0, q . key).
+    /// `q` is [heads][d], at most 8 heads; `pooled` is [n_pools][d] in f16.
     pub fn idx_score(
         &self,
         k: &Kernel,
@@ -2174,9 +2183,6 @@ impl Gpu {
         unsafe { self.launch(k, (n_pools as u32).div_ceil(32), 1024, &mut args![q.ptr, pooled.ptr, np, nh, di, weight, scores.ptr]) }
     }
 
-    /// elb_attn_scores(const float * q, const uint16_t * K, const int * cells, int n_cells, int n_head, int n_head_kv, int d,
-    ///                 float scale, float * s)
-    /// The caller guarantees that every value in `cells` is a written cell of `kc`.
     /// The cell counts of up to four tokens as the attention kernels take them.
     fn tok_cells(counts: &[usize]) -> [i32; 4] {
         std::array::from_fn(|i| counts.get(i).map_or(0, |c| *c as i32))

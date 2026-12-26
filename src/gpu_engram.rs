@@ -101,12 +101,12 @@ impl<'a> GpuEngram<'a> {
         gpu.download(self.hist.cur())
     }
 
-    /// Returns to the state before the first token.
     /// The device's part of what the lookup carries from token to token.
     pub fn state(&self) -> &DevBuf<f32> {
         self.hist.cur()
     }
 
+    /// Returns to the state before the first token.
     pub fn reset(&mut self, gpu: &Gpu) -> Result<(), String> {
         self.seen.clear();
         self.hist.reset(gpu)

@@ -131,16 +131,17 @@ impl GpuGdn {
         })
     }
 
+    /// For checks: the convolution history and the state matrices, copied to the host.
     pub fn state(&self, gpu: &Gpu) -> Result<(Vec<f32>, Vec<f32>), String> {
         Ok((gpu.download(self.hist.cur())?, gpu.download(self.s.cur())?))
     }
 
-    /// Returns to the state before the first token.
     /// The state the layer carries from token to token, as it is now.
     pub fn carried(&self) -> [&DevBuf<f32>; 2] {
         [self.hist.cur(), self.s.cur()]
     }
 
+    /// Returns to the state before the first token.
     pub fn reset(&mut self, gpu: &Gpu) -> Result<(), String> {
         self.hist.reset(gpu)?;
         self.s.reset(gpu)

@@ -1324,9 +1324,6 @@ fn ondemand_session(
     Ok(s)
 }
 
-/// The image encoder on the card only while images are encoded, in a session under a memory budget, against
-/// the same session with the encoder on the card throughout and the budget raised by what it takes
-/// (`alone`: without that second session, which needs the memory for both).
 /// The same prompt read from the start `reps` times as the server reads it: the images encoded with the encoder
 /// loaded for that, then text, an image, text and so on through the trunk. Every reading must leave the bits
 /// of the first: the images' rows, and the state after the prompt. Says which part differs, for each reading.
@@ -1446,6 +1443,9 @@ pub fn check_repeat(
     }
 }
 
+/// The image encoder on the card only while images are encoded, in a session under a memory budget, against
+/// the same session with the encoder on the card throughout and the budget raised by what it takes
+/// (`alone`: without that second session, which needs the memory for both).
 pub fn check_ondemand(model_path: &str, mmproj: &str, prompt: &str, images: &[String], vram: usize, pin: bool, n: usize, alone: bool) -> Result<(), String> {
     use crate::{gpu_vision::GpuVision, image, vision::Vision};
     let g = Gguf::open(Path::new(model_path))?;

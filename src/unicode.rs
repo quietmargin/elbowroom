@@ -3,6 +3,7 @@
 
 use crate::unicode_data::{RANGES, WHITESPACE};
 
+// the bits of llama.cpp's unicode_cpt_flags
 pub const NUMBER: u16 = 0x0002;
 pub const LETTER: u16 = 0x0004;
 pub const ACCENT_MARK: u16 = 0x0010;
