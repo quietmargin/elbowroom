@@ -1,13 +1,33 @@
 #!/usr/bin/env bash
 # The checks used most, with the settings of elbowroom.conf.
+#   tools/check.sh code                       format, lints and unit tests; seconds, without the card or the model; the commit hook
 #   tools/check.sh quick                      unit tests, the card, reads against single steps, two known texts; about a minute
 #   tools/check.sh speed <llama.cpp folder>   gdepth: tokens/s over code, prose and reasoning, twice
 #   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn (60 turns)
 #   tools/check.sh gate <base file> [<other>]  accuracy against llama.cpp, see CONTRIBUTING.md
-# What they write goes to ref/, which git leaves alone. Stop the server first: two copies do not fit on one card.
+# What they write goes to ref/, which git leaves alone. Stop the server first, except for `code`: two copies do not fit on one card.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 die() { echo "check.sh: $*" >&2; exit 1; }
+failed=0
+result() { if [ "$1" = 0 ]; then echo "ok      $2"; else echo "FAILED  $2"; failed=1; fi; }
+
+if [ "${1:-}" = code ]; then
+  # for the build; a clone without settings searches for the ROCm kit itself
+  if [ -f elbowroom.conf ]; then
+    ROCM_SDK='' GPU_ARCH=gfx1201
+    . ./elbowroom.conf
+    [ -z "$ROCM_SDK" ] || export ELBOW_ROCM_SDK=$ROCM_SDK
+    export ELBOW_GPU_ARCH=$GPU_ARCH
+  fi
+  cargo fmt --version > /dev/null 2>&1 && cargo clippy --version > /dev/null 2>&1 || die "rustfmt or clippy is missing: rustup component add rustfmt clippy"
+  run() { local name=$1 r=0 out; shift; out=$("$@" 2>&1) || r=1; [ $r = 0 ] || echo "$out" | tail -40; result $r "$name"; }
+  run "format (cargo fmt mends it)" cargo fmt --check
+  run "lints" cargo clippy --release --locked --all-targets -- -D warnings
+  run "unit tests" cargo test --release --locked
+  exit $failed
+fi
+
 [ -f elbowroom.conf ] || die "no elbowroom.conf; run ./install.sh first"
 LEAVE_MIB=2048 CTX=131072 MODEL='' ROCM_SDK='' GPU_ARCH=gfx1201
 . ./elbowroom.conf
@@ -20,8 +40,6 @@ vram=$(./run.sh --show | grep -oE -- '--vram=[0-9]+') || exit 1
 # slots per layer for the checks that take a fixed number; fewer on a smaller card. They change the time, not the result
 slots=$(( (${vram#--vram=} - 5600) / 100 )); (( slots <= 64 )) || slots=64
 (( slots >= 32 )) || die "too little memory for the checks: ${vram#--vram=} MiB, 8800 needed"
-failed=0
-result() { if [ "$1" = 0 ]; then echo "ok      $2"; else echo "FAILED  $2"; failed=1; fi; }
 
 what=${1:-}
 case "$what" in
@@ -60,5 +78,5 @@ case "$what" in
     [ -z "${3:-}" ] || [ -f "$3" ] || die "no such file: $3"
     "$E" gate "$MODEL" "$2" ${3:+"$3"} --gpu
     ;;
-  *) sed -n '2,7p' "$0" | cut -c3-; exit 2 ;;
+  *) sed -n '2,8p' "$0" | cut -c3-; exit 2 ;;
 esac

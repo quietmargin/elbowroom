@@ -19,6 +19,7 @@ A change made for speed comes with figures from before and after, taken within t
 ## The checks
 
 ```sh
+tools/check.sh code                      # seconds, without the card or the model: format, lints, unit tests
 tools/check.sh quick                     # about a minute: unit tests, the card, reads against single steps, two known texts
 tools/check.sh speed <llama.cpp folder>  # gdepth: tokens/s over code, prose and reasoning
 tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
@@ -88,6 +89,6 @@ tools/check.sh gate base.bin base-256.bin
 
 ## Style
 
-Match the code around you, and before a commit run `cargo fmt` and `cargo clippy --all-targets`, which should have nothing to say (`rustup component add rustfmt clippy` if they are missing). Comments are short, say what the code cannot, and make sense to someone who was not there. A new dependency needs a reason and a permissive licence.
+Match the code around you, and let `tools/check.sh code` pass before each commit. `git config core.hooksPath .githooks`, once per clone, has git run it for you. Comments are short, say what the code cannot, and make sense to someone who was not there. A new dependency needs a reason and a permissive licence.
 
 Code written with AI help is welcome. You answer for every line of it, and you have run the checks yourself.
