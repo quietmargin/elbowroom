@@ -47,6 +47,8 @@ It installs one part at a time, and you can skip any of them or stop. It never u
 
 `./install.sh --dry-run` goes through the same steps and changes nothing.
 
+To update, run `git pull && ./install.sh`, then restart the server. It keeps your settings and what is already installed, and builds the engine again.
+
 ## Run
 
 ```sh
