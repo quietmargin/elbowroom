@@ -87,14 +87,15 @@ ask "[c]ontinue or [q]uit? (c)" cq; [ "$answer" = c ] || stop
 
 bold "2 of 6: basic tools"
 missing=()
-for t in cc curl python3; do command -v "$t" > /dev/null || missing+=("$t"); done
+# c++ for its headers: the kernels are compiled with them
+for t in cc c++ curl python3; do command -v "$t" > /dev/null || missing+=("$t"); done
 if [ ${#missing[@]} -eq 0 ]; then
-  ok "a C compiler, curl and python3 are here"
+  ok "C and C++ compilers, curl and python3 are here"
   python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || stop "python3 is too old; 3.10 or newer is needed."
 else
   echo "  missing: ${missing[*]}. These come from your system, so install them yourself, for example:"
-  echo "    Fedora:         sudo dnf install gcc curl python3"
-  echo "    Debian, Ubuntu: sudo apt install gcc curl python3 python3-venv"
+  echo "    Fedora:         sudo dnf install gcc gcc-c++ curl python3"
+  echo "    Debian, Ubuntu: sudo apt install gcc g++ curl python3 python3-venv"
   echo "    Arch:           sudo pacman -S gcc curl python"
   stop "Then run ./install.sh again."
 fi
@@ -150,7 +151,7 @@ if [ -n "$sdk" ]; then
   [ "$kit" = "$ROCM_VERSION" ] || note "its version is ${kit:-unknown}; the engine was tested with $ROCM_VERSION. It may work all the same."
 else
   echo "  The compiler for the card and its runtime, version $ROCM_VERSION. From AMD ($ROCM_INDEX),"
-  echo "  about 1 GB to fetch and 17 GB unpacked, into the folder rocm/ here. Delete that folder to be rid of it."
+  echo "  about 1 GB to fetch and 4 GB unpacked, into the folder rocm/ here. Delete that folder to be rid of it."
   if offer; then
     if (( dry )); then
       echo "  would make a Python environment in rocm/ and install rocm[devel]==$ROCM_VERSION into it"

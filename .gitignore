@@ -1,4 +1,5 @@
 /target
+/rocm
 /ref
 /elbowroom.conf
 /.clangd

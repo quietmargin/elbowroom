@@ -22,7 +22,7 @@ It is a chat server with an OpenAI-style API, so editors and agents that talk to
 
 Speeds are from the machine above, with drafting on.
 
-**Planned:** Q5, which should take about 4 GiB less RAM and so make 32 GB machines more comfortable. Then Q4, which would suit 12 GB cards.
+**Planned:** Q5, which takes about 2 GiB less RAM, a help on 32 GB machines, and 8 GiB less disk. Then Q4, which would suit 12 GB cards.
 
 **Being looked at:** Q3 for 8 GB cards. The memory works out on paper; its accuracy has not been measured.
 
@@ -33,7 +33,7 @@ Speeds are from the machine above, with drafting on.
 | System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora |
 | Card | RDNA 4 with 16 GB or more. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
 | RAM | 48 GB recommended. 32 GB should be possible with little else running | 64 GB |
-| Disk | 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 17 GB more for AMD's ROCm kit | NVMe SSD |
+| Disk | 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
 
 The R9700 uses the same chip as the RX 9070 XT, and the kernels also compile for the RX 9060 series. Both are untested.
 

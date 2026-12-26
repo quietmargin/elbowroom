@@ -8,6 +8,8 @@
 # What they write goes to ref/, which git leaves alone. Stop the server first, except for `code`: two copies do not fit on one card.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# as install.sh: rustup's Rust goes before an older one of the system
+[ ! -x "$HOME/.cargo/bin/cargo" ] || PATH="$HOME/.cargo/bin:$PATH"
 die() { echo "check.sh: $*" >&2; exit 1; }
 failed=0
 result() { if [ "$1" = 0 ]; then echo "ok      $2"; else echo "FAILED  $2"; failed=1; fi; }
