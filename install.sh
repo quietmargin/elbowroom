@@ -104,28 +104,32 @@ bold "3 of 6: Rust"
 rust=''
 # look_at_rust: puts the version in $rust if cargo and rustc both run and are new enough, else says what is wrong
 look_at_rust() {
-  local v how="update it the way you installed it"
-  command -v rustup > /dev/null && how="run: rustup update stable && rustup default stable"
+  local v how=''
+  command -v rustup > /dev/null && how=" Run: rustup update stable && rustup default stable"
   if ! cargo --version > /dev/null 2>&1 || ! v=$(rustc --version 2> /dev/null); then
-    note "cargo is here ($(command -v cargo)), but Rust does not run. To mend it, $how"; return
+    note "cargo is here ($(command -v cargo)), but Rust does not run.$how"; return
   fi
   v=${v#rustc }; v=${v%% *}
   if [ "$(printf '%s\n' "$RUST_MIN" "$v" | sort -V | head -1)" != "$RUST_MIN" ]; then
-    note "Rust $v is here ($(command -v rustc)); $RUST_MIN or newer is needed. For that, $how"; return
+    note "Rust $v is here ($(command -v rustc)); $RUST_MIN or newer is needed.$how"; return
   fi
   rust=$v
 }
+had=''
 if command -v cargo > /dev/null; then
-  look_at_rust
+  had=1; look_at_rust
   [ -z "$rust" ] || ok "Rust $rust"
-else
+fi
+# a rustup that is here is the user's to update; a system's own package may have nothing newer
+if [ -z "$rust" ] && ! { [ -n "$had" ] && command -v rustup > /dev/null; }; then
   echo "  Rust builds the engine. From https://rustup.rs, into ~/.rustup and ~/.cargo, about 1 GB."
+  [ -z "$had" ] || echo "  The Rust that is here stays as it is, and stays the one your shell uses."
   if offer; then
     if (( dry )); then echo "  would fetch https://sh.rustup.rs and run it"; else
       tmp=$(mktemp) && curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs -o "$tmp" && sh "$tmp" -y --profile minimal --no-modify-path
       r=$?; rm -f "$tmp"; (( r == 0 )) || stop "Rust was not installed."
       PATH="$HOME/.cargo/bin:$PATH"; look_at_rust
-      note "for cargo in your own shell, add ~/.cargo/bin to your PATH."
+      note "to use this Rust in your own shell, put ~/.cargo/bin first in your PATH."
     fi
   fi
 fi
