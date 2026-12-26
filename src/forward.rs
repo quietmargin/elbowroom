@@ -668,6 +668,18 @@ impl<'a> GpuForward<'a> {
             self.attn_wide = Some(AttnWide::new(self.hc.gpu(), self.m, self.wide_cap, cells, ctx)?);
         }
         if self.gdn_wide.is_some() {
+            if self.ffn_wide.is_none() && self.bank.borrow().can_fetch() {
+                // a long read failed and took them along
+                let (gpu, m) = (self.hc.gpu(), self.m);
+                if let Some(el) = &self.elastic {
+                    let (gate_bytes, down_bytes) = m.expert_bytes(false);
+                    let need = self.wide_cap * FfnWide::token_bytes(m) + self.wide_scratch * (2 * gate_bytes + down_bytes);
+                    let mut bank = self.bank.borrow_mut();
+                    while crate::hip::allocated() + need > el.budget && bank.drop_chunk(gpu)? {}
+                }
+                // without them a read is slow but right, so if there is no memory yet the next read tries again
+                self.ffn_wide = FfnWide::new(gpu, m, self.wide_cap, self.wide_scratch).ok();
+            }
             return Ok(());
         }
         let (m, wide, cap) = (self.m, self.m.hp.hc * self.m.hp.n_embd, self.wide_cap);
@@ -822,13 +834,25 @@ impl<'a> GpuForward<'a> {
     /// taken back. More tokens than a wide step takes go layer by layer: all of them through one layer, a wide
     /// step's worth at a time, before the next layer starts, so a layer's experts are fetched once.
     pub fn read(&mut self, tokens: &[u32]) -> Result<(), String> {
-        let (hp, t) = (&self.m.hp, tokens.len());
+        let t = tokens.len();
         if t <= self.wide_cap {
             return self.step_wide(tokens);
         }
         if t > self.long_cap {
             return Err(format!("a read takes at most {} tokens", self.long_cap));
         }
+        let read = self.read_long(tokens);
+        if read.is_err() && self.elastic.is_some() {
+            // the larger buffers were for the time of the read; `grow_wide` makes those of a wide step again
+            let _ = self.hc.gpu().sync();
+            self.ffn_wide = None;
+            self.hc.keep_room(0)?;
+        }
+        read
+    }
+
+    fn read_long(&mut self, tokens: &[u32]) -> Result<(), String> {
+        let (hp, t) = (&self.m.hp, tokens.len());
         self.grow_wide()?;
         self.fit(self.n + t + 2 * T_MAX)?;
         self.see(tokens);
