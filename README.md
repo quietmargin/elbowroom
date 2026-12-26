@@ -6,7 +6,7 @@ The Q6 file is 49 GiB and a 16 GB card cannot hold it. Elbowroom keeps the exper
 
 It is a chat server with an OpenAI-style API, so editors and agents that talk to a local llama.cpp server can talk to it. It takes tool calls and images.
 
-> **Status: early.** It was built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM, PCIe 5 x16, Fedora. Reports from other setups are very welcome.
+Built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM and PCIe 5 x16, on Fedora and in an Ubuntu container. Reports from other setups are welcome.
 
 ## What it does today
 
@@ -30,7 +30,7 @@ Speeds are from the machine above, with drafting on.
 
 | part | needed | tested with |
 |---|---|---|
-| System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora |
+| System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora 45, Ubuntu 24.04 in a container |
 | Card | RDNA 4 with 16 GB or more. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
 | RAM | 48 GB recommended. 32 GB should be possible with little else running | 64 GB |
 | Disk | 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
