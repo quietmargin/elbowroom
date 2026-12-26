@@ -537,7 +537,7 @@ impl GpuAttn {
                 )?;
             }
         }
-        let most = (pos0..pos0 + t).map(cells_of).max().unwrap();
+        let most = (pos0..pos0 + t).map(cells_of).max().expect("at least one token");
         let pregate = w.pregate.slice(0, t * qw);
         gpu.attn_w(
             [&k.scores_w, &k.softmax_w, &k.mix_w, &k.scores_q, &k.mix_8, &k.scores_mw],

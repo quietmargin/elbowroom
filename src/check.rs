@@ -832,7 +832,7 @@ fn check_image_pass(
                     }
                     std::mem::take(&mut f.trace_rows)
                 }
-                _ => unreachable!(),
+                _ => unreachable!("one of the two is made above"),
             };
             let mut errs = Vec::new();
             for (il, res) in layers.iter().enumerate() {
@@ -864,7 +864,7 @@ fn check_image_pass(
         let out = match (&mut host, &mut gpu) {
             (Some(f), _) => f.step(token, true)?,
             (_, Some(f)) => f.step(token, true)?,
-            _ => unreachable!(),
+            _ => unreachable!("one of the two is made above"),
         };
         let mut errs = Vec::with_capacity(hp.n_layer);
         for (il, res) in out.layers.iter().enumerate() {

@@ -1,6 +1,6 @@
 //! The model's weights as typed views of the GGUF, and its hyperparameters.
 
-use crate::gguf::{type_info, Gguf, Value};
+use crate::gguf::{Gguf, Value};
 use crate::quant::{Q8Matrix, Q6K_BLOCK, Q6K_BLOCK_BYTES};
 
 pub struct Hparams {
@@ -243,8 +243,8 @@ impl<'a> Model<'a> {
     /// A Q8_0 matrix, left in the file's mapping. Fails if the tensor has another type or shape.
     pub fn q8(&self, name: &str, n_in: usize, n_out: usize) -> Result<Q8Matrix<'a>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
-        if type_info(t.ty).unwrap().0 != "Q8_0" || t.dims != [n_in as u64, n_out as u64] {
-            return Err(format!("{name}: expected Q8_0 [{n_in}, {n_out}], found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
+        if t.type_name() != "Q8_0" || t.dims != [n_in as u64, n_out as u64] {
+            return Err(format!("{name}: expected Q8_0 [{n_in}, {n_out}], found {} {:?}", t.type_name(), t.dims));
         }
         Ok(Q8Matrix { data: self.g.data(t), n_in, n_out })
     }
@@ -252,8 +252,8 @@ impl<'a> Model<'a> {
     /// An F32 tensor of `n` values, copied out of the file.
     pub fn f32s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
-        if type_info(t.ty).unwrap().0 != "F32" || t.dims.iter().product::<u64>() != n as u64 {
-            return Err(format!("{name}: expected F32 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
+        if t.type_name() != "F32" || t.dims.iter().product::<u64>() != n as u64 {
+            return Err(format!("{name}: expected F32 with {n} values, found {} {:?}", t.type_name(), t.dims));
         }
         Ok(self.g.data(t).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect())
     }
@@ -261,8 +261,8 @@ impl<'a> Model<'a> {
     /// A BF16 tensor as f32 values.
     pub fn bf16s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
-        if type_info(t.ty).unwrap().0 != "BF16" || t.dims.iter().product::<u64>() != n as u64 {
-            return Err(format!("{name}: expected BF16 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
+        if t.type_name() != "BF16" || t.dims.iter().product::<u64>() != n as u64 {
+            return Err(format!("{name}: expected BF16 with {n} values, found {} {:?}", t.type_name(), t.dims));
         }
         Ok(self.g.data(t).as_chunks::<2>().0.iter().map(|b| f32::from_bits((u16::from_le_bytes([b[0], b[1]]) as u32) << 16)).collect())
     }
@@ -270,8 +270,8 @@ impl<'a> Model<'a> {
     /// An F16 tensor as f32 values.
     pub fn f16s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
-        if type_info(t.ty).unwrap().0 != "F16" || t.dims.iter().product::<u64>() != n as u64 {
-            return Err(format!("{name}: expected F16 with {n} values, found {} {:?}", type_info(t.ty).unwrap().0, t.dims));
+        if t.type_name() != "F16" || t.dims.iter().product::<u64>() != n as u64 {
+            return Err(format!("{name}: expected F16 with {n} values, found {} {:?}", t.type_name(), t.dims));
         }
         Ok(self.g.data(t).as_chunks::<2>().0.iter().map(|b| crate::quant::f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect())
     }
@@ -345,7 +345,7 @@ impl<'a> Model<'a> {
     fn stack(&self, name: &str, n_in: usize, n_out: usize) -> Result<(&'a [u8], bool), String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
         let dims = [n_in as u64, n_out as u64, self.hp.n_expert as u64];
-        let ty = type_info(t.ty).unwrap().0;
+        let ty = t.type_name();
         if !matches!(ty, "Q6_K" | "Q8_0") || t.dims != dims {
             return Err(format!("{name}: expected Q6_K or Q8_0 {dims:?}, found {ty} {:?}", t.dims));
         }

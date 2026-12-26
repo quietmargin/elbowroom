@@ -163,7 +163,7 @@ impl<'a> GpuEngram<'a> {
             // all tokens per launch, the same values; the convolution goes through the tokens in order
             let [key_p, key_n, query, gated] = [0, 1, 2, 3].map(|i| self.wide[i].slice(0, t * wide));
             let (emb_d, value_p, res) =
-                (self.emb.slice(0, t * n), self.wide_value.as_ref().unwrap().slice(0, t * n), res.slice(0, t * wide));
+                (self.emb.slice(0, t * n), self.wide_value.as_ref().expect("`grow` comes before a wide step").slice(0, t * n), res.slice(0, t * wide));
             gpu.mv_bf16_n(&k.mv_bf16, &self.key, &emb_d, &key_p, t)?;
             gpu.mv_bf16_n(&k.mv_bf16, &self.value, &emb_d, &value_p, t)?;
             gpu.hc_norm(&k.norm, &key_p, &self.norm_key, n, hp.rms_eps, &key_n, None)?;

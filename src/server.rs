@@ -82,7 +82,7 @@ impl Copies {
         while self.kept.len() > self.most.max(2) {
             let gap = |i: usize| self.kept[i + 1].n() - if i == 0 { 0 } else { self.kept[i - 1].n() };
             let older = self.kept.len().saturating_sub(COPY_NEWEST);
-            let i = (0..if older > 0 { older } else { self.kept.len() - 2 }).min_by_key(|&i| gap(i)).unwrap();
+            let i = (0..if older > 0 { older } else { self.kept.len() - 2 }).min_by_key(|&i| gap(i)).expect("there are more than two copies");
             self.kept.remove(i);
         }
         Ok(())
@@ -234,7 +234,7 @@ fn feed_pictures(
     if !body.is_empty() || copies.kept.last().is_none_or(|k| k.n() != keep) {
         copies.add(fwd)?;
     }
-    let logits = fwd.step(*last, true)?.logits.unwrap();
+    let logits = fwd.step(*last, true)?.logits.expect("the step was asked for them");
     ctx.push(*last);
     Ok(Some((Fed { logits, keep, same, held }, encoded, seconds, from_copy)))
 }
@@ -526,7 +526,7 @@ impl Engine<'_> {
             if nx * ny >= 1 << ROW_BITS || nx * ny > self.fwd.long() {
                 return Err(bad(format!("an image of {} rows is too large", nx * ny)));
             }
-            let number = (0..).find(|n| !eye.held.iter().chain(&pictures).any(|p| p.number == *n)).unwrap();
+            let number = (0..).find(|n| !eye.held.iter().chain(&pictures).any(|p| p.number == *n)).expect("some number is free");
             decoded.push((number, img));
             pictures.push(Picture { number, file: file.clone(), nx, ny, rows: RefCell::new(None) });
         }
@@ -837,7 +837,7 @@ impl Engine<'_> {
         ]);
         if streaming {
             let send = |stream: &mut TcpStream, v: Json| event(stream, &v.dump()).map_err(|_| Fail::Gone);
-            let Json::Obj(mut last) = chunk(obj([]), finish) else { unreachable!() };
+            let Json::Obj(mut last) = chunk(obj([]), finish) else { unreachable!("`chunk` makes an object") };
             last.push(("timings".to_string(), timings));
             send(stream, Json::Obj(last))?;
             if with_usage {

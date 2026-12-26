@@ -79,11 +79,11 @@ pub fn generate(
     }
 
     let start = Instant::now();
-    let (last, body) = prompt.split_last().unwrap();
+    let (last, body) = prompt.split_last().expect("not empty, checked above");
     for chunk in body.chunks(fwd.long()) {
         fwd.read(chunk)?;
     }
-    let mut logits = fwd.step(*last, true)?.logits.unwrap();
+    let mut logits = fwd.step(*last, true)?.logits.expect("the step was asked for them");
     let t_prompt = start.elapsed().as_secs_f64();
     fwd.reset_profile();
 
@@ -159,7 +159,7 @@ pub fn generate(
         }
         out.write_all(&tok.piece(a.0)).and_then(|_| out.flush()).map_err(|e| e.to_string())?;
         if i + 1 < n_predict {
-            logits = fwd.step(a.0, true)?.logits.unwrap();
+            logits = fwd.step(a.0, true)?.logits.expect("the step was asked for them");
         }
     }
     let t_gen = start.elapsed().as_secs_f64();
@@ -314,7 +314,7 @@ pub fn feed(fwd: &mut GpuForward, ctx: &mut Vec<u32>, prompt: &[u32], go_on: &mu
         fwd.read(chunk)?;
         ctx.extend(chunk);
     }
-    let logits = fwd.step(*last, true)?.logits.unwrap();
+    let logits = fwd.step(*last, true)?.logits.expect("the step was asked for them");
     ctx.push(*last);
     Ok(Some(Fed { logits, keep, same, held }))
 }
@@ -422,7 +422,7 @@ pub fn reply(
                 probes.push(fwd.draft(a, probe)?);
                 confs.push(fwd.draft_conf());
             }
-            logits = fwd.step(a, true)?.logits.unwrap();
+            logits = fwd.step(a, true)?.logits.expect("the step was asked for them");
             ctx.push(a);
             continue;
         }
@@ -575,7 +575,7 @@ pub fn converse(
             }
             let start = Instant::now();
             let undo = fwd.undo();
-            let Fed { logits, keep, same, held } = feed(&mut fwd, &mut ctx, &prompt, &mut || true)?.unwrap();
+            let Fed { logits, keep, same, held } = feed(&mut fwd, &mut ctx, &prompt, &mut || true)?.expect("a result, as nothing stops the read");
             if keep == 0 && i > 0 {
                 println!("   the prompt parts from the {held} tokens held after {same}, {} more than can be taken back", (held - same).saturating_sub(undo));
             }

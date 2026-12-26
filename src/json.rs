@@ -305,7 +305,7 @@ impl Reader<'_> {
                 return Err(self.fail("bad number"));
             }
         }
-        let text = std::str::from_utf8(&self.s[start..self.i]).unwrap();
+        let text = std::str::from_utf8(&self.s[start..self.i]).expect("a number is ASCII");
         if whole {
             if let Ok(i) = text.parse::<i64>() {
                 return Ok(Json::Int(i));

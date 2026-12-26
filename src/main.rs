@@ -186,7 +186,7 @@ fn info(path: &str, list: bool) -> Result<(), String> {
     }
     let mut by_type = std::collections::BTreeMap::<&str, (usize, usize)>::new();
     for t in &g.tensors {
-        let e = by_type.entry(gguf::type_info(t.ty).unwrap().0).or_default();
+        let e = by_type.entry(t.type_name()).or_default();
         e.0 += 1;
         e.1 += t.size;
     }
@@ -195,7 +195,7 @@ fn info(path: &str, list: bool) -> Result<(), String> {
     }
     if list {
         for t in &g.tensors {
-            w(format!("  {} {} {:?} shard {} offset {} size {}", t.name, gguf::type_info(t.ty).unwrap().0, t.dims, t.shard, t.offset, t.size))?;
+            w(format!("  {} {} {:?} shard {} offset {} size {}", t.name, t.type_name(), t.dims, t.shard, t.offset, t.size))?;
         }
     }
     Ok(())

@@ -115,7 +115,7 @@ impl Tokenizer {
     pub fn tokenize(&self, text: &[u8], add_special: bool, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
         if add_special && self.add_bos {
-            out.push(self.bos.unwrap());
+            out.push(self.bos.expect("`from_gguf` checks it"));
         }
         for frag in self.partition(text, parse_special) {
             match frag {

@@ -887,7 +887,7 @@ impl Gpu {
         // with two matrices no row is past r2: the third output is not written
         let p2 = parts[parts.len() - 1];
         let held = self.mvg.borrow();
-        let k = &held.as_ref().unwrap().parts;
+        let k = &held.as_ref().expect("`merged` says it is there").parts;
         let mut a = args![
             w.ptr,
             xq.ptr,
@@ -1034,7 +1034,7 @@ impl Gpu {
         let run = if levels == 0 { MVT_RUN } else { (MVT_PART / (levels * n_out) / 16 * 16).min(MVT_RUN) };
         need(run >= 16 && n_blk * MVT_RUN + 16 <= 129 * MVT_RUN, "mvt_q8_0: the product is too large")?;
         let held = self.mvt_held()?;
-        let s = held.as_ref().unwrap();
+        let s = held.as_ref().expect("`mvt_held` fills it");
         let (ni, no, silu, xs, ys) = (n_in as i32, n_out as i32, silu_rows as i32, x_stride as i32, y_stride as i32);
         let row_blocks = n_out.div_ceil(512);
         let mut t0 = 0;
@@ -1411,7 +1411,7 @@ impl Gpu {
         if !self.fl_slow && n_tok >= 8 && n_out % 4 == 0 {
             let held = self.fl_held()?;
             let grid = (n_tok.div_ceil(8) * n_out.div_ceil(128)) as u32;
-            return unsafe { self.launch(&held.as_ref().unwrap().mvt48_f32, grid, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) };
+            return unsafe { self.launch(&held.as_ref().expect("`fl_held` fills it").mvt48_f32, grid, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) };
         }
         unsafe { self.launch(k, (n_tok * n_out.div_ceil(32)) as u32, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) }
     }
@@ -1689,7 +1689,7 @@ impl Gpu {
         need(n_out.is_multiple_of(512) && work.len >= 4 && work.len.is_multiple_of(4) && sels.len >= n_sel, "mvs_q6_k: bad lists")?;
         need(xq.len == n_sel * 512 && xd.len == n_sel * 2 && y.len == n_sel * n_out, "mvs_q6_k: vector size mismatch")?;
         let held = self.mvt_held()?;
-        let part = &held.as_ref().unwrap().part;
+        let part = &held.as_ref().expect("`mvt_held` fills it").part;
         let grid = (work.len / 4 * (n_out / 512)) as u32;
         unsafe { self.launch(k, grid, 1024, &mut args![addr.ptr, span.ptr, sels.ptr, work.ptr, mat_off, xq.ptr, xd.ptr, n_out as i32, y.ptr, part.ptr]) }
     }
@@ -1952,7 +1952,7 @@ impl Gpu {
         // with the float matrix instruction: another order of sums than elb_mv_bf16, the same for any `t`
         if !self.fl_slow && n_in % 16 == 0 && n_out % 16 == 0 {
             let mut held = self.fl_held()?;
-            let fl = held.as_mut().unwrap();
+            let fl = held.as_mut().expect("`fl_held` fills it");
             let nt = t as i32;
             if t < MVM4_MIN {
                 let grid = (t.div_ceil(16) * n_out.div_ceil(512)) as u32;

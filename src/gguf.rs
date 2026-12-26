@@ -141,6 +141,13 @@ pub struct TensorInfo {
     pub size: usize,
 }
 
+impl TensorInfo {
+    /// The name of the tensor's type, such as "Q8_0".
+    pub fn type_name(&self) -> &'static str {
+        type_info(self.ty).expect("a file with an unknown type is refused when it is opened").0
+    }
+}
+
 pub struct Gguf {
     pub paths: Vec<PathBuf>,
     pub meta: BTreeMap<String, Value>,
@@ -250,7 +257,7 @@ impl<'a> Cursor<'a> {
                     v.push(match self.scalar(et)? {
                         Value::U64(x) => i64::try_from(x).map_err(|_| "integer does not fit in i64")?,
                         Value::I64(x) => x,
-                        _ => unreachable!(),
+                        _ => unreachable!("these types are integers"),
                     });
                 }
                 Value::Ints(v)
@@ -260,7 +267,7 @@ impl<'a> Cursor<'a> {
                 for _ in 0..n {
                     match self.scalar(et)? {
                         Value::F64(x) => v.push(x),
-                        _ => unreachable!(),
+                        _ => unreachable!("these types are floats"),
                     }
                 }
                 Value::Floats(v)
@@ -290,7 +297,7 @@ fn shard_paths(first: &Path) -> Result<Vec<PathBuf>, String> {
         let (rest, total) = stem.rsplit_once("-of-")?;
         let (base, idx) = rest.rsplit_once('-')?;
         let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
-        (digits(idx) && digits(total)).then(|| (base, total.parse::<u32>().unwrap()))
+        (digits(idx) && digits(total)).then(|| (base, total.parse::<u32>().expect("five digits fit")))
     });
     let Some((base, total)) = parts else {
         return Ok(vec![first.to_path_buf()]);

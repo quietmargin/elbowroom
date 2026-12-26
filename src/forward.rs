@@ -412,7 +412,7 @@ impl<'a> GpuForward<'a> {
         } else {
             (0..t as i32).flat_map(|i| [p0 as i32 + i; 3]).collect()
         };
-        self.hc.gpu().put(&self.pos.as_ref().unwrap().slice(3 * self.n, cells.len()), &cells)
+        self.hc.gpu().put(&self.pos.as_ref().expect("the table is made above").slice(3 * self.n, cells.len()), &cells)
     }
 
     /// The tokens as the engram takes them: a row of an image counts as the image token.
@@ -745,12 +745,22 @@ impl<'a> GpuForward<'a> {
         self.hc.mix_dev(&format!("blk.{il}.hc_attn"), res, t)?;
         match &mut self.mixers[il] {
             GpuMixer::Gdn(l) => {
-                let out = l.run_wide(self.hc.gpu(), &self.k_gdn, m, &self.hc.mixed_q(t), t, self.gdn_wide.as_ref().unwrap())?;
+                let out = l.run_wide(self.hc.gpu(), &self.k_gdn, m, &self.hc.mixed_q(t), t, self.gdn_wide.as_ref().expect("`grow_wide` came first"))?;
                 self.hc.combine_mix_dev(res, &LayerOut::Sum(out), &format!("blk.{il}.hc_ffn"), t)?;
             }
             GpuMixer::Attn(l) => {
-                let out =
-                    l.run_wide(self.hc.gpu(), &self.k_attn, m, &self.hc.mixed(t), &self.hc.mixed_q(t), t, self.attn_wide.as_ref().unwrap(), false)?.unwrap();
+                let out = l
+                    .run_wide(
+                        self.hc.gpu(),
+                        &self.k_attn,
+                        m,
+                        &self.hc.mixed(t),
+                        &self.hc.mixed_q(t),
+                        t,
+                        self.attn_wide.as_ref().expect("`grow_wide` came first"),
+                        false,
+                    )?
+                    .expect("an output, as `rows_only` is false");
                 self.hc.combine_mix_dev(res, &LayerOut::Sum(out), &format!("blk.{il}.hc_ffn"), t)?;
             }
         }
@@ -784,7 +794,16 @@ impl<'a> GpuForward<'a> {
             let (il, input) = (hp.n_layer, self.res_alt.slice(0, t * hp.hc * hp.n_embd));
             self.hc.mtp_input_dev(tokens, hs, &input)?;
             self.hc.mix_dev(&format!("blk.{il}.hc_attn"), &input, t)?;
-            mtp.attn.run_wide(self.hc.gpu(), &self.k_attn, m, &self.hc.mixed(t), &self.hc.mixed_q(t), t, self.attn_wide.as_ref().unwrap(), true)?;
+            mtp.attn.run_wide(
+                self.hc.gpu(),
+                &self.k_attn,
+                m,
+                &self.hc.mixed(t),
+                &self.hc.mixed_q(t),
+                t,
+                self.attn_wide.as_ref().expect("`grow_wide` came first"),
+                true,
+            )?;
         }
         Ok(())
     }
@@ -884,7 +903,15 @@ impl<'a> GpuForward<'a> {
                     self.hc.keep(c - g0, tc)?;
                 }
                 let (x, xq) = self.hc.kept_at(tg)?;
-                let out = self.ffn[il].run_wide(self.hc.gpu(), &self.k_ffn, self.m, &x, &xq, tg, self.ffn_wide.as_mut().unwrap())?;
+                let out = self.ffn[il].run_wide(
+                    self.hc.gpu(),
+                    &self.k_ffn,
+                    self.m,
+                    &x,
+                    &xq,
+                    tg,
+                    self.ffn_wide.as_mut().expect("made above, as `ffn_step` is not 0"),
+                )?;
                 self.hc.combine_kept(&all.slice(g0 * wide, tg * wide), &out)?;
             }
             if self.trace {
