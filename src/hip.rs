@@ -804,7 +804,9 @@ impl Gpu {
         if args.len() != k.params.len() || args.len() > MAX_ARGS {
             return Err(format!("{}: {} arguments for {} parameters", k.name, args.len(), k.params.len()));
         }
-        if let Some(i) = args.iter().zip(k.params).position(|(a, p)| !a.fits(p)) {
+        // nearly always every type is the same: one pass without branches, as this runs before every launch
+        let same = args.iter().zip(k.params).fold(true, |same, (a, p)| same & (a.kind == p.kind) & (a.pointer == p.pointer));
+        if let Some(i) = if same { None } else { args.iter().zip(k.params).position(|(a, p)| !a.fits(p)) } {
             return Err(format!("{}: argument {i} is {}, not what the kernel takes", k.name, args[i].name()));
         }
         if self.check {
