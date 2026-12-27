@@ -102,9 +102,9 @@ impl GpuGdn {
         let (n, channels, inner, vh) = (hp.n_embd, hp.gdn_channels(), hp.gdn_inner(), hp.gdn_v_heads);
         let hist = Ring::new(gpu, (hp.gdn_conv - 1) * channels)?;
         let s = Ring::new(gpu, vh * hp.gdn_head * hp.gdn_head)?;
-        let mut both = crate::hip::regroup_q8_0_mat(w.qkv_gate.data, hp.n_embd);
+        let mut both = crate::hip::regroup(&[&w.qkv_gate]);
         let qkv_bytes = both.len();
-        both.extend(crate::hip::regroup_q8_0_mat(w.beta_alpha.data, hp.n_embd));
+        both.extend(crate::hip::regroup(&[&w.beta_alpha]));
         let qkv_ba = gpu.upload(&both)?;
         Ok(GpuGdn {
             qkv_gate: qkv_ba.slice(0, qkv_bytes),
@@ -114,7 +114,7 @@ impl GpuGdn {
             a: gpu.upload(&w.a)?,
             conv_w: gpu.upload(&w.conv)?,
             norm: gpu.upload(&w.norm)?,
-            out_w: gpu.upload(&crate::hip::regroup_q8_0_mat(w.out.data, hp.gdn_inner()))?,
+            out_w: gpu.upload(&crate::hip::regroup(&[&w.out]))?,
             hist,
             s,
             xq: gpu.alloc(T_MAX * n)?,

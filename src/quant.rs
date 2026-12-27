@@ -47,24 +47,6 @@ pub fn f32_to_f16(f: f32) -> u16 {
 pub const Q8_BLOCK: usize = 32;
 pub const Q8_BLOCK_BYTES: usize = 34;
 
-/// A Q8_0 matrix as stored in the GGUF: `n_out` rows of `n_in` values, 32 values per block (f16 scale, 32 x i8).
-#[derive(Clone, Copy)]
-pub struct Q8Matrix<'a> {
-    pub data: &'a [u8],
-    pub n_in: usize,
-    pub n_out: usize,
-}
-
-impl<'a> Q8Matrix<'a> {
-    pub fn row_bytes(&self) -> usize {
-        self.n_in / Q8_BLOCK * Q8_BLOCK_BYTES
-    }
-
-    pub fn row(&self, r: usize) -> &'a [u8] {
-        &self.data[r * self.row_bytes()..(r + 1) * self.row_bytes()]
-    }
-}
-
 /// Activations quantized to Q8_0: one f32 scale (already rounded through f16) and 32 x i8 per block.
 pub struct Q8Vec {
     pub d: Vec<f32>,
@@ -84,17 +66,28 @@ pub fn quantize_q8_0(x: &[f32]) -> Q8Vec {
     out
 }
 
-/// y = W x, with x quantized to Q8_0 first.
-pub fn matvec_q8_0(w: &Q8Matrix, x: &[f32], y: &mut [f32]) {
+/// y = W x with x quantized to Q8_0 first. A Q8_0 matrix goes as in ggml's CPU path; a Q6_K one (the draft block's
+/// shared matrices in some files) in blocks of 32 as well, with a sum for each of its scales, as ggml's GPU path does.
+pub fn matvec_q8_0(w: &Matrix, x: &[f32], y: &mut [f32]) {
     assert!(x.len() == w.n_in && y.len() == w.n_out);
     let xq = quantize_q8_0(x);
     for (r, out) in y.iter_mut().enumerate() {
         let mut sum = 0f32;
-        for (b, block) in w.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().enumerate() {
-            let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-            let qx = &xq.q[b * Q8_BLOCK..(b + 1) * Q8_BLOCK];
-            let dot: i32 = block[2..].iter().zip(qx).map(|(a, b)| (*a as i8) as i32 * *b as i32).sum();
-            sum += d * xq.d[b] * dot as f32;
+        if w.fmt == Format::Q6K {
+            for (b, block) in w.k_blocks(r).enumerate() {
+                for (s, ints) in block.ints.as_chunks::<16>().0.iter().enumerate() {
+                    let at = b * K_BLOCK + s * 16;
+                    let dot: i32 = ints.iter().zip(&xq.q[at..]).map(|(a, b)| a * *b as i32).sum();
+                    sum += block.d * xq.d[at / Q8_BLOCK] * dot as f32;
+                }
+            }
+        } else {
+            assert!(w.fmt == Format::Q8_0, "matvec_q8_0: not for {:?}", w.fmt);
+            for (b, block) in w.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().enumerate() {
+                let qx = &xq.q[b * Q8_BLOCK..(b + 1) * Q8_BLOCK];
+                let dot: i32 = block[2..].iter().zip(qx).map(|(a, b)| (*a as i8) as i32 * *b as i32).sum();
+                sum += half(block, 0) * xq.d[b] * dot as f32;
+            }
         }
         *out = sum;
     }
@@ -158,20 +151,28 @@ pub struct Matrix<'a> {
     pub n_out: usize,
 }
 
-/// The 256 weights of a Q6_K block as integers: (6-bit value - 32) * its sub-block scale.
-fn q6k_block_ints(block: &[u8], out: &mut [i32; K_BLOCK]) {
-    let (ql, qh, sc) = (&block[..128], &block[128..192], &block[192..208]);
+/// The 256 values of a Q6_K block before their scales, from -32 to 31. The scales are the i8 at 192 to 207, for 16
+/// values each, times the f16 at 208.
+pub fn q6k_values(block: &[u8]) -> [i8; K_BLOCK] {
+    let (ql, qh) = (&block[..128], &block[128..192]);
+    let mut out = [0; K_BLOCK];
     for half in 0..2 {
         for l in 0..32 {
             let h = qh[half * 32 + l];
             for quarter in 0..4 {
                 let nib = ql[half * 64 + l + (quarter & 1) * 32];
                 let low = if quarter >= 2 { nib >> 4 } else { nib & 0xF };
-                let q = (low | (h >> (2 * quarter) & 3) << 4) as i32 - 32;
-                let pos = half * 128 + quarter * 32 + l;
-                out[pos] = q * (sc[pos / 16] as i8) as i32;
+                out[half * 128 + quarter * 32 + l] = (low | (h >> (2 * quarter) & 3) << 4) as i8 - 32;
             }
         }
+    }
+    out
+}
+
+/// The 256 weights of a Q6_K block as integers: value * its sub-block scale.
+fn q6k_block_ints(block: &[u8], out: &mut [i32; K_BLOCK]) {
+    for (pos, (o, q)) in out.iter_mut().zip(q6k_values(block)).enumerate() {
+        *o = q as i32 * (block[192 + pos / 16] as i8) as i32;
     }
 }
 
@@ -199,7 +200,8 @@ pub struct KBlock {
     pub mins: [i32; 8],
 }
 
-fn half(b: &[u8], at: usize) -> f32 {
+/// The f16 at byte `at`.
+pub fn half(b: &[u8], at: usize) -> f32 {
     f16_to_f32(u16::from_le_bytes([b[at], b[at + 1]]))
 }
 
@@ -361,14 +363,14 @@ mod tests {
             }
             exact.push(acc);
         }
-        let w = Q8Matrix { data: &data, n_in, n_out: 3 };
+        let w = Matrix { data: &data, fmt: Format::Q8_0, n_in, n_out: 3 };
         let mut y = [0f32; 3];
         matvec_q8_0(&w, &x, &mut y);
         for (a, b) in y.iter().zip(&exact) {
             assert!((a - b).abs() < 0.02 * b.abs().max(1.0), "{a} vs {b}");
         }
         let mut row = vec![0f32; n_in];
-        Matrix { data: &data, fmt: Format::Q8_0, n_in, n_out: 3 }.dequant_row(1, &mut row);
+        w.dequant_row(1, &mut row);
         assert_eq!(row[0], f16_to_f32(f32_to_f16(0.02)) * -96.0);
     }
 

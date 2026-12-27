@@ -284,9 +284,9 @@ impl<'a> GpuHc<'a> {
             let w = self.m.hc(prefix)?;
             let dev = DevHc {
                 norm: self.gpu.upload(&w.norm)?,
-                down: self.gpu.upload(&crate::hip::regroup_q8_0_mat(w.down.data, w.down.n_in))?,
+                down: self.gpu.upload(&crate::hip::regroup(&[&w.down]))?,
                 n_down: w.down.n_out,
-                up: self.gpu.upload(&crate::hip::regroup_q8_0_mat(w.up.data, w.up.n_in))?,
+                up: self.gpu.upload(&crate::hip::regroup(&[&w.up]))?,
             };
             self.hc.insert(prefix.to_string(), dev);
         }
@@ -439,7 +439,7 @@ impl<'a> GpuHc<'a> {
             let (eh_proj, enorm, hnorm) = self.m.mtp_input()?;
             let g = &self.gpu;
             self.mtp = Some(DevMtp {
-                eh_proj: g.upload(&crate::hip::regroup_q8_0_mat(eh_proj.data, 2 * hp.n_embd))?,
+                eh_proj: g.upload(&crate::hip::regroup(&[&eh_proj]))?,
                 enorm: g.upload(&enorm.repeat(hp.hc))?,
                 hnorm: g.upload(&hnorm)?,
                 e: g.alloc(T_MAX * wide)?,

@@ -1,7 +1,7 @@
 //! The model's weights as typed views of the GGUF, and its hyperparameters.
 
 use crate::gguf::{Gguf, Value};
-use crate::quant::{Format, Matrix, Q8Matrix};
+use crate::quant::{Format, Matrix};
 
 pub struct Hparams {
     pub n_layer: usize,
@@ -75,9 +75,9 @@ pub struct FfnWeights<'a> {
     pub gate_exps: &'a [u8],
     pub up_exps: &'a [u8],
     pub down_exps: &'a [u8],
-    pub gate_sh: Q8Matrix<'a>,
-    pub up_sh: Q8Matrix<'a>,
-    pub down_sh: Q8Matrix<'a>,
+    pub gate_sh: Matrix<'a>,
+    pub up_sh: Matrix<'a>,
+    pub down_sh: Matrix<'a>,
     /// [n_embd], its product with the input is the shared expert's gate before the sigmoid
     pub gate_inp_sh: Vec<f32>,
 }
@@ -106,12 +106,12 @@ pub struct EngramWeights<'a> {
 /// The weights of one sparse attention layer.
 pub struct AttnWeights<'a> {
     /// [n_embd -> n_head * 2 * head_dim]: per head the query, then its output gate
-    pub q: Q8Matrix<'a>,
+    pub q: Matrix<'a>,
     /// [n_embd -> n_head_kv * head_dim]
-    pub k: Q8Matrix<'a>,
-    pub v: Q8Matrix<'a>,
+    pub k: Matrix<'a>,
+    pub v: Matrix<'a>,
     /// [n_head * head_dim -> n_embd]
-    pub out: Q8Matrix<'a>,
+    pub out: Matrix<'a>,
     pub q_norm: Vec<f32>,
     pub k_norm: Vec<f32>,
     /// indexer, stored as BF16: [n_embd -> idx_dim] and [n_embd -> idx_heads * idx_dim], rows one after the other
@@ -124,15 +124,15 @@ pub struct AttnWeights<'a> {
 /// The weights of one delta-net layer.
 pub struct GdnWeights<'a> {
     /// input -> q, k, v (gdn_channels rows), then the output gate z (gdn_inner rows)
-    pub qkv_gate: Q8Matrix<'a>,
+    pub qkv_gate: Matrix<'a>,
     /// input -> beta (v_heads rows), then alpha (v_heads rows)
-    pub beta_alpha: Q8Matrix<'a>,
+    pub beta_alpha: Matrix<'a>,
     pub dt_bias: Vec<f32>,
     pub a: Vec<f32>,
     /// [gdn_conv taps] per channel
     pub conv: Vec<f32>,
     pub norm: Vec<f32>,
-    pub out: Q8Matrix<'a>,
+    pub out: Matrix<'a>,
 }
 
 /// The weights of one hyper-connection mixer. The output head's mixer has no injection rows.
@@ -140,8 +140,8 @@ pub struct HcWeights<'a> {
     /// [n_embd * hc], the converter folded it to (1 + w)
     pub norm: Vec<f32>,
     /// rows 0..hc_rank go to the gate, the last hc rows (if present) are the scatter weights
-    pub down: Q8Matrix<'a>,
-    pub up: Q8Matrix<'a>,
+    pub down: Matrix<'a>,
+    pub up: Matrix<'a>,
 }
 
 pub struct Model<'a> {
@@ -247,17 +247,18 @@ impl<'a> Model<'a> {
         Ok(Model { g, hp })
     }
 
-    /// A Q8_0 matrix, left in the file's mapping. Fails if the tensor has another type or shape.
-    pub fn q8(&self, name: &str, n_in: usize, n_out: usize) -> Result<Q8Matrix<'a>, String> {
-        let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
-        if t.type_name() != "Q8_0" || t.dims != [n_in as u64, n_out as u64] {
-            return Err(format!("{name}: expected Q8_0 [{n_in}, {n_out}], found {} {:?}", t.type_name(), t.dims));
-        }
-        Ok(Q8Matrix { data: self.g.data(t), n_in, n_out })
+    /// A Q8_0 matrix, left in the file's mapping.
+    pub fn q8(&self, name: &str, n_in: usize, n_out: usize) -> Result<Matrix<'a>, String> {
+        self.matrix(name, n_in, n_out, &[Format::Q8_0])
     }
 
-    /// A table whose rows are looked up, left in the file's mapping. Fails if the format is not one of `allowed`.
-    fn table(&self, name: &str, n_in: usize, n_out: usize, allowed: &[Format]) -> Result<Matrix<'a>, String> {
+    /// A matrix that multiplies Q8_0 activations; the draft block has them in Q6_K in some files.
+    fn shared(&self, name: &str, n_in: usize, n_out: usize) -> Result<Matrix<'a>, String> {
+        self.matrix(name, n_in, n_out, &[Format::Q8_0, Format::Q6K])
+    }
+
+    /// A matrix or a table whose rows are looked up, left in the file's mapping. Fails if the format is not one of `allowed`.
+    fn matrix(&self, name: &str, n_in: usize, n_out: usize, allowed: &[Format]) -> Result<Matrix<'a>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
         match Format::of(t.type_name()).filter(|f| allowed.contains(f)) {
             Some(fmt) if t.dims == [n_in as u64, n_out as u64] => Ok(Matrix { data: self.g.data(t), fmt, n_in, n_out }),
@@ -302,7 +303,7 @@ impl<'a> Model<'a> {
             return Err(format!("per_layer_token_embd.weight: {:?} does not hold {rows} rows of {}", t.dims, hp.ple_dim));
         }
         Ok(EngramWeights {
-            table: self.table("per_layer_token_embd.weight", hp.ple_dim, t.dims[1] as usize, &[Format::Q8_0, Format::Q5_1])?,
+            table: self.matrix("per_layer_token_embd.weight", hp.ple_dim, t.dims[1] as usize, &[Format::Q8_0, Format::Q5_1])?,
             key: self.bf16s(&name("ple_key.weight"), n * wide)?,
             value: self.bf16s(&name("ple_value.weight"), n * n)?,
             norm_key: self.f32s(&name("ple_norm_key.weight"), wide)?,
@@ -317,10 +318,10 @@ impl<'a> Model<'a> {
         let name = |n: &str| format!("blk.{il}.{n}");
         let (n, d) = (hp.n_embd, hp.head_dim);
         Ok(AttnWeights {
-            q: self.q8(&name("attn_q.weight"), n, hp.n_head * 2 * d)?,
-            k: self.q8(&name("attn_k.weight"), n, hp.n_head_kv * d)?,
-            v: self.q8(&name("attn_v.weight"), n, hp.n_head_kv * d)?,
-            out: self.q8(&name("attn_output.weight"), hp.n_head * d, n)?,
+            q: self.shared(&name("attn_q.weight"), n, hp.n_head * 2 * d)?,
+            k: self.shared(&name("attn_k.weight"), n, hp.n_head_kv * d)?,
+            v: self.shared(&name("attn_v.weight"), n, hp.n_head_kv * d)?,
+            out: self.shared(&name("attn_output.weight"), hp.n_head * d, n)?,
             q_norm: self.f32s(&name("attn_q_norm.weight"), d)?,
             k_norm: self.f32s(&name("attn_k_norm.weight"), d)?,
             idx_k: self.bf16s(&name("indexer.k_proj.weight"), n * hp.idx_dim)?,
@@ -336,11 +337,11 @@ impl<'a> Model<'a> {
         let wide = hp.n_embd * hp.hc;
         // a head's mixer writes nothing back to the streams, so it has no scatter rows
         let down = if prefix == "output_hc" || prefix.ends_with("nextn.hc_head") {
-            self.q8(&format!("{prefix}_down.weight"), wide, hp.hc_rank)?
+            self.shared(&format!("{prefix}_down.weight"), wide, hp.hc_rank)?
         } else {
-            self.q8(&format!("{prefix}_down_inject.weight"), wide, hp.hc_rank + hp.hc)?
+            self.shared(&format!("{prefix}_down_inject.weight"), wide, hp.hc_rank + hp.hc)?
         };
-        Ok(HcWeights { norm: self.f32s(&format!("{prefix}_norm.weight"), wide)?, down, up: self.q8(&format!("{prefix}_up.weight"), hp.hc_rank, wide)? })
+        Ok(HcWeights { norm: self.f32s(&format!("{prefix}_norm.weight"), wide)?, down, up: self.shared(&format!("{prefix}_up.weight"), hp.hc_rank, wide)? })
     }
 
     pub fn gdn(&self, il: usize) -> Result<GdnWeights<'a>, String> {
@@ -402,25 +403,25 @@ impl<'a> Model<'a> {
             gate_exps,
             up_exps,
             down_exps,
-            gate_sh: self.q8(&name("ffn_gate_shexp.weight"), hp.n_embd, hp.n_ff)?,
-            up_sh: self.q8(&name("ffn_up_shexp.weight"), hp.n_embd, hp.n_ff)?,
-            down_sh: self.q8(&name("ffn_down_shexp.weight"), hp.n_ff, hp.n_embd)?,
+            gate_sh: self.shared(&name("ffn_gate_shexp.weight"), hp.n_embd, hp.n_ff)?,
+            up_sh: self.shared(&name("ffn_up_shexp.weight"), hp.n_embd, hp.n_ff)?,
+            down_sh: self.shared(&name("ffn_down_shexp.weight"), hp.n_ff, hp.n_embd)?,
             gate_inp_sh: self.f32s(&name("ffn_gate_inp_shexp.weight"), hp.n_embd)?,
         })
     }
 
     /// The weights of the draft block's input: eh_proj [2 n_embd -> n_embd], enorm [n_embd], hnorm [hc n_embd].
-    pub fn mtp_input(&self) -> Result<(Q8Matrix<'a>, Vec<f32>, Vec<f32>), String> {
+    pub fn mtp_input(&self) -> Result<(Matrix<'a>, Vec<f32>, Vec<f32>), String> {
         let hp = &self.hp;
         let name = |n: &str| format!("blk.{}.nextn.{n}.weight", hp.n_layer);
-        Ok((self.q8(&name("eh_proj"), 2 * hp.n_embd, hp.n_embd)?, self.f32s(&name("enorm"), hp.n_embd)?, self.f32s(&name("hnorm"), hp.hc * hp.n_embd)?))
+        Ok((self.shared(&name("eh_proj"), 2 * hp.n_embd, hp.n_embd)?, self.f32s(&name("enorm"), hp.n_embd)?, self.f32s(&name("hnorm"), hp.hc * hp.n_embd)?))
     }
 
     pub fn tok_embd(&self) -> Result<Matrix<'a>, String> {
-        self.table("token_embd.weight", self.hp.n_embd, self.hp.n_vocab, &[Format::Q8_0, Format::Q6K])
+        self.matrix("token_embd.weight", self.hp.n_embd, self.hp.n_vocab, &[Format::Q8_0, Format::Q6K])
     }
 
-    pub fn output(&self) -> Result<Q8Matrix<'a>, String> {
+    pub fn output(&self) -> Result<Matrix<'a>, String> {
         self.q8("output.weight", self.hp.n_embd, self.hp.n_vocab)
     }
 }

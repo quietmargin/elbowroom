@@ -13,7 +13,7 @@
 //! With ELBOW_CHECK set those marked (*) are checked before every launch, which is slow.
 #![allow(unsafe_code)]
 
-use crate::quant::Format;
+use crate::quant::{f32_to_f16, half, matvec_q8_0, q6k_values, quantize_q8_0, Format, Matrix, K_BLOCK};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 
@@ -262,8 +262,8 @@ pub struct Gpu {
     q6_old: bool,
     fl: std::cell::RefCell<Option<Fl>>,
     fl_slow: bool,
-    /// the kernels of `mvg_q8_0`, made at its first call
-    mvg: std::cell::RefCell<Option<Mvg>>,
+    /// the kernels of `mvg_q8_0` for weights from Q8_0 and from Q6_K, made at the first call
+    mvg: [std::cell::RefCell<Option<Mvg>>; 2],
     /// ELBOW_NO_OVERLAP is set: a step's expert products wait for the copies, see `overlap`
     overlap_off: bool,
     /// the launches do not wait for the ones before them, see `unordered`
@@ -280,39 +280,60 @@ struct Mvg {
     parts: Kernel,
 }
 
-/// Bytes of a record of regrouped Q8_0 weights (16 rows of one block), and the blocks of a segment of a sum.
+/// Bytes of a record of regrouped weights (16 rows of one block of 32) from Q8_0 and from Q6_K, and the blocks of a
+/// segment of a sum.
 const Q8G_REC: usize = 544;
+const Q6G_REC: usize = 640;
 const Q8G_SEG: usize = 8;
 
-/// Q8_0 rows of `n_in` values each in the form elb_mvg*_q8_0 reads: per group of 16 rows and block of 32 values
-/// the 16 scales, then the 16 rows' values. Rows past the last are zero.
-pub fn regroup_q8_0(rows: &[&[u8]], n_in: usize) -> Vec<u8> {
-    let n_blk = n_in / 32;
-    let mut out = vec![0u8; rows.len().div_ceil(16) * n_blk * Q8G_REC];
+/// The rows of matrices in one format (Q8_0 or Q6_K), one matrix after the other, in the form elb_mvg*_q8_0 and
+/// elb_mvg*_q6_k read: per group of 16 rows and block of 32 values the 16 scales, for Q6_K those of the first 16
+/// values and then those of the others, then the 16 rows' values. Rows past the last are zero.
+pub fn regroup(mats: &[&Matrix]) -> Vec<u8> {
+    let (fmt, n_in) = (mats[0].fmt, mats[0].n_in);
+    assert!(mats.iter().all(|m| m.fmt == fmt && m.n_in == n_in), "regroup: matrices of two kinds");
+    regroup_rows(&mats.iter().flat_map(|m| (0..m.n_out).map(|r| m.row(r))).collect::<Vec<_>>(), fmt, n_in)
+}
+
+/// `regroup` of a gate and an up matrix for `mvg_glu_q8_0`: 4 gate rows, then the 4 up rows of the same indices, and
+/// so on.
+pub fn regroup_glu(gate: &Matrix, up: &Matrix) -> Vec<u8> {
+    assert!((gate.fmt, gate.n_in, gate.n_out) == (up.fmt, up.n_in, up.n_out) && gate.n_out.is_multiple_of(4), "regroup_glu: the matrices do not pair");
+    let rows: Vec<&[u8]> = (0..gate.n_out).step_by(4).flat_map(|r| [gate, up].into_iter().flat_map(move |m| (r..r + 4).map(|r| m.row(r)))).collect();
+    regroup_rows(&rows, gate.fmt, gate.n_in)
+}
+
+/// Bytes of a record in `len` bytes of regrouped weights with `blocks` records, which tells the two forms apart.
+fn regrouped(len: usize, blocks: usize) -> Result<usize, String> {
+    [Q8G_REC, Q6G_REC].into_iter().find(|rec| len == blocks * rec).ok_or_else(|| "regrouped weights: size mismatch".into())
+}
+
+fn regroup_rows(rows: &[&[u8]], fmt: Format, n_in: usize) -> Vec<u8> {
+    let (n_blk, rec) = (n_in / 32, if fmt == Format::Q6K { Q6G_REC } else { Q8G_REC });
+    assert!(n_in.is_multiple_of(fmt.block()) && matches!(fmt, Format::Q8_0 | Format::Q6K), "regroup: not for these rows");
+    let mut out = vec![0u8; rows.len().div_ceil(16) * n_blk * rec];
     for (r, row) in rows.iter().enumerate() {
-        assert!(n_in.is_multiple_of(32) && row.len() == n_blk * 34, "regroup_q8_0: not a Q8_0 row of this length");
-        for (b, blk) in row.as_chunks::<34>().0.iter().enumerate() {
-            let rec = &mut out[(r / 16 * n_blk + b) * Q8G_REC..][..Q8G_REC];
-            rec[r % 16 * 2..][..2].copy_from_slice(&blk[..2]);
-            rec[32 + r % 16 * 32..][..32].copy_from_slice(&blk[2..]);
+        let (first, r) = (r / 16 * n_blk * rec, r % 16);
+        if fmt == Format::Q6K {
+            for (k, blk) in row.chunks_exact(fmt.bytes(K_BLOCK)).enumerate() {
+                for (b, q) in q6k_values(blk).as_chunks::<32>().0.iter().enumerate() {
+                    let to = &mut out[first + (k * 8 + b) * rec..][..rec];
+                    for s in 0..2 {
+                        let scale = half(blk, 208) * (blk[192 + 2 * b + s] as i8) as f32;
+                        to[s * 64 + r * 4..][..4].copy_from_slice(&scale.to_le_bytes());
+                    }
+                    to[128 + r * 32..][..32].iter_mut().zip(q).for_each(|(o, q)| *o = *q as u8);
+                }
+            }
+        } else {
+            for (b, blk) in row.as_chunks::<34>().0.iter().enumerate() {
+                let to = &mut out[first + b * rec..][..rec];
+                to[r * 2..][..2].copy_from_slice(&blk[..2]);
+                to[32 + r * 32..][..32].copy_from_slice(&blk[2..]);
+            }
         }
     }
     out
-}
-
-/// `regroup_q8_0` of a whole matrix, row after row.
-pub fn regroup_q8_0_mat(w: &[u8], n_in: usize) -> Vec<u8> {
-    regroup_q8_0(&w.chunks_exact(n_in / 32 * 34).collect::<Vec<_>>(), n_in)
-}
-
-/// `regroup_q8_0` of a gate and an up matrix for `mvg_glu_q8_0`: 4 gate rows, then the 4 up rows of the same
-/// indices, and so on.
-pub fn regroup_q8_0_glu(gate: &[u8], up: &[u8], n_in: usize) -> Vec<u8> {
-    let row = n_in / 32 * 34;
-    let (g, u): (Vec<_>, Vec<_>) = (gate.chunks_exact(row).collect(), up.chunks_exact(row).collect());
-    assert!(g.len() == u.len() && g.len() % 4 == 0, "regroup_q8_0_glu: the matrices do not pair");
-    let rows: Vec<&[u8]> = g.chunks(4).zip(u.chunks(4)).flat_map(|(a, b)| a.iter().chain(b).copied()).collect();
-    regroup_q8_0(&rows, n_in)
 }
 
 /// The kernels and scratch memory of the Q8_0 product with the matrix instruction.
@@ -1157,7 +1178,7 @@ impl Gpu {
     }
 
     /// y[t][r] = scale * (W[r, :] . x[t]) for `n_tok` tokens, rows below `silu_rows` with SiLU after the scale. `w`
-    /// is from `regroup_q8_0` and has `n_out` rows; x is as `quant_q8_0` writes it. The same bits for any number
+    /// is from `regroup` and has `n_out` rows; x is as `quant_q8_0` writes it. The same bits for any number
     /// of tokens.
     pub fn mvg_q8_0(
         &self,
@@ -1191,8 +1212,10 @@ impl Gpu {
         x_stride: usize,
     ) -> Result<(), String> {
         need((2..=3).contains(&parts.len()), "mvg_q8_0_parts: two or three matrices")?;
-        let rec = |rows: usize| rows.div_ceil(16) * (n_in / 32) * Q8G_REC;
-        let merged = n_tok <= 16 && !self.merge_off && parts[..parts.len() - 1].iter().all(|p| p.1 % 16 == 0) && self.mvg.borrow().is_some();
+        let blocks = |rows: usize| rows.div_ceil(16) * (n_in / 32);
+        let bytes = regrouped(w.len, parts.iter().map(|p| blocks(p.1)).sum())?;
+        let rec = |rows: usize| blocks(rows) * bytes;
+        let merged = n_tok <= 16 && !self.merge_off && parts[..parts.len() - 1].iter().all(|p| p.1 % 16 == 0);
         if !merged {
             let mut at = 0;
             for &(y, rows, stride) in parts {
@@ -1210,8 +1233,8 @@ impl Gpu {
         let (r1, r2) = (parts[0].1, if parts.len() == 3 { parts[0].1 + parts[1].1 } else { n_out });
         // with two matrices no row is past r2: there is no third output
         let (y2, stride2) = parts.get(2).map_or((NULL, 0), |p| (p.0.arg(), p.2));
-        let held = self.mvg.borrow();
-        let k = &held.as_ref().expect("`merged` says it is there").parts;
+        let held = self.mvg_held(bytes)?;
+        let k = &held.as_ref().expect("`mvg_held` fills it").parts;
         let a = args![
             w.arg(),
             xq.arg(),
@@ -1229,11 +1252,11 @@ impl Gpu {
             parts[1].2 as i32,
             stride2 as i32
         ];
-        // SAFETY: the parameters of elb_mvgsp_q8_0 in order, sizes checked above.
+        // SAFETY: the parameters of elb_mvgsp_q8_0 and elb_mvgsp_q6_k in order, sizes checked above.
         unsafe { self.launch(k, n_out.div_ceil(16) as u32, (n_in / Q8G_SEG) as u32, &a) }
     }
 
-    /// out[t] = silu(Wg . x[t]) * (Wu . x[t]) for `n_tok` tokens: [n_tok][n_ff]. `w` is from `regroup_q8_0_glu`.
+    /// out[t] = silu(Wg . x[t]) * (Wu . x[t]) for `n_tok` tokens: [n_tok][n_ff]. `w` is from `regroup_glu`.
     pub fn mvg_glu_q8_0(
         &self,
         w: &DevBuf<u8>,
@@ -1247,6 +1270,24 @@ impl Gpu {
     ) -> Result<(), String> {
         need(n_ff.is_multiple_of(8) && out.len >= n_tok * n_ff, "mvg_glu_q8_0: output too small")?;
         self.mvg_launch(true, w, n_in, 2 * n_ff, xq, xd, out, 1.0, 0, n_tok, x_stride, n_ff)
+    }
+
+    /// The kernels for records of `bytes`, see `regrouped`.
+    fn mvg_held(&self, bytes: usize) -> Result<std::cell::RefMut<'_, Option<Mvg>>, String> {
+        let q6 = bytes == Q6G_REC;
+        let mut held = self.mvg[q6 as usize].borrow_mut();
+        if held.is_none() {
+            let fmt = if q6 { "q6_k" } else { "q8_0" };
+            let three = |tag: &str| -> Result<[Kernel; 3], String> {
+                Ok([
+                    self.kernel(&format!("elb_mvg1{tag}_{fmt}"))?,
+                    self.kernel(&format!("elb_mvg2{tag}_{fmt}"))?,
+                    self.kernel(&format!("elb_mvgs{tag}_{fmt}"))?,
+                ])
+            };
+            *held = Some(Mvg { plain: three("")?, glu: three("_glu")?, parts: self.kernel(&format!("elb_mvgsp_{fmt}"))? });
+        }
+        Ok(held)
     }
 
     fn mvg_launch(
@@ -1265,29 +1306,24 @@ impl Gpu {
         y_stride: usize,
     ) -> Result<(), String> {
         let (n_blk, n_rg) = (n_in / 32, n_out.div_ceil(16));
-        need(n_in.is_multiple_of(32 * Q8G_SEG) && n_in <= 1024 * Q8G_SEG && w.len == n_rg * n_blk * Q8G_REC, "mvg_q8_0: weight size mismatch")?;
+        need(n_in.is_multiple_of(32 * Q8G_SEG) && n_in <= 1024 * Q8G_SEG, "mvg_q8_0: bad row length")?;
+        let bytes = regrouped(w.len, n_rg * n_blk)?;
         need(n_tok >= 1 && x_stride.is_multiple_of(32) && x_stride >= n_in, "mvg_q8_0: bad stride")?;
         let last = n_tok - 1;
         need(xq.len >= last * x_stride + n_in && xd.len >= (last * x_stride + n_in) / 32, "mvg_q8_0: vector size mismatch")?;
-        let mut held = self.mvg.borrow_mut();
-        if held.is_none() {
-            let three = |tag: &str| -> Result<[Kernel; 3], String> {
-                Ok([self.kernel(&format!("elb_mvg1{tag}_q8_0"))?, self.kernel(&format!("elb_mvg2{tag}_q8_0"))?, self.kernel(&format!("elb_mvgs{tag}_q8_0"))?])
-            };
-            *held = Some(Mvg { plain: three("")?, glu: three("_glu")?, parts: self.kernel("elb_mvgsp_q8_0")? });
-        }
-        let k = held.as_ref().unwrap();
+        let held = self.mvg_held(bytes)?;
+        let k = held.as_ref().expect("`mvg_held` fills it");
         let k = if glu { &k.glu } else { &k.plain };
         let (ni, no, silu, nt, xs, ys) = (n_in as i32, n_out as i32, silu_rows as i32, n_tok as i32, x_stride as i32, y_stride as i32);
         let a = args![w.arg(), xq.arg(), xd.arg(), y.arg(), ni, no, scale, silu, nt, xs, ys];
         if n_tok <= 16 {
-            // SAFETY: the parameters of elb_mvgs*_q8_0 in order, sizes checked above.
+            // SAFETY: the parameters of elb_mvgs*_q8_0 and elb_mvgs*_q6_k in order, sizes checked above.
             return unsafe { self.launch(&k[2], n_rg as u32, (n_in / Q8G_SEG) as u32, &a) };
         }
         // two groups of tokens a wave where that leaves the device 32 blocks (timed on gfx1201)
         let (groups, row_blocks) = (n_tok.div_ceil(16), n_rg.div_ceil(32));
         let ng = if groups.div_ceil(2) * row_blocks >= 32 { 2 } else { 1 };
-        // SAFETY: the parameters of elb_mvg1*_q8_0 or elb_mvg2*_q8_0 in order, sizes checked above.
+        // SAFETY: the parameters of elb_mvg1* and elb_mvg2* for both formats in order, sizes checked above.
         unsafe { self.launch(&k[ng - 1], (groups.div_ceil(ng) * row_blocks) as u32, 1024, &a) }
     }
 
@@ -3315,7 +3351,67 @@ pub fn selftest() -> Result<String, String> {
             return Err(format!("selftest: y[{i}] = {yv}, expected {}", 2.5 * *xv));
         }
     }
-    Ok(format!("selftest ok: {n} values through elb_selftest_scale"))
+    let worst = selftest_shared(&gpu)?;
+    Ok(format!("selftest ok: {n} values through elb_selftest_scale; shared products of made-up weights within {worst:.1e} of the host's"))
+}
+
+/// The products with regrouped Q8_0 and Q6_K weights, made up: every form gives the same bits, and they are the
+/// host's values but for the order of sums. Returns the largest relative RMS error.
+fn selftest_shared(gpu: &Gpu) -> Result<f64, String> {
+    const N_IN: usize = 2048;
+    const TOKENS: usize = 40;
+    let mut seed = 1u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as u8
+    };
+    let x: Vec<f32> = (0..TOKENS * N_IN).map(|_| (next() as f32 - 127.5) / 50.0).collect();
+    let quantized = quantize_q8_0(&x);
+    let (xq, xd) = (gpu.upload(&quantized.q)?, gpu.upload(&quantized.d)?);
+    let mut worst = 0f64;
+    for fmt in [Format::Q8_0, Format::Q6K] {
+        // a: 64 rows, b: 32 rows; as a pair for the gated form a gives its first 32
+        let block = fmt.bytes(fmt.block());
+        let mut data: Vec<u8> = (0..96 * fmt.bytes(N_IN)).map(|_| next()).collect();
+        for blk in data.chunks_exact_mut(block) {
+            let scale = f32_to_f16((next() as f32 - 100.0) / 60_000.0).to_le_bytes();
+            blk[if fmt == Format::Q6K { 208 } else { 0 }..][..2].copy_from_slice(&scale);
+        }
+        let mat = |first: usize, n_out: usize| Matrix { data: &data[first * fmt.bytes(N_IN)..][..n_out * fmt.bytes(N_IN)], fmt, n_in: N_IN, n_out };
+        let host = |m: &Matrix| -> Vec<f32> {
+            let mut y = vec![0f32; TOKENS * m.n_out];
+            x.as_chunks::<N_IN>().0.iter().zip(y.chunks_exact_mut(m.n_out)).for_each(|(x, y)| matvec_q8_0(m, x, y));
+            y
+        };
+        let (a, b, gate) = (mat(0, 64), mat(64, 32), mat(0, 32));
+        let (want_a, want_b, want_gate) = (host(&a), host(&b), host(&gate));
+        let want_glu: Vec<f32> = want_gate.iter().zip(&want_b).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
+        let (dw, dg) = (gpu.upload(&regroup(&[&a, &b]))?, gpu.upload(&regroup_glu(&gate, &b))?);
+        let only_a = dw.slice(0, dw.len / 3 * 2);
+        for t in [TOKENS, 3] {
+            let (ya, ya2, yb, yg) = (gpu.alloc::<f32>(t * 64)?, gpu.alloc::<f32>(t * 64)?, gpu.alloc::<f32>(t * 32)?, gpu.alloc::<f32>(t * 32)?);
+            gpu.mvg_q8_0(&only_a, N_IN, 64, &xq, &xd, &ya, 1.0, 0, t, N_IN, 64)?;
+            gpu.mvg_q8_0_parts(&dw, N_IN, &xq, &xd, &[(&ya2, 64, 64), (&yb, 32, 32)], t, N_IN)?;
+            gpu.mvg_glu_q8_0(&dg, N_IN, 32, &xq, &xd, &yg, t, N_IN)?;
+            gpu.sync()?;
+            let (ya, ya2, yb, yg) = (gpu.download(&ya)?, gpu.download(&ya2)?, gpu.download(&yb)?, gpu.download(&yg)?);
+            need(ya == ya2, "selftest: the shared products of two launches differ")?;
+            if t == TOKENS {
+                // the few tokens again, which take another kernel
+                let few = gpu.alloc::<f32>(3 * 64)?;
+                gpu.mvg_q8_0(&only_a, N_IN, 64, &xq, &xd, &few, 1.0, 0, 3, N_IN, 64)?;
+                gpu.sync()?;
+                need(gpu.download(&few)? == ya[..3 * 64], "selftest: the shared products of 3 and of 40 tokens differ")?;
+            }
+            for (got, want) in [(&ya, &want_a), (&yb, &want_b), (&yg, &want_glu)] {
+                let sum = |f: &dyn Fn(f64, f64) -> f64| got.iter().zip(want.iter()).map(|(g, w)| f(*g as f64, *w as f64)).sum::<f64>();
+                let error = (sum(&|g, w| (g - w).powi(2)) / sum(&|_, w| w * w)).sqrt();
+                worst = worst.max(error);
+                need(error < 1e-5, &format!("selftest: shared products in {fmt:?}, {t} tokens: relative error {error:.1e}"))?;
+            }
+        }
+    }
+    Ok(worst)
 }
 
 /// The vision encoder's kernels.

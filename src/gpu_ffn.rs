@@ -152,7 +152,7 @@ impl FfnWide {
 pub struct GpuFfn<'a> {
     w: FfnWeights<'a>,
     router: DevBuf<f32>,
-    /// the shared expert's gate and up, as `regroup_q8_0_glu` makes them
+    /// the shared expert's gate and up, as `regroup_glu` makes them
     gate_up_sh: DevBuf<u8>,
     down_sh: DevBuf<u8>,
     gate_inp_sh: DevBuf<f32>,
@@ -217,8 +217,8 @@ impl<'a> GpuFfn<'a> {
             gate_bytes,
             down_bytes,
             router: gpu.upload(&w.router)?,
-            gate_up_sh: gpu.upload(&crate::hip::regroup_q8_0_glu(w.gate_sh.data, w.up_sh.data, w.gate_sh.n_in))?,
-            down_sh: gpu.upload(&crate::hip::regroup_q8_0_mat(w.down_sh.data, w.down_sh.n_in))?,
+            gate_up_sh: gpu.upload(&crate::hip::regroup_glu(&w.gate_sh, &w.up_sh))?,
+            down_sh: gpu.upload(&crate::hip::regroup(&[&w.down_sh]))?,
             gate_inp_sh: gpu.upload(&w.gate_inp_sh)?,
             il,
             bank,

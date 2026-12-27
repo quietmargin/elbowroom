@@ -6,7 +6,7 @@
 
 use crate::engram;
 use crate::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Hparams, Model};
-use crate::quant::{f16_to_f32, f32_to_f16, Matrix, Q8Matrix, K_BLOCK, Q8_BLOCK, Q8_BLOCK_BYTES};
+use crate::quant::{f16_to_f32, f32_to_f16, Format, Matrix, K_BLOCK, Q8_BLOCK, Q8_BLOCK_BYTES};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Rounding {
@@ -106,8 +106,8 @@ impl Math {
         }
     }
 
-    fn mv_q8(&self, w: &Q8Matrix, x: &[f64]) -> Vec<f64> {
-        assert!(x.len() == w.n_in);
+    fn mv_q8(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
+        assert!(x.len() == w.n_in && w.fmt == Format::Q8_0);
         let x = self.act(x, Q8_BLOCK);
         par(w.n_out, |r| {
             let mut sum = 0f64;

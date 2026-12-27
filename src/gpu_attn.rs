@@ -179,8 +179,8 @@ pub struct AttnRun {
 
 impl GpuAttn {
     /// The regrouped rows of the query (with its gate), key and value matrices in `qkv_w`.
-    fn qkv_parts(&self, n: usize, q_rows: usize, kv_rows: usize) -> (DevBuf<u8>, DevBuf<u8>, DevBuf<u8>) {
-        let per_row = n / 32 * 34;
+    fn qkv_parts(&self, q_rows: usize, kv_rows: usize) -> (DevBuf<u8>, DevBuf<u8>, DevBuf<u8>) {
+        let per_row = self.qkv_w.len() / (q_rows + 2 * kv_rows);
         (
             self.qkv_w.slice(0, q_rows * per_row),
             self.qkv_w.slice(q_rows * per_row, kv_rows * per_row),
@@ -198,8 +198,8 @@ impl GpuAttn {
         let (n, d, nh, nkv, di) = (hp.n_embd, hp.head_dim, hp.n_head, hp.n_head_kv, hp.idx_dim);
         let max_cells = max_cap.max(cap).min(hp.idx_top_k + ratio).max(1);
         Ok(GpuAttn {
-            qkv_w: gpu.upload(&crate::hip::regroup_q8_0_mat(&[w.q.data, w.k.data, w.v.data].concat(), hp.n_embd))?,
-            out_w: gpu.upload(&crate::hip::regroup_q8_0_mat(w.out.data, hp.n_head * hp.head_dim))?,
+            qkv_w: gpu.upload(&crate::hip::regroup(&[&w.q, &w.k, &w.v]))?,
+            out_w: gpu.upload(&crate::hip::regroup(&[&w.out]))?,
             q_norm: gpu.upload(&w.q_norm)?,
             k_norm: gpu.upload(&w.k_norm)?,
             idx_k_w: gpu.upload(&bf16(&w.idx_k))?,
@@ -468,7 +468,7 @@ impl GpuAttn {
         let rope_step = hp.rope_base.powf(-2.0 / hp.rope_dims as f32);
         let (xq, xd) = (pre.q0.slice(0, t * n), pre.d0.slice(0, t * n / 32));
         let (qw, kw) = (nh * d, nkv * d);
-        let (w_q, w_k, w_v) = self.qkv_parts(n, 2 * qw, kw);
+        let (w_q, w_k, w_v) = self.qkv_parts(2 * qw, kw);
         let (pos0, ratio, keep) = (self.n, self.ratio, hp.idx_top_k / self.ratio);
         let at = self.pos_at(pos0, t)?;
 
