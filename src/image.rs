@@ -287,4 +287,62 @@ mod tests {
         let v = prep().normalize(&Rgb { w: 1, h: 1, px: vec![0, 255, 51] });
         assert_eq!(v, [-1.0, 1.0, (51.0f32 / 255.0 - 0.5) / 0.5]);
     }
+
+    const PNG: &[u8] = include_bytes!("../tests/images/rectangle.png");
+    const JPEG: &[u8] = include_bytes!("../tests/images/blocks.jpg");
+
+    #[test]
+    fn reads_a_png_file() {
+        let img = decode(PNG).unwrap();
+        assert_eq!((img.w, img.h, img.px.len()), (640, 448, 640 * 448 * 3));
+        let at = |x: usize, y: usize| &img.px[(y * 640 + x) * 3..][..3];
+        assert_eq!((at(0, 0), at(639, 0), at(0, 447)), (&[0, 0, 200][..], &[254, 0, 200][..], &[0, 254, 200][..]));
+        assert_eq!((at(200, 120), at(399, 299), at(400, 299)), (&[220, 30, 30][..], &[220, 30, 30][..], &[159, 170, 200][..]));
+    }
+
+    /// Six flat blocks of 8 x 8, made with only the first value of each; the colours turn a little on the way.
+    #[test]
+    fn reads_a_jpeg_file() {
+        let img = decode(JPEG).unwrap();
+        assert_eq!((img.w, img.h, img.px.len()), (24, 16, 24 * 16 * 3));
+        let blocks = [[220, 30, 30], [30, 200, 60], [40, 60, 220], [255, 255, 255], [0, 0, 0], [128, 128, 128]];
+        for (i, p) in img.px.as_chunks::<3>().0.iter().enumerate() {
+            let want = blocks[i / 24 / 8 * 3 + i % 24 / 8];
+            assert!(p.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3), "pixel {i}: {p:?}, not {want:?}");
+        }
+    }
+
+    #[test]
+    fn png_of_other_kinds_becomes_rgb() {
+        use png::{BitDepth::*, ColorType::*};
+        let one = |color, depth, data: &[u8]| {
+            let mut file = Vec::new();
+            let mut e = png::Encoder::new(&mut file, 2, 1);
+            e.set_color(color);
+            e.set_depth(depth);
+            if color == Indexed {
+                e.set_palette(vec![1, 2, 3, 250, 251, 252]);
+            }
+            e.write_header().unwrap().write_image_data(data).unwrap();
+            decode(&file).unwrap().px
+        };
+        assert_eq!(one(Grayscale, Eight, &[7, 200]), [7, 7, 7, 200, 200, 200]);
+        assert_eq!(one(GrayscaleAlpha, Eight, &[7, 0, 200, 255]), [7, 7, 7, 200, 200, 200]);
+        assert_eq!(one(Rgba, Eight, &[1, 2, 3, 0, 4, 5, 6, 255]), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(one(Indexed, Eight, &[1, 0]), [250, 251, 252, 1, 2, 3]);
+        assert_eq!(one(Rgb, Sixteen, &[9, 0, 8, 0, 7, 0, 6, 0, 5, 0, 4, 0]), [9, 8, 7, 6, 5, 4]);
+    }
+
+    #[test]
+    fn what_is_no_whole_image_is_refused() {
+        for bad in [&b""[..], b"hello, this is no picture", &PNG[..8], &PNG[..PNG.len() / 2], &JPEG[..2], &JPEG[..40]] {
+            assert!(decode(bad).is_err(), "{} bytes", bad.len());
+        }
+        // a header that asks for more pixels than are read
+        let mut file = Vec::new();
+        let mut w = png::Encoder::new(&mut file, 20_000, 20_000).write_header().unwrap();
+        w.write_chunk(png::chunk::IDAT, &[]).unwrap();
+        drop(w);
+        assert!(decode(&file).err().unwrap().contains("20000 x 20000"));
+    }
 }

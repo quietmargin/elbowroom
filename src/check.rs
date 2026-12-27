@@ -638,6 +638,9 @@ pub fn check_vision(mmproj: &str, image: &str, dump_dir: &str, rounding: crate::
 /// The blocks of the vision encoder that `check_vision_gpu` takes apart.
 const PIECE_LAYERS: [usize; 3] = [0, 13, 26];
 
+/// The largest relative RMS of a tensor in `check_vision_gpu` that passes; 0.01 is usual.
+const VISION_MAX_RMS: f64 = 0.03;
+
 /// The vision encoder on the GPU against the host's with the kernels' rounding, tensor by tensor, and its time.
 pub fn check_vision_gpu(mmproj: &str, image: &str, dumps: &[String]) -> Result<(), String> {
     use crate::{gpu_vision::GpuVision, image, vision};
@@ -678,7 +681,8 @@ pub fn check_vision_gpu(mmproj: &str, image: &str, dumps: &[String]) -> Result<(
         let norm: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum();
         let largest = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
         let rel = (err / norm.max(1e-30)).sqrt();
-        worst = worst.max(rel);
+        // `max` would drop a NaN
+        worst = if rel.is_nan() || rel > worst { rel } else { worst };
         println!("{name:18} {rel:12.3e} {largest:12.3e}");
     };
     gv.encode(&g, &vis, &px, w, h, Some(&mut tap))?;
@@ -697,6 +701,9 @@ pub fn check_vision_gpu(mmproj: &str, image: &str, dumps: &[String]) -> Result<(
         }
     }
     println!("encoded on the card in {:.0} ms (best of 3, the same bits each time); worst relative RMS {worst:.1e}", best * 1e3);
+    if worst.is_nan() || worst > VISION_MAX_RMS {
+        return Err(format!("the encoder on the card is too far from the host's: relative RMS {worst:.1e}, at most {VISION_MAX_RMS} passes"));
+    }
     for dir in dumps {
         let theirs = Dump::open(Path::new(dir))?.load("final.bin", 1)?.data;
         if theirs.len() != first.len() {

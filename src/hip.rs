@@ -1,14 +1,16 @@
 //! Thin binding to the HIP C API: load the kernel code object, allocate, copy, launch.
-//! Kernel arguments are packed by hand. Nothing checks them against the kernel signature,
-//! so every kernel gets one typed wrapper function and a test.
+//! Kernel arguments are packed by hand, in one wrapper function per kernel. `launch` holds their number and types
+//! against the kernel's parameters, which build.rs reads from the source.
 //!
 //! With `mmap.rs` the only module that may use `unsafe`. The wrappers check the sizes of the buffers they are
 //! given. What they cannot check, and their callers answer for:
-//! - a `Kernel` is the one the wrapper names;
-//! - a view (`DevBuf::slice`, `Shared::dev`) is not used after the buffer it looks into is gone;
-//! - slots, addresses, cells and other indices that lie in device or shared memory are in range;
-//! - a buffer that a kernel writes is not passed to it a second time under another name;
+//! - a `Kernel` is the one the wrapper names: one with other parameters is refused, one with the same is not;
+//! - a view (`DevBuf::slice`, `Shared::dev`) is not used after the buffer it looks into is gone (*);
+//! - slots, addresses, cells and other indices that lie in device or shared memory are in range (*);
+//! - a buffer that a kernel writes is not passed to it a second time under another name (*);
 //! - the host leaves shared and page-locked memory alone while a kernel that uses it may still run.
+//!
+//! With ELBOW_CHECK set those marked (*) are checked before every launch, which is slow.
 #![allow(unsafe_code)]
 
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -78,19 +80,34 @@ extern "C" {
 ///
 /// # Safety
 /// Every pattern of bits must be a value of the type, and the type must have no padding.
-pub unsafe trait Plain: Copy {}
+pub unsafe trait Plain: Copy {
+    /// a letter for the type, for holding arguments against a kernel's parameters
+    const KIND: u8;
+}
 // SAFETY: integers and floats have no padding, and any bits are a value.
-unsafe impl Plain for u8 {}
+unsafe impl Plain for u8 {
+    const KIND: u8 = b'b';
+}
 // SAFETY: as for u8.
-unsafe impl Plain for i8 {}
+unsafe impl Plain for i8 {
+    const KIND: u8 = b'c';
+}
 // SAFETY: as for u8.
-unsafe impl Plain for u16 {}
+unsafe impl Plain for u16 {
+    const KIND: u8 = b'h';
+}
 // SAFETY: as for u8.
-unsafe impl Plain for i32 {}
+unsafe impl Plain for i32 {
+    const KIND: u8 = b'i';
+}
 // SAFETY: as for u8.
-unsafe impl Plain for u64 {}
+unsafe impl Plain for u64 {
+    const KIND: u8 = b'l';
+}
 // SAFETY: as for u8.
-unsafe impl Plain for f32 {}
+unsafe impl Plain for f32 {
+    const KIND: u8 = b'f';
+}
 
 fn need(ok: bool, msg: &str) -> Result<(), String> {
     if ok {
@@ -100,11 +117,104 @@ fn need(ok: bool, msg: &str) -> Result<(), String> {
     }
 }
 
-/// Packs kernel arguments: an array of pointers to local copies, in the order of the kernel's parameters.
-/// The type of each expression must be exactly the kernel's parameter type (pointer, i32, u32 or f32).
+/// A parameter of a kernel, from the source the kernels were compiled from (`signatures` in build.rs).
+struct Param {
+    /// the type of the value or of what the pointer points at, as `Plain::KIND`; 'x' is 16 bytes of anything
+    kind: u8,
+    pointer: bool,
+    /// the kernel may write through the pointer
+    written: bool,
+    /// `__restrict__`: what is written through any pointer of the kernel does not overlap this one
+    alone: bool,
+}
+
+static SIGNATURES: &[(&str, &[Param])] = include!(concat!(env!("OUT_DIR"), "/signatures.rs"));
+
+/// The most parameters of a kernel that `launch` takes.
+const MAX_ARGS: usize = 32;
+
+/// An argument of a kernel: its value, and what `launch` holds against the kernel's parameter.
+#[derive(Clone, Copy)]
+struct Arg {
+    value: u64,
+    kind: u8,
+    pointer: bool,
+    /// size of the memory at a pointer
+    bytes: usize,
+}
+
+/// A pointer to nothing, for a part of a kernel that is not used.
+const NULL: Arg = Arg { value: 0, kind: 0, pointer: true, bytes: 0 };
+
+impl Arg {
+    fn fits(&self, p: &Param) -> bool {
+        self.pointer == p.pointer && (self.kind == p.kind || self.pointer && (self.value == 0 || p.kind == b'x'))
+    }
+
+    fn overlaps(&self, other: &Arg) -> bool {
+        let (a, b) = (self.value as usize, other.value as usize);
+        self.pointer && other.pointer && a < b + other.bytes && b < a + self.bytes
+    }
+
+    fn name(&self) -> String {
+        format!("{}{}", self.kind as char, if self.pointer { "*" } else { "" })
+    }
+}
+
+/// Lists of experts as `mvw_q6_k` takes them, for a check; a kernel reads each expert up to byte `end`.
+struct Experts<'a> {
+    addr: &'a DevBuf<u64>,
+    span: &'a DevBuf<i32>,
+    sels: &'a DevBuf<i32>,
+    n_sel: usize,
+    end: usize,
+}
+
+fn in_range(what: &str, list: &[i32], end: usize) -> Result<(), String> {
+    match list.iter().position(|&i| i < 0 || i as usize >= end) {
+        Some(at) => Err(format!("{what} {} at place {at}, not below {end}", list[at])),
+        None => Ok(()),
+    }
+}
+
+trait ToArg {
+    fn to_arg(self) -> Arg;
+}
+
+impl ToArg for Arg {
+    fn to_arg(self) -> Arg {
+        self
+    }
+}
+
+impl ToArg for i32 {
+    fn to_arg(self) -> Arg {
+        Arg { value: self as u32 as u64, kind: b'i', pointer: false, bytes: 0 }
+    }
+}
+
+impl ToArg for u32 {
+    fn to_arg(self) -> Arg {
+        Arg { value: self as u64, kind: b'u', pointer: false, bytes: 0 }
+    }
+}
+
+impl ToArg for f32 {
+    fn to_arg(self) -> Arg {
+        Arg { value: self.to_bits() as u64, kind: b'f', pointer: false, bytes: 0 }
+    }
+}
+
+impl ToArg for usize {
+    fn to_arg(self) -> Arg {
+        Arg { value: self as u64, kind: b'l', pointer: false, bytes: 0 }
+    }
+}
+
+/// The arguments of a kernel in the order of its parameters; `launch` checks their types.
 macro_rules! args {
     ($($a:expr),*) => {
-        [$(&mut { $a } as *mut _ as *mut c_void),*]
+        [$(ToArg::to_arg($a)),*]
     };
 }
 
@@ -128,6 +238,8 @@ pub struct Gpu {
     pub launches: std::cell::Cell<u64>,
     /// seconds and calls so far, per kind of device call, see `CALLS`
     pub spent: std::cell::Cell<[(f64, u64); 5]>,
+    /// ELBOW_CHECK is set: slow checks of what the wrappers' callers answer for
+    check: bool,
     merge_off: bool,
     /// with ELBOW_PROFILE set: per kernel its name, launches and seconds, each launch waited for
     profile: Option<std::cell::RefCell<std::collections::HashMap<usize, (String, u64, f64)>>>,
@@ -316,6 +428,21 @@ fn wait_freed() {
     FREE_WAIT_US.fetch_add(start.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The memory got from the runtime and not given back: device address and size in bytes.
+static LIVE: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Whether `bytes` from `addr` on lie in one piece of live memory. Memory given back whose place was given out
+/// again counts as live, so this can miss a view that outlived its buffer.
+fn check_live(what: &str, addr: u64, bytes: usize) -> Result<(), String> {
+    let live = LIVE.lock().unwrap();
+    let inside = live.range(..=addr).next_back().is_some_and(|(at, len)| (addr - at) as usize + bytes <= *len);
+    if inside || bytes == 0 {
+        Ok(())
+    } else {
+        Err(format!("{what}: {bytes} bytes at {addr:#x} are not in live memory"))
+    }
+}
+
 /// Bytes the card has free, as the runtime says.
 pub fn card_free() -> usize {
     let (mut free, mut total) = (0usize, 0usize);
@@ -343,6 +470,10 @@ impl<T: Plain> DevBuf<T> {
         self.len
     }
 
+    fn arg(&self) -> Arg {
+        Arg { value: self.ptr as u64, kind: T::KIND, pointer: true, bytes: self.len * std::mem::size_of::<T>() }
+    }
+
     /// The device address, for a kernel that takes a list of buffers.
     pub fn addr(&self) -> u64 {
         self.ptr as u64
@@ -356,7 +487,11 @@ impl<T: Plain> DevBuf<T> {
 }
 
 /// A kernel of the engine's code object. It must not be launched after its `Gpu` is dropped, which unloads the code.
-pub struct Kernel(*mut c_void);
+pub struct Kernel {
+    func: *mut c_void,
+    name: &'static str,
+    params: &'static [Param],
+}
 
 /// Page-locked host memory that kernels can read.
 pub struct Pinned {
@@ -368,6 +503,10 @@ pub struct Pinned {
 impl Pinned {
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    fn arg(&self) -> Arg {
+        Arg { value: self.dev as u64, kind: b'b', pointer: true, bytes: self.len }
     }
 
     /// The memory on the host, for filling.
@@ -398,6 +537,10 @@ pub struct Shared<T: Plain> {
 impl<T: Plain> Shared<T> {
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    fn arg(&self) -> Arg {
+        self.dev().arg()
     }
 
     /// The memory as kernels address it.
@@ -431,6 +574,7 @@ impl<T: Plain> Shared<T> {
 
 impl Drop for Pinned {
     fn drop(&mut self) {
+        LIVE.lock().unwrap().remove(&(self.dev as u64));
         // SAFETY: `pin` got this memory and it is freed once. The runtime first waits for the device.
         unsafe { hipHostFree(self.host as *mut c_void) };
     }
@@ -502,6 +646,7 @@ impl Gpu {
         }
         Ok(Gpu {
             module,
+            check: std::env::var_os("ELBOW_CHECK").is_some(),
             merge_off: std::env::var_os("ELBOW_NO_MERGE").is_some(),
             overlap_off: std::env::var_os("ELBOW_NO_OVERLAP").is_some(),
             any_order: std::cell::Cell::new(false),
@@ -533,7 +678,8 @@ impl Gpu {
         if let Some(p) = &self.profile {
             p.borrow_mut().insert(func as usize, (name.to_string(), 0, 0.0));
         }
-        Ok(Kernel(func))
+        let (name, params) = SIGNATURES.iter().find(|s| s.0 == name).ok_or_else(|| format!("{name}: not in the list of kernels"))?;
+        Ok(Kernel { func, name, params })
     }
 
     /// A new buffer. What is in it is not defined. A large one first waits until the card has given up the large
@@ -552,6 +698,7 @@ impl Gpu {
         // SAFETY: `p` is where the address goes.
         check("hipMalloc", unsafe { hipMalloc(&mut p, bytes) })?;
         PEAK.fetch_max(ALLOCATED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes, std::sync::atomic::Ordering::Relaxed);
+        LIVE.lock().unwrap().insert(p as u64, bytes);
         let buf = DevBuf { ptr: p, len, owned: true, _t: std::marker::PhantomData };
         // ELBOW_POISON=<byte>: every new buffer is filled with it, so that a read of memory nothing wrote shows:
         // 255 makes such values NaN, another byte changes them from run to run of the same work
@@ -651,21 +798,114 @@ impl Gpu {
         !self.overlap_off
     }
 
+    /// Holds the arguments against the parameters of the kernel: how many, and the type of each. With ELBOW_CHECK
+    /// set also that nothing the kernel writes overlaps another argument, where its source says so.
+    fn check_args(&self, k: &Kernel, args: &[Arg]) -> Result<(), String> {
+        if args.len() != k.params.len() || args.len() > MAX_ARGS {
+            return Err(format!("{}: {} arguments for {} parameters", k.name, args.len(), k.params.len()));
+        }
+        if let Some(i) = args.iter().zip(k.params).position(|(a, p)| !a.fits(p)) {
+            return Err(format!("{}: argument {i} is {}, not what the kernel takes", k.name, args[i].name()));
+        }
+        if self.check {
+            for (i, a) in args.iter().enumerate().filter(|(_, a)| a.pointer && a.value != 0) {
+                check_live(&format!("{}: argument {i}", k.name), a.value, a.bytes)?;
+            }
+            for (i, (a, p)) in args.iter().zip(k.params).enumerate().filter(|(_, (_, p))| p.written) {
+                for (j, (b, q)) in args.iter().zip(k.params).enumerate() {
+                    if i != j && (p.alone || q.alone) && a.overlaps(b) {
+                        return Err(format!("{}: argument {i} is written and overlaps argument {j}", k.name));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The first `n` values of a list for a check, as they are once everything launched is done.
+    fn list<T: Plain + Default>(&self, buf: &DevBuf<T>, n: usize) -> Result<Vec<T>, String> {
+        let part = buf.slice(0, n);
+        check_live("a list", part.addr(), n * std::mem::size_of::<T>())?;
+        self.sync()?;
+        self.download(&part)
+    }
+
+    /// With ELBOW_CHECK set: the first `n` values of `buf` are indices below `end`.
+    fn check_range(&self, what: &str, buf: &DevBuf<i32>, n: usize, end: usize) -> Result<(), String> {
+        if !self.check {
+            return Ok(());
+        }
+        in_range(what, &self.list(buf, n)?, end)
+    }
+
+    /// Every one of `slots` is in an allocation of the bank that is live.
+    fn check_slots(&self, what: &str, bank: (&DevBuf<u64>, usize), slots: &[i32], slot_bytes: usize) -> Result<(), String> {
+        in_range(&format!("{what}: slot"), slots, bank.0.len * bank.1)?;
+        let table = self.list(bank.0, slots.iter().map(|&s| s as usize / bank.1 + 1).max().unwrap_or(0))?;
+        slots.iter().try_for_each(|&s| check_live(what, table[s as usize / bank.1] + (s as usize % bank.1 * slot_bytes) as u64, slot_bytes))
+    }
+
+    /// With ELBOW_CHECK set: a list as `uniq_slots` makes it, every slot in the bank and every selection below `n_sel`.
+    fn check_uniq(&self, what: &str, bank: (&DevBuf<u64>, usize), uniq: &DevBuf<i32>, n_sel: usize, slot_bytes: usize) -> Result<(), String> {
+        if !self.check {
+            return Ok(());
+        }
+        let list = self.list(uniq, uniq.len)?;
+        let used: Vec<&[i32]> = list.chunks(5).filter(|e| e[0] != -1).collect();
+        let sels: Vec<i32> = used.iter().flat_map(|e| e[1..].iter().copied().take_while(|s| *s >= 0)).collect();
+        in_range(&format!("{what}: selection"), &sels, n_sel)?;
+        self.check_slots(what, bank, &used.iter().map(|e| e[0]).collect::<Vec<i32>>(), slot_bytes)
+    }
+
+    /// The experts at `places` are in live memory, and their selections are below `n_sel`. Returns how many each has.
+    fn check_experts(&self, what: &str, e: Experts, places: std::ops::Range<usize>) -> Result<Vec<usize>, String> {
+        let (addr, span, sels) = (self.list(e.addr, places.end)?, self.list(e.span, 2 * places.end)?, self.list(e.sels, e.n_sel)?);
+        in_range(&format!("{what}: selection"), &sels, e.n_sel)?;
+        places
+            .map(|i| {
+                check_live(what, addr[i], e.end)?;
+                let (first, count) = (span[2 * i], span[2 * i + 1]);
+                need(first >= 0 && count >= 0 && first as usize + count as usize <= e.n_sel, &format!("{what}: a span outside the selections"))?;
+                Ok(count as usize)
+            })
+            .collect()
+    }
+
+    /// A list of `mvq_work` or `mvs_work`, `width` values an entry of at most `most` groups.
+    fn check_work(&self, what: &str, e: Experts, work: &[i32], width: usize, most: i32) -> Result<(), String> {
+        let places: Vec<i32> = work.chunks(width).map(|w| w[0]).collect();
+        in_range(&format!("{what}: expert"), &places, e.addr.len.min(e.span.len / 2))?;
+        let counts = self.check_experts(what, e, 0..places.iter().max().map_or(0, |p| *p as usize + 1))?;
+        let fits = |w: &[i32]| w[1] >= 0 && w[1] < w[2] && w[2] - w[1] <= most && w[2] as usize <= counts[w[0] as usize].div_ceil(16);
+        need(work.chunks(width).all(fits), &format!("{what}: a group outside its expert"))
+    }
+
+    /// Copies of `chunk` bytes from `off[i]` * 16 bytes into `src` to `dst[i]` stay in both.
+    fn check_copies(&self, what: &str, src: &Pinned, off: &[u64], dst: &[u64], chunk: usize) -> Result<(), String> {
+        need(off.iter().all(|&o| o as usize <= (src.len - chunk) / 16), &format!("{what}: a chunk outside the page-locked memory"))?;
+        dst.iter().try_for_each(|&d| check_live(what, d, chunk))
+    }
+
     /// Launch on the default stream with a 1-D grid. The runtime copies the arguments before it returns.
     ///
     /// # Safety
-    /// - `args` holds, for each parameter of the kernel and in the same order, a pointer to a live value of
-    ///   exactly the parameter's type.
+    /// - The arguments mean what the kernel takes them for: their number and types are checked, two of the same
+    ///   type in the wrong order are not seen.
     /// - With these values, `grid` and `block` the kernel stays inside the buffers it is given.
     ///
     /// The callers, all in this file, check the second by the sizes of the buffers; what sizes do not show is
     /// listed at the top of the file.
-    unsafe fn launch(&self, k: &Kernel, grid: u32, block: u32, args: &mut [*mut c_void]) -> Result<(), String> {
+    unsafe fn launch(&self, k: &Kernel, grid: u32, block: u32, args: &[Arg]) -> Result<(), String> {
+        self.check_args(k, args)?;
+        let mut packed = [ptr::null_mut::<c_void>(); MAX_ARGS];
+        for (p, a) in packed.iter_mut().zip(args) {
+            *p = &a.value as *const u64 as *mut c_void;
+        }
         self.launches.set(self.launches.get() + 1);
-        let (stream, args, null) = (self.stream.get(), args.as_mut_ptr(), ptr::null_mut());
+        let (stream, args, null) = (self.stream.get(), packed.as_mut_ptr(), ptr::null_mut());
         let in_order = || {
             // SAFETY: the caller answers for the arguments, and the stream is the default one or one that is live.
-            let err = unsafe { hipModuleLaunchKernel(k.0, grid, 1, 1, block, 1, 1, 0, stream, args, ptr::null_mut()) };
+            let err = unsafe { hipModuleLaunchKernel(k.func, grid, 1, 1, block, 1, 1, 0, stream, args, ptr::null_mut()) };
             check("hipModuleLaunchKernel", err)
         };
         let Some(profile) = &self.profile else {
@@ -674,7 +914,7 @@ impl Gpu {
                 return self.timed(0, || {
                     // SAFETY: as above; this call takes the grid in threads.
                     let err = unsafe {
-                        hipExtModuleLaunchKernel(k.0, threads, 1, 1, block, 1, 1, 0, stream, args, ptr::null_mut(), null, null, HIP_EXT_ANY_ORDER_LAUNCH)
+                        hipExtModuleLaunchKernel(k.func, threads, 1, 1, block, 1, 1, 0, stream, args, ptr::null_mut(), null, null, HIP_EXT_ANY_ORDER_LAUNCH)
                     };
                     check("hipExtModuleLaunchKernel", err)
                 });
@@ -690,11 +930,11 @@ impl Gpu {
         let mut profile = profile.borrow_mut();
         // ELBOW_PROFILE=grid: a row per kernel and grid size, which tells the call sites of one kernel apart
         if self.by_grid {
-            let name = profile.get(&(k.0 as usize)).map(|e| e.0.clone()).unwrap_or_default();
-            let e = profile.entry(k.0 as usize ^ (grid as usize) << 48).or_insert_with(|| (format!("{name} x{grid}"), 0, 0.0));
+            let name = profile.get(&(k.func as usize)).map(|e| e.0.clone()).unwrap_or_default();
+            let e = profile.entry(k.func as usize ^ (grid as usize) << 48).or_insert_with(|| (format!("{name} x{grid}"), 0, 0.0));
             e.1 += 1;
             e.2 += spent;
-        } else if let Some(e) = profile.get_mut(&(k.0 as usize)) {
+        } else if let Some(e) = profile.get_mut(&(k.func as usize)) {
             e.1 += 1;
             e.2 += spent;
         }
@@ -727,7 +967,7 @@ impl Gpu {
         need(x.len == y.len, "selftest_scale: length mismatch")?;
         let n = x.len as u32;
         // SAFETY: the parameters of elb_selftest_scale in order, sizes checked above.
-        unsafe { self.launch(k, n.div_ceil(256), 256, &mut args![x.ptr, y.ptr, a, n]) }
+        unsafe { self.launch(k, n.div_ceil(256), 256, &args![x.arg(), y.arg(), a, n]) }
     }
 
     /// elb_embd_q8_0(const uint8_t * W, int token, int n_embd, int hc, float * out)
@@ -737,7 +977,7 @@ impl Gpu {
         need(out.len == n_embd * hc, "embd_q8_0: bad output size")?;
         let (token, n, hc) = (token as i32, n_embd as i32, hc as i32);
         // SAFETY: the parameters of elb_embd_q8_0 in order, sizes checked above.
-        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![w.ptr, token, n, hc, out.ptr]) }
+        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &args![w.arg(), token, n, hc, out.arg()]) }
     }
 
     /// elb_embd_n_q8_0: the embedding of each of the first `n_tok` tokens of `tokens`, once per stream, into
@@ -755,8 +995,9 @@ impl Gpu {
         need(n_embd.is_multiple_of(32) && w.len.is_multiple_of(n_embd / 32 * 34), "embd_n_q8_0: bad table size")?;
         need(n_tok >= 1 && tokens.len >= n_tok && out.len == n_tok * n_embd * hc, "embd_n_q8_0: bad sizes")?;
         let (nt, n, hc) = (n_tok as i32, n_embd as i32, hc as i32);
+        self.check_range("embd_n_q8_0: token", tokens, n_tok, w.len / (n_embd / 32 * 34))?;
         // SAFETY: the parameters of elb_embd_n_q8_0 in order, sizes checked above; the token ids are the caller's part.
-        unsafe { self.launch(k, ((n_tok * n_embd) as u32).div_ceil(256), 256, &mut args![w.ptr, tokens.ptr, nt, n, hc, out.ptr]) }
+        unsafe { self.launch(k, ((n_tok * n_embd) as u32).div_ceil(256), 256, &args![w.arg(), tokens.arg(), nt, n, hc, out.arg()]) }
     }
 
     /// elb_embd_rows(const float * rows, int n_tok, int n_embd, int hc, float * out)
@@ -764,7 +1005,7 @@ impl Gpu {
         need(n_embd > 0 && rows.len.is_multiple_of(n_embd) && rows.len > 0 && out.len == rows.len * hc, "embd_rows: bad sizes")?;
         let (nt, n, h) = ((rows.len / n_embd) as i32, n_embd as i32, hc as i32);
         // SAFETY: the parameters of elb_embd_rows in order, sizes checked above.
-        unsafe { self.launch(k, (rows.len as u32).div_ceil(256), 256, &mut args![rows.ptr, nt, n, h, out.ptr]) }
+        unsafe { self.launch(k, (rows.len as u32).div_ceil(256), 256, &args![rows.arg(), nt, n, h, out.arg()]) }
     }
 
     /// elb_hc_norm(const float * res, const float * gain, int n_embd, float eps, float * xn)
@@ -783,10 +1024,10 @@ impl Gpu {
         if let Some((q, dq)) = q {
             need(n_embd.is_multiple_of(256) && q.len >= res.len && dq.len >= res.len / 32, "hc_norm: quantized output too small")?;
         }
-        let (qp, dp) = q.map_or((ptr::null_mut(), ptr::null_mut()), |(q, d)| (q.ptr, d.ptr));
+        let (qp, dp) = q.map_or((NULL, NULL), |(q, d)| (q.arg(), d.arg()));
         let (n, gs) = (n_embd as i32, (gain.len / n_embd) as i32);
         // SAFETY: the parameters of elb_hc_norm in order, sizes checked above.
-        unsafe { self.launch(k, (res.len / n_embd) as u32, 256, &mut args![res.ptr, gain.ptr, n, eps, xn.ptr, gs, qp, dp]) }
+        unsafe { self.launch(k, (res.len / n_embd) as u32, 256, &args![res.arg(), gain.arg(), n, eps, xn.arg(), gs, qp, dp]) }
     }
 
     /// elb_hc_combine_norm: `hc_combine` of a layer's output into `res`, then `hc_norm` of `res` into `xn` and (q, dq).
@@ -813,10 +1054,10 @@ impl Gpu {
             "hc_combine_norm: bad width or quantized output too small",
         )?;
         let (n, h, st, gs) = (n_embd as i32, hc as i32, stride as i32, (gain.len / n_embd) as i32);
-        let null = ptr::null_mut::<c_void>();
+        let null = NULL;
         let (bo, down, weights, shexp, gate, top) = match out {
-            LayerOut::Sum(o) => (o.ptr, null, null, null, null, 0i32),
-            LayerOut::Ffn { down, weights, shexp, shared_gate, top } => (null, down.ptr, weights.ptr, shexp.ptr, shared_gate.ptr, *top as i32),
+            LayerOut::Sum(o) => (o.arg(), null, null, null, null, 0i32),
+            LayerOut::Ffn { down, weights, shexp, shared_gate, top } => (null, down.arg(), weights.arg(), shexp.arg(), shared_gate.arg(), *top as i32),
         };
         // SAFETY: the parameters of elb_hc_combine_norm in order, sizes checked above.
         unsafe {
@@ -824,7 +1065,7 @@ impl Gpu {
                 k,
                 (res.len / n_embd) as u32,
                 1024,
-                &mut args![res.ptr, bo, down, weights, shexp, gate, top, inject.ptr, st, h, gain.ptr, n, eps, xn.ptr, gs, q.ptr, dq.ptr],
+                &args![res.arg(), bo, down, weights, shexp, gate, top, inject.arg(), st, h, gain.arg(), n, eps, xn.arg(), gs, q.arg(), dq.arg()],
             )
         }
     }
@@ -835,7 +1076,7 @@ impl Gpu {
         need(n.is_multiple_of(32) && n <= x.len && n <= q.len && n / 32 <= d.len, "quant_q8_0: size mismatch")?;
         let n_blk = (n / 32) as i32;
         // SAFETY: the parameters of elb_quant_q8_0 in order, sizes checked above.
-        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![x.ptr, n_blk, q.ptr, d.ptr]) }
+        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &args![x.arg(), n_blk, q.arg(), d.arg()]) }
     }
 
     /// elb_mv_q8_0(const uint8_t * W, const int8_t * xq, const float * xd, float * y, int n_in, int n_out, float scale,
@@ -874,8 +1115,9 @@ impl Gpu {
         need(n_in.is_multiple_of(32) && w.len == n_out * (n_in / 32 * 34), "mv_q8_0_rows: weight size mismatch")?;
         need(n_rows >= 1 && n_rows <= rows.len && xq.len >= n_in && xd.len >= n_in / 32 && y.len >= n_rows, "mv_q8_0_rows: size mismatch")?;
         let (nr, ni) = (n_rows as i32, n_in as i32);
+        self.check_range("mv_q8_0_rows: row", rows, n_rows, n_out)?;
         // SAFETY: the parameters of elb_mv_q8_0_rows in order, sizes checked above; the row numbers are the caller's part.
-        unsafe { self.launch(k, (n_rows as u32).div_ceil(32), 1024, &mut args![w.ptr, rows.ptr, nr, xq.ptr, xd.ptr, y.ptr, ni]) }
+        unsafe { self.launch(k, (n_rows as u32).div_ceil(32), 1024, &args![w.arg(), rows.arg(), nr, xq.arg(), xd.arg(), y.arg(), ni]) }
     }
 
     /// `mv_q8_0_n` that also writes the complete blocks of 32 rows of y quantized for a Q8_0 product, to `yq`.
@@ -904,10 +1146,10 @@ impl Gpu {
         if let Some((q, d)) = yq {
             need(y_stride.is_multiple_of(32) && q.len >= n_tok * y_stride && d.len >= n_tok * y_stride / 32, "mv_q8_0: quantized output too small")?;
         }
-        let (yq_p, yd_p) = yq.map_or((ptr::null_mut(), ptr::null_mut()), |(q, d)| (q.ptr, d.ptr));
+        let (yq_p, yd_p) = yq.map_or((NULL, NULL), |(q, d)| (q.arg(), d.arg()));
         let grid = (n_tok.div_ceil(4) * n_out.div_ceil(32)) as u32;
         // SAFETY: the parameters of elb_mv_q8_0 in order, sizes checked above.
-        unsafe { self.launch(k, grid, 1024, &mut args![w.ptr, xq.ptr, xd.ptr, y.ptr, n_in, n_out_i, scale, silu, nt, xs, ys, yq_p, yd_p]) }
+        unsafe { self.launch(k, grid, 1024, &args![w.arg(), xq.arg(), xd.arg(), y.arg(), n_in, n_out_i, scale, silu, nt, xs, ys, yq_p, yd_p]) }
     }
 
     /// y[t][r] = scale * (W[r, :] . x[t]) for `n_tok` tokens, rows below `silu_rows` with SiLU after the scale. `w`
@@ -962,17 +1204,17 @@ impl Gpu {
         need(xq.len >= last * x_stride + n_in && xd.len >= (last * x_stride + n_in) / 32, "mvg_q8_0_parts: vector size mismatch")?;
         need(parts.iter().all(|&(y, rows, stride)| stride >= rows && y.len >= last * stride + rows), "mvg_q8_0_parts: output too small")?;
         let (r1, r2) = (parts[0].1, if parts.len() == 3 { parts[0].1 + parts[1].1 } else { n_out });
-        // with two matrices no row is past r2: the third output is not written
-        let p2 = parts[parts.len() - 1];
+        // with two matrices no row is past r2: there is no third output
+        let (y2, stride2) = parts.get(2).map_or((NULL, 0), |p| (p.0.arg(), p.2));
         let held = self.mvg.borrow();
         let k = &held.as_ref().expect("`merged` says it is there").parts;
-        let mut a = args![
-            w.ptr,
-            xq.ptr,
-            xd.ptr,
-            parts[0].0.ptr,
-            parts[1].0.ptr,
-            p2.0.ptr,
+        let a = args![
+            w.arg(),
+            xq.arg(),
+            xd.arg(),
+            parts[0].0.arg(),
+            parts[1].0.arg(),
+            y2,
             n_in as i32,
             r1 as i32,
             r2 as i32,
@@ -981,10 +1223,10 @@ impl Gpu {
             x_stride as i32,
             parts[0].2 as i32,
             parts[1].2 as i32,
-            p2.2 as i32
+            stride2 as i32
         ];
         // SAFETY: the parameters of elb_mvgsp_q8_0 in order, sizes checked above.
-        unsafe { self.launch(k, n_out.div_ceil(16) as u32, (n_in / Q8G_SEG) as u32, &mut a) }
+        unsafe { self.launch(k, n_out.div_ceil(16) as u32, (n_in / Q8G_SEG) as u32, &a) }
     }
 
     /// out[t] = silu(Wg . x[t]) * (Wu . x[t]) for `n_tok` tokens: [n_tok][n_ff]. `w` is from `regroup_q8_0_glu`.
@@ -1033,16 +1275,16 @@ impl Gpu {
         let k = held.as_ref().unwrap();
         let k = if glu { &k.glu } else { &k.plain };
         let (ni, no, silu, nt, xs, ys) = (n_in as i32, n_out as i32, silu_rows as i32, n_tok as i32, x_stride as i32, y_stride as i32);
-        let mut a = args![w.ptr, xq.ptr, xd.ptr, y.ptr, ni, no, scale, silu, nt, xs, ys];
+        let a = args![w.arg(), xq.arg(), xd.arg(), y.arg(), ni, no, scale, silu, nt, xs, ys];
         if n_tok <= 16 {
             // SAFETY: the parameters of elb_mvgs*_q8_0 in order, sizes checked above.
-            return unsafe { self.launch(&k[2], n_rg as u32, (n_in / Q8G_SEG) as u32, &mut a) };
+            return unsafe { self.launch(&k[2], n_rg as u32, (n_in / Q8G_SEG) as u32, &a) };
         }
         // two groups of tokens a wave where that leaves the device 32 blocks (timed on gfx1201)
         let (groups, row_blocks) = (n_tok.div_ceil(16), n_rg.div_ceil(32));
         let ng = if groups.div_ceil(2) * row_blocks >= 32 { 2 } else { 1 };
         // SAFETY: the parameters of elb_mvg1*_q8_0 or elb_mvg2*_q8_0 in order, sizes checked above.
-        unsafe { self.launch(&k[ng - 1], (groups.div_ceil(ng) * row_blocks) as u32, 1024, &mut a) }
+        unsafe { self.launch(&k[ng - 1], (groups.div_ceil(ng) * row_blocks) as u32, 1024, &a) }
     }
 
     /// Gives back the scratch the BF16 products grew to; the next product makes its own. Waits for the device.
@@ -1131,9 +1373,14 @@ impl Gpu {
             let (nti, nb, st, ch) = (nt as i32, n_blk as i32, (x_stride / 32) as i32, chunk as i32);
             // SAFETY: the parameters of elb_xd_t and elb_mvt*_q8_0 in order, sizes checked above.
             unsafe {
-                self.launch(&s.xd_t, (n_blk * nt).div_ceil(256) as u32, 256, &mut args![xd0.ptr, st, nb, nti, s.xdt.ptr])?;
+                self.launch(&s.xd_t, (n_blk * nt).div_ceil(256) as u32, 256, &args![xd0.arg(), st, nb, nti, s.xdt.arg()])?;
                 let grid = (row_blocks * groups.div_ceil(chunk)) as u32;
-                self.launch(&s.kernels[kind], grid, 1024, &mut args![w.ptr, xq0.ptr, s.xdt.ptr, y0.ptr, s.part.ptr, ni, no, scale, silu, nti, xs, ys, ch])?;
+                self.launch(
+                    &s.kernels[kind],
+                    grid,
+                    1024,
+                    &args![w.arg(), xq0.arg(), s.xdt.arg(), y0.arg(), s.part.arg(), ni, no, scale, silu, nti, xs, ys, ch],
+                )?;
             }
             t0 += nt;
         }
@@ -1170,7 +1417,7 @@ impl Gpu {
         let (nt, xs, ys, ch) = (n_tok as i32, x_stride as i32, y_stride as i32, chunk as i32);
         let grid = (n_tok.div_ceil(chunk) * n_out.div_ceil(32 * rows)) as u32;
         // SAFETY: the parameters of elb_mvw*_q8_0 in order, sizes checked above.
-        unsafe { self.launch(k, grid, 1024, &mut args![w.ptr, xq.ptr, xd.ptr, y.ptr, n_in, n_out_i, scale, silu, nt, xs, ys, ch]) }
+        unsafe { self.launch(k, grid, 1024, &args![w.arg(), xq.arg(), xd.arg(), y.arg(), n_in, n_out_i, scale, silu, nt, xs, ys, ch]) }
     }
 
     /// elb_hc_mixed(const float * xn, const float * gate, int n_embd, int hc, float * mixed, int n_tok)
@@ -1193,7 +1440,7 @@ impl Gpu {
         need(q0.len >= len && d0.len >= len / 32 && qk.len >= len && dk.len >= len / 256, "hc_mixed: quantized output too small")?;
         let (n, hc, nt) = (n_embd as i32, hc as i32, (len / n_embd) as i32);
         // SAFETY: the parameters of elb_hc_mixed in order, sizes checked above.
-        unsafe { self.launch(k, (len / 256) as u32, 256, &mut args![xn.ptr, gate.ptr, n, hc, mixed.ptr, nt, q0.ptr, d0.ptr, qk.ptr, dk.ptr]) }
+        unsafe { self.launch(k, (len / 256) as u32, 256, &args![xn.arg(), gate.arg(), n, hc, mixed.arg(), nt, q0.arg(), d0.arg(), qk.arg(), dk.arg()]) }
     }
 
     /// elb_hc_combine(float * res, const float * block_out, const float * inject, int n_embd, int hc, int n_tok, int inject_stride)
@@ -1215,7 +1462,7 @@ impl Gpu {
         )?;
         let (n, hc, nt, st) = (n_embd as i32, hc as i32, n_tok as i32, stride as i32);
         // SAFETY: the parameters of elb_hc_combine in order, sizes checked above.
-        unsafe { self.launch(k, (res.len as u32).div_ceil(256), 256, &mut args![res.ptr, block_out.ptr, inject.ptr, n, hc, nt, st]) }
+        unsafe { self.launch(k, (res.len as u32).div_ceil(256), 256, &args![res.arg(), block_out.arg(), inject.arg(), n, hc, nt, st]) }
     }
 }
 
@@ -1244,8 +1491,8 @@ impl LayerOut {
 
 impl Gpu {
     /// The four output pointers of a launch that writes the next `t` states of a ring; the unused ones are null.
-    fn ring_outs<T: Plain + Default>(ring: &Ring<T>, t: usize) -> [*mut c_void; 4] {
-        std::array::from_fn(|i| if i < t { ring.ahead(i + 1).ptr } else { ptr::null_mut() })
+    fn ring_outs<T: Plain + Default>(ring: &Ring<T>, t: usize) -> [Arg; 4] {
+        std::array::from_fn(|i| if i < t { ring.ahead(i + 1).arg() } else { NULL })
     }
 
     /// elb_gdn_conv_l2: convolution and unit length of q and k for `t` tokens. x is `t` rows of `x_stride`, out is
@@ -1276,7 +1523,7 @@ impl Gpu {
             "gdn_conv_l2: buffer too small",
         )?;
         let ho = Self::ring_outs(hist, t);
-        let pre = pre.map_or(ptr::null_mut(), |p| p.ptr);
+        let pre = pre.map_or(NULL, |p| p.arg());
         let (xs, c, tp, da, nl, nt) = (x_stride as i32, channels as i32, taps as i32, d as i32, n_l2 as i32, t as i32);
         // SAFETY: the parameters of elb_gdn_conv_l2 in order, sizes checked above.
         unsafe {
@@ -1284,7 +1531,7 @@ impl Gpu {
                 k,
                 (channels / d) as u32,
                 d.min(256) as u32,
-                &mut args![hist.cur().ptr, ho[0], ho[1], ho[2], ho[3], x.ptr, xs, taps_w.ptr, c, tp, da, nl, eps, nt, out.ptr, pre],
+                &args![hist.cur().arg(), ho[0], ho[1], ho[2], ho[3], x.arg(), xs, taps_w.arg(), c, tp, da, nl, eps, nt, out.arg(), pre],
             )
         }
     }
@@ -1323,7 +1570,7 @@ impl Gpu {
                 k,
                 (t * channels / d) as u32,
                 d.min(256) as u32,
-                &mut args![hist.ptr, hist_out.ptr, x.ptr, xs, taps_w.ptr, c, tp, da, nl, eps, nt, out.ptr],
+                &args![hist.arg(), hist_out.arg(), x.arg(), xs, taps_w.arg(), c, tp, da, nl, eps, nt, out.arg()],
             )
         }
     }
@@ -1363,18 +1610,18 @@ impl Gpu {
         if self.gdn_rows4(d, vh) {
             need(gates.len >= t * 2 * vh, "gdn_steps_w: gates too small")?;
             // SAFETY: the parameters of elb_gdn_gates in order, sizes checked above.
-            unsafe { self.launch(k[1], ((t * vh) as u32).div_ceil(256), 256, &mut args![ba.ptr, dt_bias.ptr, a.ptr, vha, nt, gates.ptr]) }?;
+            unsafe { self.launch(k[1], ((t * vh) as u32).div_ceil(256), 256, &args![ba.arg(), dt_bias.arg(), a.arg(), vha, nt, gates.arg()]) }?;
             // SAFETY: the parameters of elb_gdn_steps_cw in order, sizes checked above.
             return unsafe {
-                self.launch(k[3], ((vh * d / 4) as u32).div_ceil(8), 256, &mut args![s.ptr, s_out.ptr, qkv.ptr, c, gates.ptr, da, kh, vha, nt, attn.ptr])
+                self.launch(k[3], ((vh * d / 4) as u32).div_ceil(8), 256, &args![s.arg(), s_out.arg(), qkv.arg(), c, gates.arg(), da, kh, vha, nt, attn.arg()])
             };
         }
         if !self.gdn_slow && gates.len >= t * 2 * vh {
             // SAFETY: the parameters of elb_gdn_gates in order, sizes checked above.
-            unsafe { self.launch(k[1], ((t * vh) as u32).div_ceil(256), 256, &mut args![ba.ptr, dt_bias.ptr, a.ptr, vha, nt, gates.ptr]) }?;
+            unsafe { self.launch(k[1], ((t * vh) as u32).div_ceil(256), 256, &args![ba.arg(), dt_bias.arg(), a.arg(), vha, nt, gates.arg()]) }?;
             // SAFETY: the parameters of elb_gdn_steps_w2 in order, sizes checked above.
             return unsafe {
-                self.launch(k[2], ((vh * d / 2) as u32).div_ceil(8), 256, &mut args![s.ptr, s_out.ptr, qkv.ptr, c, gates.ptr, da, kh, vha, nt, attn.ptr])
+                self.launch(k[2], ((vh * d / 2) as u32).div_ceil(8), 256, &args![s.arg(), s_out.arg(), qkv.arg(), c, gates.arg(), da, kh, vha, nt, attn.arg()])
             };
         }
         // SAFETY: the parameters of elb_gdn_steps_w in order, sizes checked above.
@@ -1383,7 +1630,7 @@ impl Gpu {
                 k[0],
                 ((vh * d) as u32).div_ceil(8),
                 256,
-                &mut args![s.ptr, s_out.ptr, qkv.ptr, c, ba.ptr, dt_bias.ptr, a.ptr, da, kh, vha, nt, attn.ptr],
+                &args![s.arg(), s_out.arg(), qkv.arg(), c, ba.arg(), dt_bias.arg(), a.arg(), da, kh, vha, nt, attn.arg()],
             )
         }
     }
@@ -1420,7 +1667,7 @@ impl Gpu {
                 k,
                 ((vh * d / rows) as u32).div_ceil(8),
                 256,
-                &mut args![s.cur().ptr, so[0], so[1], so[2], so[3], qkv.ptr, c, ba.ptr, dt_bias.ptr, a.ptr, da, kh, vha, nt, attn.ptr],
+                &args![s.cur().arg(), so[0], so[1], so[2], so[3], qkv.arg(), c, ba.arg(), dt_bias.arg(), a.arg(), da, kh, vha, nt, attn.arg()],
             )
         }
     }
@@ -1448,10 +1695,12 @@ impl Gpu {
             attn.len >= t * inner && out.len >= t * inner && q.len >= t * inner && dq.len >= t * inner / 32 && qkvz.len >= t * z_stride,
             "gdn_norm_gate_q: buffer too small",
         )?;
-        let z = (qkvz.ptr as *mut f32).wrapping_add(z_at) as *mut c_void;
+        let z = qkvz.slice(z_at, qkvz.len - z_at).arg();
         let (zs, groups, da) = (z_stride as i32, (inner / d) as i32, d as i32);
         // SAFETY: the parameters of elb_gdn_norm_gate_q in order, sizes checked above.
-        unsafe { self.launch(k, (t * inner / d) as u32, d.min(256) as u32, &mut args![attn.ptr, gain.ptr, z, zs, groups, da, eps, out.ptr, q.ptr, dq.ptr]) }
+        unsafe {
+            self.launch(k, (t * inner / d) as u32, d.min(256) as u32, &args![attn.arg(), gain.arg(), z, zs, groups, da, eps, out.arg(), q.arg(), dq.arg()])
+        }
     }
 
     /// Copies `data` to the start of a device buffer.
@@ -1489,7 +1738,7 @@ impl Gpu {
         need(n_in > 0 && w0.len == n_in * r1 && w1.len == n_in * r2, "mv2_f32: size mismatch")?;
         let grid = (n_tok * (r1 + r2).div_ceil(32)) as u32;
         // SAFETY: the parameters of elb_mv2_f32 in order, sizes checked above.
-        unsafe { self.launch(k2, grid, 1024, &mut args![w0.ptr, w1.ptr, x.ptr, y0.ptr, y1.ptr, n_in as i32, r1 as i32, (r1 + r2) as i32, n_tok as i32]) }
+        unsafe { self.launch(k2, grid, 1024, &args![w0.arg(), w1.arg(), x.arg(), y0.arg(), y1.arg(), n_in as i32, r1 as i32, (r1 + r2) as i32, n_tok as i32]) }
     }
 
     /// elb_mv_f32(const float * W, const float * x, float * y, int n_in, int n_out, int n_tok)
@@ -1504,10 +1753,10 @@ impl Gpu {
             let held = self.fl_held()?;
             let grid = (n_tok.div_ceil(8) * n_out.div_ceil(128)) as u32;
             // SAFETY: the parameters of elb_mvt48_f32 in order, sizes checked above.
-            return unsafe { self.launch(&held.as_ref().expect("`fl_held` fills it").mvt48_f32, grid, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) };
+            return unsafe { self.launch(&held.as_ref().expect("`fl_held` fills it").mvt48_f32, grid, 1024, &args![w.arg(), x.arg(), y.arg(), ni, no, nt]) };
         }
         // SAFETY: the parameters of elb_mv_f32 in order, sizes checked above.
-        unsafe { self.launch(k, (n_tok * n_out.div_ceil(32)) as u32, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) }
+        unsafe { self.launch(k, (n_tok * n_out.div_ceil(32)) as u32, 1024, &args![w.arg(), x.arg(), y.arg(), ni, no, nt]) }
     }
 
     /// elb_route(const float * logits, int n, int k, int * ids, float * weights)
@@ -1518,7 +1767,7 @@ impl Gpu {
         need(t >= 1 && ids.len == t * top && weights.len == t * top, "route: size mismatch")?;
         let (ni, ki) = (n as i32, top as i32);
         // SAFETY: the parameters of elb_route in order, sizes checked above.
-        unsafe { self.launch(k, t as u32, n as u32, &mut args![logits.ptr, ni, ki, ids.ptr, weights.ptr]) }
+        unsafe { self.launch(k, t as u32, n as u32, &args![logits.arg(), ni, ki, ids.arg(), weights.arg()]) }
     }
     /// down is [t][top][n], weights [t][top], shared_gate [t], the rest [t][n].
     pub fn ffn_sum(
@@ -1539,14 +1788,19 @@ impl Gpu {
         let (ki, ni, ti) = (top as i32, n as i32, t as i32);
         // SAFETY: the parameters of elb_ffn_sum in order, sizes checked above.
         unsafe {
-            self.launch(k, ((t * n) as u32).div_ceil(256), 256, &mut args![down.ptr, weights.ptr, shexp.ptr, shared_gate.ptr, ki, ni, ti, moe_out.ptr, out.ptr])
+            self.launch(
+                k,
+                ((t * n) as u32).div_ceil(256),
+                256,
+                &args![down.arg(), weights.arg(), shexp.arg(), shared_gate.arg(), ki, ni, ti, moe_out.arg(), out.arg()],
+            )
         }
     }
     /// elb_quant_q8_k(const float * x, int8_t * q, float * d), over all of `x`
     pub fn quant_q8_k(&self, k: &Kernel, x: &DevBuf<f32>, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
         need(x.len.is_multiple_of(256) && q.len == x.len && d.len == x.len / 256, "quant_q8_k: size mismatch")?;
         // SAFETY: the parameters of elb_quant_q8_k in order, sizes checked above.
-        unsafe { self.launch(k, (x.len / 256) as u32, 256, &mut args![x.ptr, q.ptr, d.ptr]) }
+        unsafe { self.launch(k, (x.len / 256) as u32, 256, &args![x.arg(), q.arg(), d.arg()]) }
     }
 
     /// elb_mv_q6_k: `uniq` holds 5 values per distinct expert, its slot and the selections that chose it (see
@@ -1573,8 +1827,9 @@ impl Gpu {
         need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mv_q6_k: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(32)) as u32;
+        self.check_uniq("mv_q6_k", bank, uniq, n_sel, slot_bytes)?;
         // SAFETY: the parameters of elb_mv_q6_k in order, sizes checked above; what `uniq` lists is the caller's part.
-        unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, uniq.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
+        unsafe { self.launch(k, grid, 1024, &args![bank.0.arg(), per, uniq.arg(), slot_bytes, mat_off, xq.arg(), xd.arg(), ps, ni, no, y.arg()]) }
     }
 
     /// elb_mv2_q6_k: `mv_q6_k` for the two matrices at the start of a slot, `mat_bytes` each, with the same x.
@@ -1606,8 +1861,9 @@ impl Gpu {
         )?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(32)) as u32;
+        self.check_uniq("mv2_q6_k", bank, uniq, n_sel, slot_bytes)?;
         // SAFETY: the parameters of elb_mv2_q6_k or elb_mvqs2_q6_k in order, sizes checked above; what `uniq` lists is the caller's part.
-        unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, uniq.ptr, slot_bytes, mat_bytes, xq.ptr, xd.ptr, ps, ni, no, ya.ptr, yb.ptr]) }
+        unsafe { self.launch(k, grid, 1024, &args![bank.0.arg(), per, uniq.arg(), slot_bytes, mat_bytes, xq.arg(), xd.arg(), ps, ni, no, ya.arg(), yb.arg()]) }
     }
 
     /// elb_mvw*_q6_k: the Q6_K matrix `mat_off` bytes into each of the `n_uniq` experts at `addr` (with `yb`, also
@@ -1641,10 +1897,14 @@ impl Gpu {
             "mvw_q6_k: vector size mismatch",
         )?;
         let (ps, ni, no) = (x_div as i32, n_in as i32, n_out as i32);
-        let yb = yb.map_or(ptr::null_mut(), |y| y.ptr);
+        let yb = yb.map_or(NULL, |y| y.arg());
         let grid = (n_uniq * n_out.div_ceil(32 * rows)) as u32;
+        if self.check {
+            let experts = Experts { addr, span, sels, n_sel, end: mat_off + mat_bytes * if yb.value != 0 { 2 } else { 1 } };
+            self.check_experts("mvw_q6_k", experts, 0..n_uniq)?;
+        }
         // SAFETY: the parameters of elb_mvw*_q6_k in order, sizes checked above; addresses, spans and selections are the caller's part.
-        unsafe { self.launch(k, grid, 1024, &mut args![addr.ptr, span.ptr, sels.ptr, mat_off, mat_bytes, xq.ptr, xd.ptr, ps, ni, no, ya.ptr, yb]) }
+        unsafe { self.launch(k, grid, 1024, &args![addr.arg(), span.arg(), sels.arg(), mat_off, mat_bytes, xq.arg(), xd.arg(), ps, ni, no, ya.arg(), yb]) }
     }
 
     /// True when the Q6_K expert products run in tiles (elb_mvq_q6_k_b3, _b1, elb_mvqs2_q6_k, elb_mvqs_q6_k):
@@ -1690,8 +1950,14 @@ impl Gpu {
         )?;
         need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvq_q6_k: vector size mismatch")?;
         let grid = (work.len / 3 * (n_out / 512)) as u32;
+        if self.check {
+            let experts = Experts { addr, span, sels, n_sel, end: mat_off + n_out * (n_in / 256 * 210) };
+            self.check_work("mvq_q6_k", experts, &self.list(work, work.len)?, 3, 2)?;
+        }
         // SAFETY: the parameters of elb_mvq_q6_k_* in order, sizes checked above; addresses, spans, selections and `work` are the caller's part.
-        unsafe { self.launch(k, grid, 1024, &mut args![addr.ptr, span.ptr, sels.ptr, work.ptr, mat_off, xq.ptr, xd.ptr, x_div as i32, n_out as i32, y.ptr]) }
+        unsafe {
+            self.launch(k, grid, 1024, &args![addr.arg(), span.arg(), sels.arg(), work.arg(), mat_off, xq.arg(), xd.arg(), x_div as i32, n_out as i32, y.arg()])
+        }
     }
 
     /// elb_mvqs2_q6_k: `mv2_q6_k` in the order of sums of the tiles, for rows of 2,048 values.
@@ -1739,8 +2005,9 @@ impl Gpu {
         need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvqs_q6_k: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(128)) as u32;
+        self.check_uniq("mvqs_q6_k", bank, uniq, n_sel, slot_bytes)?;
         // SAFETY: the parameters of elb_mvqs_q6_k in order, sizes checked above; what `uniq` lists is the caller's part.
-        unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, uniq.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
+        unsafe { self.launch(k, grid, 1024, &args![bank.0.arg(), per, uniq.arg(), slot_bytes, mat_off, xq.arg(), xd.arg(), ps, ni, no, y.arg()]) }
     }
 
     /// False with ELBOW_NO_MVT or ELBOW_NO_MVS set: the Q6_K products stay with `mvw_q6_k`.
@@ -1793,8 +2060,17 @@ impl Gpu {
         let held = self.mvt_held()?;
         let part = &held.as_ref().expect("`mvt_held` fills it").part;
         let grid = (work.len / 4 * (n_out / 512)) as u32;
+        if self.check {
+            let entries = self.list(work, work.len)?;
+            let experts = Experts { addr, span, sels, n_sel, end: mat_off + n_out * (2 * 210) };
+            self.check_work("mvs_q6_k", experts, &entries, 4, 16)?;
+            let fits = entries.chunks(4).all(|e| e[3] >= 0 && (e[3] + e[2] - e[1]) as usize * n_out * 16 <= part.len);
+            need(fits, "mvs_q6_k: a group outside the scratch memory")?;
+        }
         // SAFETY: the parameters of elb_mvs_q6_k in order, sizes checked above; addresses, spans, selections and `work` are the caller's part.
-        unsafe { self.launch(k, grid, 1024, &mut args![addr.ptr, span.ptr, sels.ptr, work.ptr, mat_off, xq.ptr, xd.ptr, n_out as i32, y.ptr, part.ptr]) }
+        unsafe {
+            self.launch(k, grid, 1024, &args![addr.arg(), span.arg(), sels.arg(), work.arg(), mat_off, xq.arg(), xd.arg(), n_out as i32, y.arg(), part.arg()])
+        }
     }
 
     /// The list `mv_q6_k` takes: per distinct slot of `slots`, in order of first use, the slot and the up to four
@@ -1831,8 +2107,11 @@ impl Gpu {
         need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 32 && y.len == n_sel * n_out, "mv_q8_0_sel: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_sel * n_out.div_ceil(32)) as u32;
+        if self.check {
+            self.check_slots("mv_q8_0_sel", bank, &self.list(slots, n_sel)?, slot_bytes)?;
+        }
         // SAFETY: the parameters of elb_mv_q8_0_sel in order, sizes checked above; the slots are the caller's part.
-        unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, slots.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
+        unsafe { self.launch(k, grid, 1024, &args![bank.0.arg(), per, slots.arg(), slot_bytes, mat_off, xq.arg(), xd.arg(), ps, ni, no, y.arg()]) }
     }
 
     /// elb_cat2(const float * a, const float * b, int n, int hc, float * out)
@@ -1840,7 +2119,7 @@ impl Gpu {
         need(a.len.is_multiple_of(n) && b.len == a.len && out.len == 2 * a.len, "cat2: size mismatch")?;
         let (n_arg, hc) = (n as i32, (a.len / n) as i32);
         // SAFETY: the parameters of elb_cat2 in order, sizes checked above.
-        unsafe { self.launch(k, (a.len as u32).div_ceil(256), 256, &mut args![a.ptr, b.ptr, n_arg, hc, out.ptr]) }
+        unsafe { self.launch(k, (a.len as u32).div_ceil(256), 256, &args![a.arg(), b.arg(), n_arg, hc, out.arg()]) }
     }
 
     /// `len` bytes of page-locked host memory, with the default flags.
@@ -1851,6 +2130,7 @@ impl Gpu {
         let mut mem = Pinned { host: host as *mut u8, dev: ptr::null_mut(), len };
         // SAFETY: `host` is from the call above, and `dev` is where its address on the device goes.
         check("hipHostGetDevicePointer", unsafe { hipHostGetDevicePointer(&mut mem.dev, host, 0) })?;
+        LIVE.lock().unwrap().insert(mem.dev as u64, len);
         Ok(mem)
     }
 
@@ -1911,7 +2191,7 @@ impl Gpu {
         split: Option<(&DevBuf<i32>, &DevBuf<i32>)>,
     ) -> Result<(), String> {
         need(split.is_none_or(|(held, brought)| held.len >= n_sel * 5 && brought.len >= n_sel * 5), "plan: split lists too small")?;
-        let (held, brought) = split.map_or((ptr::null_mut::<c_void>(), ptr::null_mut::<c_void>()), |s| (s.0.ptr, s.1.ptr));
+        let (held, brought) = split.map_or((NULL, NULL), |s| (s.0.arg(), s.1.arg()));
         need((1..=64).contains(&n_sel) && ids.len >= n_sel && slots.len >= n_sel && uniq.len >= n_sel * 5 && log.len > 2 * n_sel, "plan: list too small")?;
         need(
             key0 + n_expert <= slot_tab.len && n_victims >= 1 && n_victims <= victims.len && n_victims <= key_tab.len && cursor.len >= 1,
@@ -1922,29 +2202,43 @@ impl Gpu {
             "plan: bad slot size or fetch lists",
         )?;
         let (ns, k0, ne, nv, per, slot16) = (n_sel as i32, key0 as i32, n_expert as i32, n_victims as i32, chunks.1 as i32, slot_bytes / 16);
+        if self.check {
+            self.check_range("plan: expert", ids, n_sel, n_expert)?;
+            if !restart {
+                self.check_range("plan: place in the list of slots", cursor, 1, n_victims)?;
+            }
+            let (list, slots, keys) = (victims.read(n_victims), slot_tab.read(slot_tab.len), key_tab.read(n_victims));
+            self.check_slots("plan", chunks, &list, slot_bytes)?;
+            let mut seen = vec![false; n_victims];
+            let once = list.iter().all(|&v| (v as usize) < n_victims && !std::mem::replace(&mut seen[v as usize], true));
+            need(once, "plan: a slot is outside the list or twice in it")?;
+            let agree = slots.iter().enumerate().all(|(key, &s)| s == -1 || keys.get(s as usize) == Some(&(key as i32)));
+            let held = |v: &[i32]| v.iter().filter(|x| **x != -1).count();
+            need(agree && held(&slots) == held(&keys), "plan: the tables of slots and keys do not agree")?;
+        }
         // SAFETY: the parameters of elb_plan in order, sizes checked above; what the tables and `chunks` hold is the caller's part.
         unsafe {
             self.launch(
                 k,
                 1,
                 64,
-                &mut args![
-                    ids.ptr,
+                &args![
+                    ids.arg(),
                     ns,
                     k0,
                     ne,
-                    slot_tab.mem.dev,
-                    key_tab.mem.dev,
-                    victims.mem.dev,
+                    slot_tab.arg(),
+                    key_tab.arg(),
+                    victims.arg(),
                     nv,
-                    cursor.ptr,
-                    slots.ptr,
-                    uniq.ptr,
-                    log.ptr,
-                    fetch.0.ptr,
-                    fetch.1.ptr,
-                    fetch.2.ptr,
-                    chunks.0.ptr,
+                    cursor.arg(),
+                    slots.arg(),
+                    uniq.arg(),
+                    log.arg(),
+                    fetch.0.arg(),
+                    fetch.1.arg(),
+                    fetch.2.arg(),
+                    chunks.0.arg(),
                     per,
                     slot16,
                     held,
@@ -1979,9 +2273,14 @@ impl Gpu {
         src_off.write(&offs.iter().map(|o| (o.0 / 16) as u64).collect::<Vec<u64>>());
         dst.write(&offs.iter().map(|o| o.1).collect::<Vec<u64>>());
         let (chunk16, per) = (chunk / 16, blocks as i32);
-        let none = ptr::null_mut::<c_void>();
+        let none = NULL;
+        if self.check {
+            for &(_, d) in offs {
+                check_live("fetch", d, chunk)?;
+            }
+        }
         // SAFETY: the parameters of elb_fetch in order, sizes checked above; the device addresses are the caller's part.
-        unsafe { self.launch(k, (n * per as usize) as u32, 256, &mut args![src.dev, src_off.mem.dev, dst.mem.dev, chunk16, per, none]) }
+        unsafe { self.launch(k, (n * per as usize) as u32, 256, &args![src.arg(), src_off.arg(), dst.arg(), chunk16, per, none]) }
     }
 
     /// elb_fetch for the up to `max` chunks in the lists a kernel before it wrote, `count` of them.
@@ -2001,8 +2300,13 @@ impl Gpu {
             "fetch_listed: bad lists",
         )?;
         let (chunk16, per) = (chunk / 16, blocks as i32);
+        if self.check {
+            let n = self.list(count, 1)?[0];
+            need(n >= 0 && n as usize <= max, "fetch_listed: bad count")?;
+            self.check_copies("fetch_listed", src, &self.list(src_off, n as usize)?, &self.list(dst, n as usize)?, chunk)?;
+        }
         // SAFETY: the parameters of elb_fetch in order, sizes checked above; the offsets and addresses listed are the caller's part.
-        unsafe { self.launch(k, (max * blocks) as u32, 256, &mut args![src.dev, src_off.ptr, dst.ptr, chunk16, per, count.ptr]) }
+        unsafe { self.launch(k, (max * blocks) as u32, 256, &args![src.arg(), src_off.arg(), dst.arg(), chunk16, per, count.arg()]) }
     }
 
     /// elb_fetch for the first `n` chunks of lists the host wrote: chunk m from `src_off[m]` * 16 bytes into `src`
@@ -2010,9 +2314,12 @@ impl Gpu {
     pub fn fetch_n(&self, k: &Kernel, src: &Pinned, src_off: &DevBuf<u64>, dst: &DevBuf<u64>, n: usize, chunk: usize, blocks: usize) -> Result<(), String> {
         need(n >= 1 && n <= src_off.len && n <= dst.len && chunk.is_multiple_of(16) && chunk > 0 && chunk <= src.len, "fetch_n: bad lists")?;
         let (chunk16, per) = (chunk / 16, blocks as i32);
-        let none = ptr::null_mut::<c_void>();
+        let none = NULL;
+        if self.check {
+            self.check_copies("fetch_n", src, &self.list(src_off, n)?, &self.list(dst, n)?, chunk)?;
+        }
         // SAFETY: the parameters of elb_fetch in order, sizes checked above; the offsets and addresses listed are the caller's part.
-        unsafe { self.launch(k, (n * blocks) as u32, 256, &mut args![src.dev, src_off.ptr, dst.ptr, chunk16, per, none]) }
+        unsafe { self.launch(k, (n * blocks) as u32, 256, &args![src.arg(), src_off.arg(), dst.arg(), chunk16, per, none]) }
     }
 
     /// elb_swiglu_q8_k: out = silu(gate) * up, float and quantized for a Q6_K product.
@@ -2020,7 +2327,7 @@ impl Gpu {
         let n = gate.len;
         need(n.is_multiple_of(256) && n > 0 && up.len == n && out.len == n && q.len == n && d.len == n / 256, "swiglu_q8_k: size mismatch")?;
         // SAFETY: the parameters of elb_swiglu_q8_k in order, sizes checked above.
-        unsafe { self.launch(k, (n / 256) as u32, 256, &mut args![gate.ptr, up.ptr, out.ptr, q.ptr, d.ptr]) }
+        unsafe { self.launch(k, (n / 256) as u32, 256, &args![gate.arg(), up.arg(), out.arg(), q.arg(), d.arg()]) }
     }
 
     /// elb_swiglu_q8_0: out = silu(gate) * up, float and quantized for a Q8_0 product.
@@ -2029,7 +2336,7 @@ impl Gpu {
         need(n.is_multiple_of(32) && n > 0 && up.len == n && out.len == n && q.len >= n && d.len >= n / 32, "swiglu_q8_0: size mismatch")?;
         let ni = n as i32;
         // SAFETY: the parameters of elb_swiglu_q8_0 in order, sizes checked above.
-        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![gate.ptr, up.ptr, ni, out.ptr, q.ptr, d.ptr]) }
+        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &args![gate.arg(), up.arg(), ni, out.arg(), q.arg(), d.arg()]) }
     }
 
     /// Copies `data`, the bytes of whole values, to the start of a device buffer.
@@ -2066,7 +2373,7 @@ impl Gpu {
             if t < MVM4_MIN {
                 let grid = (t.div_ceil(16) * n_out.div_ceil(512)) as u32;
                 // SAFETY: the parameters of elb_mvm1_bf16 in order, sizes checked above.
-                return unsafe { self.launch(&fl.mvm1_bf16, grid, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) };
+                return unsafe { self.launch(&fl.mvm1_bf16, grid, 1024, &args![w.arg(), x.arg(), y.arg(), ni, no, nt]) };
             }
             if fl.xb.len < x.len {
                 // kernels of the product before may still read the old scratch
@@ -2075,13 +2382,13 @@ impl Gpu {
             }
             let n = x.len as i32;
             // SAFETY: the parameters of elb_to_bf16 in order, sizes checked above.
-            unsafe { self.launch(&fl.to_bf16, (x.len as u32).div_ceil(256), 256, &mut args![x.ptr, fl.xb.ptr, n]) }?;
+            unsafe { self.launch(&fl.to_bf16, (x.len as u32).div_ceil(256), 256, &args![x.arg(), fl.xb.arg(), n]) }?;
             let grid = (t.div_ceil(64) * n_out.div_ceil(512)) as u32;
             // SAFETY: the parameters of elb_mvm4_bf16 in order, sizes checked above.
-            return unsafe { self.launch(&fl.mvm4_bf16, grid, 1024, &mut args![w.ptr, fl.xb.ptr, y.ptr, ni, no, nt]) };
+            return unsafe { self.launch(&fl.mvm4_bf16, grid, 1024, &args![w.arg(), fl.xb.arg(), y.arg(), ni, no, nt]) };
         }
         // SAFETY: the parameters of elb_mv_bf16 in order, sizes checked above.
-        unsafe { self.launch(k, (t * n_out.div_ceil(32)) as u32, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no]) }
+        unsafe { self.launch(k, (t * n_out.div_ceil(32)) as u32, 1024, &args![w.arg(), x.arg(), y.arg(), ni, no]) }
     }
 
     /// elb_norm_rope(const float * x, int stride, const float * gain, int d, float eps, int pos, int rope_dims, float rope_step, float * out)
@@ -2106,7 +2413,7 @@ impl Gpu {
     ) -> Result<(), String> {
         let d = gain.len;
         need(pos3.is_none_or(|p| p.len >= 3 * t), "norm_rope: positions missing")?;
-        let p3 = pos3.map_or(ptr::null_mut(), |p| p.ptr);
+        let p3 = pos3.map_or(NULL, |p| p.arg());
         need(d.is_multiple_of(32) && d <= 256 && rope_dims.is_multiple_of(2) && rope_dims <= d, "norm_rope: unsupported head")?;
         need(
             t >= 1 && heads > 0 && stride >= d && (t - 1) * tok_stride + (heads - 1) * stride + d <= x.len && out.len == t * heads * d,
@@ -2114,7 +2421,7 @@ impl Gpu {
         )?;
         let (st, di, p, rd, hi, ts) = (stride as i32, d as i32, pos as i32, rope_dims as i32, heads as i32, tok_stride as i32);
         // SAFETY: the parameters of elb_norm_rope in order, sizes checked above.
-        unsafe { self.launch(k, (t * heads) as u32, d as u32, &mut args![x.ptr, st, gain.ptr, di, eps, p, rd, rope_step, out.ptr, hi, ts, p3]) }
+        unsafe { self.launch(k, (t * heads) as u32, d as u32, &args![x.arg(), st, gain.arg(), di, eps, p, rd, rope_step, out.arg(), hi, ts, p3]) }
     }
 
     /// elb_store_f16(const float * src, int n, uint16_t * dst, size_t offset), all of `src`
@@ -2122,7 +2429,7 @@ impl Gpu {
         need(offset.checked_add(src.len).is_some_and(|end| end <= dst.len), "store_f16: outside the buffer")?;
         let n = src.len as i32;
         // SAFETY: the parameters of elb_store_f16 in order, sizes checked above.
-        unsafe { self.launch(k, (src.len as u32).div_ceil(256), 256, &mut args![src.ptr, n, dst.ptr, offset]) }
+        unsafe { self.launch(k, (src.len as u32).div_ceil(256), 256, &args![src.arg(), n, dst.arg(), offset]) }
     }
 
     /// elb_store3_f16: `store_f16` for three (src, dst, offset) in one launch
@@ -2134,7 +2441,7 @@ impl Gpu {
         let (n0, n1, n2) = (s0.len as i32, s1.len as i32, s2.len as i32);
         let grid = ((s0.len + s1.len + s2.len) as u32).div_ceil(256);
         // SAFETY: the parameters of elb_store3_f16 in order, sizes checked above.
-        unsafe { self.launch(k, grid, 256, &mut args![s0.ptr, n0, d0.ptr, o0, s1.ptr, n1, d1.ptr, o1, s2.ptr, n2, d2.ptr, o2]) }
+        unsafe { self.launch(k, grid, 256, &args![s0.arg(), n0, d0.arg(), o0, s1.arg(), n1, d1.arg(), o1, s2.arg(), n2, d2.arg(), o2]) }
     }
 
     /// elb_mean_f16(const uint16_t * rows, size_t first, int n_rows, int d, float * out)
@@ -2143,7 +2450,7 @@ impl Gpu {
         need(n_rows > 0 && first + n_rows * d <= rows.len, "mean_f16: outside the buffer")?;
         let (nr, di) = (n_rows as i32, d as i32);
         // SAFETY: the parameters of elb_mean_f16 in order, sizes checked above.
-        unsafe { self.launch(k, (d as u32).div_ceil(256), 256, &mut args![rows.ptr, first, nr, di, out.ptr]) }
+        unsafe { self.launch(k, (d as u32).div_ceil(256), 256, &args![rows.arg(), first, nr, di, out.arg()]) }
     }
 
     /// elb_pool_w: the pooled keys of blocks `b0 .. b0 + n_b` from the indexer rows of their tokens.
@@ -2166,9 +2473,9 @@ impl Gpu {
         need(n_b > 0 && d <= 256 && gain.len == d && (b0 + n_b) * ratio * d <= rows.len && (b0 + n_b) * d <= pooled.len, "pool_w: size mismatch")?;
         need(pos3.is_none_or(|p| p.len >= 3 * (b0 + n_b) * ratio), "pool_w: positions missing")?;
         let (b, r, di, rd) = (b0 as i32, ratio as i32, d as i32, rope_dims as i32);
-        let p3 = pos3.map_or(ptr::null_mut(), |p| p.ptr);
+        let p3 = pos3.map_or(NULL, |p| p.arg());
         // SAFETY: the parameters of elb_pool_w in order, sizes checked above.
-        unsafe { self.launch(k, n_b as u32, d as u32, &mut args![rows.ptr, b, r, di, gain.ptr, eps, rd, rope_step, pooled.ptr, p3]) }
+        unsafe { self.launch(k, n_b as u32, d as u32, &args![rows.arg(), b, r, di, gain.arg(), eps, rd, rope_step, pooled.arg(), p3]) }
     }
 
     /// elb_idx_score_w and elb_idx_pick_w: the cell lists of the tokens past the indexer limit among the `t`
@@ -2200,8 +2507,8 @@ impl Gpu {
             (pos0 as i32, ratio as i32, keep as i32, heads as i32, d as i32, per_tok as i32, n_pools as i32, cells_stride as i32, tok0 as i32);
         // SAFETY: the parameters of elb_idx_score_w and elb_idx_pick_w in order, sizes checked above.
         unsafe {
-            self.launch(k_score, (t * per_tok) as u32, 1024, &mut args![q.ptr, pooled.ptr, p0, r, kp, nh, di, weight, scores.ptr, pt, ss])?;
-            self.launch(k_pick, t as u32, 1024, &mut args![scores.ptr, ss, p0, r, kp, lists.ptr, cs, t0])
+            self.launch(k_score, (t * per_tok) as u32, 1024, &args![q.arg(), pooled.arg(), p0, r, kp, nh, di, weight, scores.arg(), pt, ss])?;
+            self.launch(k_pick, t as u32, 1024, &args![scores.arg(), ss, p0, r, kp, lists.arg(), cs, t0])
         }
     }
 
@@ -2246,22 +2553,34 @@ impl Gpu {
         let pt_s = if fast { (n_head_kv * max_cells.div_ceil(CH)).div_ceil(32) } else { (n_head_kv * max_cells).div_ceil(32) };
         let pt_m = if fast { (n_head_kv * d / 8).div_ceil(32) } else { (n_head_kv * d).div_ceil(32) };
         let (pts, ptm) = (pt_s as i32, pt_m as i32);
+        for i in 0..if self.check { t } else { 0 } {
+            // as elb_wide_cells: up to the limit all cells from row 0, past it the kept blocks and the open one
+            let (cells, blocks) = (pos0 + i + 1, (pos0 + i + 1) / ratio);
+            let (row, n) = if blocks <= keep { (0, cells) } else { (1 + i, keep * ratio + cells - blocks * ratio) };
+            need(n <= max_cells, "attn_w: a token reads more cells than there is room for")?;
+            self.check_range("attn_w: cell", &lists.slice(row * cells_stride, n), n, cells)?;
+        }
         // SAFETY: the parameters of the scores, softmax and mix kernels chosen in order, sizes checked above; the cells listed and `max_cells` are the caller's part.
         unsafe {
             if self.attn_m(d, n_head, n_head_kv) {
                 let pt = (n_head_kv * max_cells.div_ceil(128)).div_ceil(32);
-                self.launch(k[5], (t * pt) as u32, 1024, &mut args![q.ptr, kc.ptr, lists.ptr, cs, p0, r, kp, nh, nkv, scale, p.ptr, pt as i32, ps])?;
+                self.launch(k[5], (t * pt) as u32, 1024, &args![q.arg(), kc.arg(), lists.arg(), cs, p0, r, kp, nh, nkv, scale, p.arg(), pt as i32, ps])?;
             } else if fast {
-                self.launch(k[3], (t * pt_s) as u32, 1024, &mut args![q.ptr, kc.ptr, lists.ptr, cs, p0, r, kp, nh, nkv, di, scale, p.ptr, pts, ps, CH as i32])?;
+                self.launch(
+                    k[3],
+                    (t * pt_s) as u32,
+                    1024,
+                    &args![q.arg(), kc.arg(), lists.arg(), cs, p0, r, kp, nh, nkv, di, scale, p.arg(), pts, ps, CH as i32],
+                )?;
             } else {
-                self.launch(k[0], (t * pt_s) as u32, 1024, &mut args![q.ptr, kc.ptr, lists.ptr, cs, p0, r, kp, nh, nkv, di, scale, p.ptr, pts, ps])?;
+                self.launch(k[0], (t * pt_s) as u32, 1024, &args![q.arg(), kc.arg(), lists.arg(), cs, p0, r, kp, nh, nkv, di, scale, p.arg(), pts, ps])?;
             }
-            self.launch(k[1], (t * n_head) as u32, 256, &mut args![p.ptr, p0, r, kp, nh, ps])?;
+            self.launch(k[1], (t * n_head) as u32, 256, &args![p.arg(), p0, r, kp, nh, ps])?;
             self.launch(
                 k[if fast { 4 } else { 2 }],
                 (t * pt_m) as u32,
                 1024,
-                &mut args![p.ptr, vc.ptr, lists.ptr, cs, p0, r, kp, nh, nkv, di, out.ptr, ps, ptm],
+                &args![p.arg(), vc.arg(), lists.arg(), cs, p0, r, kp, nh, nkv, di, out.arg(), ps, ptm],
             )
         }
     }
@@ -2281,7 +2600,7 @@ impl Gpu {
         let (np, nk, r, p) = (n_pools as i32, n_keep as i32, ratio as i32, pos as i32);
         // SAFETY: the parameters of elb_idx_pick in order, sizes checked above.
         unsafe {
-            self.launch(k, 1, 1024, &mut args![scores.ptr, np, nk, r, p, cells.ptr])?;
+            self.launch(k, 1, 1024, &args![scores.arg(), np, nk, r, p, cells.arg()])?;
         }
         Ok(n_cells)
     }
@@ -2302,7 +2621,7 @@ impl Gpu {
         need(heads <= 8 && q.len == heads * d && n_pools > 0 && n_pools * d <= pooled.len && scores.len == n_pools, "idx_score: size mismatch")?;
         let (np, nh, di) = (n_pools as i32, heads as i32, d as i32);
         // SAFETY: the parameters of elb_idx_score in order, sizes checked above.
-        unsafe { self.launch(k, (n_pools as u32).div_ceil(32), 1024, &mut args![q.ptr, pooled.ptr, np, nh, di, weight, scores.ptr]) }
+        unsafe { self.launch(k, (n_pools as u32).div_ceil(32), 1024, &args![q.arg(), pooled.arg(), np, nh, di, weight, scores.arg()]) }
     }
 
     /// The cell counts of up to four tokens as the attention kernels take them.
@@ -2339,8 +2658,11 @@ impl Gpu {
         let (nh, nkv) = (n_head as i32, n_head_kv as i32);
         let per_tok = (n_head_kv * last.div_ceil(16)).div_ceil(32);
         let (cs, pt, ss) = (cells_stride as i32, per_tok as i32, s_stride as i32);
+        for (i, &n) in counts.iter().enumerate() {
+            self.check_range("attn_scores_m: cell", &cells.slice(i * cells_stride, n), n, kc.len / (n_head_kv * 256))?;
+        }
         // SAFETY: the parameters of elb_attn_scores_m in order, sizes checked above; the cells listed are the caller's part.
-        unsafe { self.launch(k, (t * per_tok) as u32, 1024, &mut args![q.ptr, kc.ptr, cells.ptr, cs, n0, n1, n2, n3, nh, nkv, scale, s.ptr, pt, ss]) }
+        unsafe { self.launch(k, (t * per_tok) as u32, 1024, &args![q.arg(), kc.arg(), cells.arg(), cs, n0, n1, n2, n3, nh, nkv, scale, s.arg(), pt, ss]) }
     }
 
     /// Token i reads `counts[i]` cells from the list at `cells[i * cells_stride]`, its query is q[i], its scores go
@@ -2368,8 +2690,11 @@ impl Gpu {
         let (nh, nkv, di) = (n_head as i32, n_head_kv as i32, d as i32);
         let per_tok = (n_head_kv * last).div_ceil(32);
         let (cs, pt, ss) = (cells_stride as i32, per_tok as i32, s_stride as i32);
+        for (i, &n) in counts.iter().enumerate() {
+            self.check_range("attn_scores: cell", &cells.slice(i * cells_stride, n), n, kc.len / (n_head_kv * d))?;
+        }
         // SAFETY: the parameters of elb_attn_scores in order, sizes checked above; the cells listed are the caller's part.
-        unsafe { self.launch(k, (t * per_tok) as u32, 1024, &mut args![q.ptr, kc.ptr, cells.ptr, cs, n0, n1, n2, n3, nh, nkv, di, scale, s.ptr, pt, ss]) }
+        unsafe { self.launch(k, (t * per_tok) as u32, 1024, &args![q.arg(), kc.arg(), cells.arg(), cs, n0, n1, n2, n3, nh, nkv, di, scale, s.arg(), pt, ss]) }
     }
 
     /// Softmax over each head's row of scores, in place. Tokens as in `attn_scores`.
@@ -2382,7 +2707,7 @@ impl Gpu {
         let [n0, n1, n2, n3] = Self::tok_cells(counts);
         let (nh, ss) = (n_head as i32, s_stride as i32);
         // SAFETY: the parameters of elb_attn_softmax in order, sizes checked above.
-        unsafe { self.launch(k, (t * n_head) as u32, 256, &mut args![s.ptr, n0, n1, n2, n3, nh, ss]) }
+        unsafe { self.launch(k, (t * n_head) as u32, 256, &args![s.arg(), n0, n1, n2, n3, nh, ss]) }
     }
 
     /// elb_attn_mix: out[h] = sum over the cells of p[h, c] * V[cells[c], kv head of h].
@@ -2409,8 +2734,11 @@ impl Gpu {
         let (nh, nkv, di, cs, ps) = (n_head as i32, n_head_kv as i32, d as i32, cells_stride as i32, p_stride as i32);
         let per_tok = (n_head_kv * d).div_ceil(32);
         let pt = per_tok as i32;
+        for (i, &n) in counts.iter().enumerate() {
+            self.check_range("attn_mix: cell", &cells.slice(i * cells_stride, n), n, vc.len / (n_head_kv * d))?;
+        }
         // SAFETY: the parameters of elb_attn_mix in order, sizes checked above; the cells listed are the caller's part.
-        unsafe { self.launch(k, (t * per_tok) as u32, 1024, &mut args![p.ptr, vc.ptr, cells.ptr, cs, n0, n1, n2, n3, nh, nkv, di, out.ptr, ps, pt]) }
+        unsafe { self.launch(k, (t * per_tok) as u32, 1024, &args![p.arg(), vc.arg(), cells.arg(), cs, n0, n1, n2, n3, nh, nkv, di, out.arg(), ps, pt]) }
     }
 
     /// elb_attn_gate(const float * pregate, const float * q_full, int d, int n, float * out)
@@ -2432,7 +2760,7 @@ impl Gpu {
         )?;
         let (di, ni) = (d as i32, n as i32);
         // SAFETY: the parameters of elb_attn_gate in order, sizes checked above.
-        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![pregate.ptr, q_full.ptr, di, ni, out.ptr, q.ptr, dq.ptr]) }
+        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &args![pregate.arg(), q_full.arg(), di, ni, out.arg(), q.arg(), dq.arg()]) }
     }
 }
 
@@ -2451,7 +2779,7 @@ impl Gpu {
         need(n > 0 && key.len == streams * n && query.len == key.len && gated.len == key.len, "ple_gate: size mismatch")?;
         let ni = n as i32;
         // SAFETY: the parameters of elb_ple_gate in order, sizes checked above.
-        unsafe { self.launch(k, streams as u32, 256, &mut args![key.ptr, query.ptr, value.ptr, ni, gate.ptr, gated.ptr]) }
+        unsafe { self.launch(k, streams as u32, 256, &args![key.arg(), query.arg(), value.arg(), ni, gate.arg(), gated.arg()]) }
     }
 
     /// elb_ple_gate_w: `ple_gate` for many tokens; `value` is [tokens][n], the others [tokens][hc][n].
@@ -2468,7 +2796,7 @@ impl Gpu {
         need(n > 0 && value.len.is_multiple_of(n) && key.len == value.len * hc && query.len == key.len && gated.len == key.len, "ple_gate_w: size mismatch")?;
         let (ni, h) = (n as i32, hc as i32);
         // SAFETY: the parameters of elb_ple_gate_w in order, sizes checked above.
-        unsafe { self.launch(k, (key.len / n) as u32, 256, &mut args![key.ptr, query.ptr, value.ptr, ni, h, gated.ptr]) }
+        unsafe { self.launch(k, (key.len / n) as u32, 256, &args![key.arg(), query.arg(), value.arg(), ni, h, gated.arg()]) }
     }
 
     /// elb_ple_conv_w: `ple_conv` for `n_tok` tokens, one after the other; x, res, gated, res_out are [n_tok][ch].
@@ -2493,7 +2821,12 @@ impl Gpu {
         let (c, t, d, nt) = (ch as i32, taps as i32, dil as i32, n_tok as i32);
         // SAFETY: the parameters of elb_ple_conv_w in order, sizes checked above.
         unsafe {
-            self.launch(k, (ch as u32).div_ceil(256), 256, &mut args![hist.ptr, hist_out.ptr, x.ptr, taps_w.ptr, c, t, d, res.ptr, gated.ptr, res_out.ptr, nt])
+            self.launch(
+                k,
+                (ch as u32).div_ceil(256),
+                256,
+                &args![hist.arg(), hist_out.arg(), x.arg(), taps_w.arg(), c, t, d, res.arg(), gated.arg(), res_out.arg(), nt],
+            )
         }
     }
 
@@ -2526,7 +2859,7 @@ impl Gpu {
                 k,
                 (ch as u32).div_ceil(256),
                 256,
-                &mut args![hist.ptr, hist_out.ptr, x.ptr, taps_w.ptr, c, t, d, res.ptr, gated.ptr, conv_out.ptr, res_out.ptr],
+                &args![hist.arg(), hist_out.arg(), x.arg(), taps_w.arg(), c, t, d, res.arg(), gated.arg(), conv_out.arg(), res_out.arg()],
             )
         }
     }
@@ -2556,9 +2889,56 @@ impl<T: Plain> Drop for DevBuf<T> {
                 }
                 freed.1 += bytes;
             }
+            LIVE.lock().unwrap().remove(&(self.ptr as u64));
             // SAFETY: `alloc` got this memory and only its owner frees it. The runtime first waits for the device.
             unsafe { hipFree(self.ptr) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params(name: &str) -> &'static [Param] {
+        SIGNATURES.iter().find(|s| s.0 == name).unwrap().1
+    }
+
+    #[test]
+    fn signatures_are_read_from_the_source() {
+        let p = params("elb_selftest_scale");
+        let seen: Vec<_> = p.iter().map(|p| (p.kind as char, p.pointer, p.written, p.alone)).collect();
+        assert_eq!(seen, [('f', true, false, false), ('f', true, true, false), ('f', false, false, false), ('u', false, false, false)]);
+        // a list of pointers that is only read, though what they point at is written
+        let p = &params("elb_fetch")[1..3];
+        assert!(p.iter().all(|p| p.kind == b'l' && p.pointer && !p.written && p.alone));
+        // made by a macro
+        assert_eq!(params("elb_mvw1r1_q8_0").len(), 12);
+        assert!(SIGNATURES.iter().all(|s| s.1.len() <= MAX_ARGS));
+    }
+
+    #[test]
+    fn arguments_of_another_type_do_not_fit() {
+        let p = params("elb_selftest_scale");
+        let at = |kind, value, bytes| Arg { value, kind, pointer: true, bytes };
+        assert!(at(b'f', 64, 4).fits(&p[0]) && NULL.fits(&p[0]));
+        assert!(!at(b'i', 64, 4).fits(&p[0]) && !1f32.to_arg().fits(&p[0]));
+        assert!(1f32.to_arg().fits(&p[2]) && !1i32.to_arg().fits(&p[2]) && !1i32.to_arg().fits(&p[3]));
+        assert!(at(b'f', 64, 8).overlaps(&at(b'i', 68, 4)));
+        assert!(!at(b'f', 64, 8).overlaps(&at(b'i', 72, 4)) && !NULL.overlaps(&NULL));
+        assert_eq!((-1i32).to_arg().value, 0xffff_ffff);
+    }
+
+    #[test]
+    fn indices_and_memory_are_held_to_their_bounds() {
+        assert!(in_range("x", &[0, 3], 4).is_ok() && in_range("x", &[], 0).is_ok());
+        assert!(in_range("x", &[0, 4], 4).is_err() && in_range("x", &[-1], 4).is_err());
+        // addresses no real allocation has
+        LIVE.lock().unwrap().insert(16, 32);
+        assert!(check_live("x", 16, 32).is_ok() && check_live("x", 40, 8).is_ok());
+        assert!(check_live("x", 40, 9).is_err() && check_live("x", 8, 4).is_err() && check_live("x", 48, 1).is_err());
+        LIVE.lock().unwrap().remove(&16);
+        assert!(check_live("x", 16, 32).is_err());
     }
 }
 
@@ -2915,7 +3295,7 @@ impl Gpu {
         need(x.len == a.len && x.len <= i32::MAX as usize, "v_add: size mismatch")?;
         let n = x.len as i32;
         // SAFETY: the parameters of elb_v_add in order, sizes checked above.
-        unsafe { self.launch(k, (x.len as u32).div_ceil(256), 256, &mut args![x.ptr, a.ptr, n]) }
+        unsafe { self.launch(k, (x.len as u32).div_ceil(256), 256, &args![x.arg(), a.arg(), n]) }
     }
 
     /// elb_v_norm(const float * x, const float * gain, const float * bias, int d, float eps, float * out)
@@ -2925,7 +3305,7 @@ impl Gpu {
         need(d > 0 && bias.len == d && x.len.is_multiple_of(d) && out.len == x.len, "v_norm: size mismatch")?;
         let di = d as i32;
         // SAFETY: the parameters of elb_v_norm in order, sizes checked above.
-        unsafe { self.launch(k, (x.len / d) as u32, 256, &mut args![x.ptr, gain.ptr, bias.ptr, di, eps, out.ptr]) }
+        unsafe { self.launch(k, (x.len / d) as u32, 256, &args![x.arg(), gain.arg(), bias.arg(), di, eps, out.arg()]) }
     }
 
     /// elb_v_bias(float * y, const float * b, int n_out, int n, int gelu)
@@ -2933,7 +3313,7 @@ impl Gpu {
         need(b.len > 0 && y.len.is_multiple_of(b.len) && y.len <= i32::MAX as usize, "v_bias: size mismatch")?;
         let (no, n, g) = (b.len as i32, y.len as i32, gelu as i32);
         // SAFETY: the parameters of elb_v_bias in order, sizes checked above.
-        unsafe { self.launch(k, (y.len as u32).div_ceil(256), 256, &mut args![y.ptr, b.ptr, no, n, g]) }
+        unsafe { self.launch(k, (y.len as u32).div_ceil(256), 256, &args![y.arg(), b.arg(), no, n, g]) }
     }
 
     /// elb_v_add_bias(float * x, const float * y, const float * b, int n_out, int n)
@@ -2941,7 +3321,7 @@ impl Gpu {
         need(b.len > 0 && x.len == y.len && x.len.is_multiple_of(b.len) && x.len <= i32::MAX as usize, "v_add_bias: size mismatch")?;
         let (no, n) = (b.len as i32, x.len as i32);
         // SAFETY: the parameters of elb_v_add_bias in order, sizes checked above.
-        unsafe { self.launch(k, (x.len as u32).div_ceil(256), 256, &mut args![x.ptr, y.ptr, b.ptr, no, n]) }
+        unsafe { self.launch(k, (x.len as u32).div_ceil(256), 256, &args![x.arg(), y.arg(), b.arg(), no, n]) }
     }
 
     /// elb_v_split(const float * qkv, const float * bias, const float * cs, float * Q, _Float16 * Kh, _Float16 * Vt, int n)
@@ -2965,7 +3345,7 @@ impl Gpu {
         need(padded <= u32::MAX as usize, "v_split: too many patches")?;
         let ni = n as i32;
         // SAFETY: the parameters of elb_v_split in order, sizes checked above.
-        unsafe { self.launch(k, (padded as u32).div_ceil(256), 256, &mut args![qkv.ptr, bias.ptr, cs.ptr, q.ptr, kh.ptr, vt.ptr, ni]) }
+        unsafe { self.launch(k, (padded as u32).div_ceil(256), 256, &args![qkv.arg(), bias.arg(), cs.arg(), q.arg(), kh.arg(), vt.arg(), ni]) }
     }
 
     /// elb_v_attn(const float * Q, const _Float16 * Kh, const _Float16 * Vt, float * out, int n, float scale)
@@ -2974,7 +3354,7 @@ impl Gpu {
         need(n > 0 && q.len == n * 1152 && out.len == n * 1152 && kh.len == padded && vt.len == padded, "v_attn: size mismatch")?;
         let (ni, scale) = (n as i32, 1.0 / 72f32.sqrt());
         // SAFETY: the parameters of elb_v_attn in order, sizes checked above.
-        unsafe { self.launch(k, (16 * n.div_ceil(8)).div_ceil(32) as u32, 1024, &mut args![q.ptr, kh.ptr, vt.ptr, out.ptr, ni, scale]) }
+        unsafe { self.launch(k, (16 * n.div_ceil(8)).div_ceil(32) as u32, 1024, &args![q.arg(), kh.arg(), vt.arg(), out.arg(), ni, scale]) }
     }
 }
 

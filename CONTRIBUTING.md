@@ -20,7 +20,7 @@ A change made for speed comes with figures from before and after, taken within t
 
 ```sh
 tools/check.sh code                      # seconds, without the card or the model: format, lints, unit tests
-tools/check.sh quick                     # about a minute: unit tests, the card, reads against single steps, two known texts
+tools/check.sh quick                     # about two minutes: unit tests, the card, reads against single steps, launches held to their bounds, an image, two known texts
 tools/check.sh speed <llama.cpp folder>  # gdepth: tokens/s over code, prose and reasoning
 tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
 tools/check.sh gate <base file>          # accuracy against llama.cpp, see below
@@ -70,6 +70,7 @@ tools/check.sh gate base.bin base-256.bin
 
 | tool | what it shows |
 |---|---|
+| `ELBOW_CHECK=1` | stops before a kernel that would read or write outside its memory by an index in a list, use a buffer already given back, or be handed its output twice. Slow, and it waits after every list, so it can hide a race. `quick` runs with it once |
 | `ELBOW_PROFILE=1` | time per kernel, with `bench`, `converse` or `check-wide` |
 | `ELBOW_MEM=1` | the server prints its memory peak and the experts copied, per request |
 | `ELBOW_SERVE_HASH=1` | the server prints a digest of its state per request: two builds, the same requests, the same digests |

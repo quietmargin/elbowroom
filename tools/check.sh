@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The checks used most, with the settings of elbowroom.conf.
 #   tools/check.sh code                       format, lints and unit tests; seconds, without the card or the model; the commit hook
-#   tools/check.sh quick                      unit tests, the card, reads against single steps, two known texts; about a minute
+#   tools/check.sh quick                      unit tests, the card, reads against single steps, launches held to their bounds, images, two known texts; about two minutes
 #   tools/check.sh speed <llama.cpp folder>   gdepth: tokens/s over code, prose and reasoning, twice
 #   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn (60 turns)
 #   tools/check.sh gate <base file> [<other>]  accuracy against llama.cpp, see CONTRIBUTING.md
@@ -31,7 +31,7 @@ if [ "${1:-}" = code ]; then
 fi
 
 [ -f elbowroom.conf ] || die "no elbowroom.conf; run ./install.sh first"
-LEAVE_MIB=2048 CTX=131072 MODEL='' ROCM_SDK='' GPU_ARCH=gfx1201
+LEAVE_MIB=2048 CTX=131072 MODEL='' MMPROJ='' ROCM_SDK='' GPU_ARCH=gfx1201
 . ./elbowroom.conf
 [ -f "$MODEL" ] || die "MODEL in elbowroom.conf is not a file: '$MODEL'"
 [ -z "$ROCM_SDK" ] || export ELBOW_ROCM_SDK=$ROCM_SDK
@@ -53,6 +53,13 @@ case "$what" in
     r=0; "$E" check-pick > "$out/pick.log" 2>&1 || r=1; result $r "choice of attention blocks, card against host"
     "$E" tokenize "$MODEL" src/hip.rs > "$out/read.ids"
     r=0; "$E" check-wide "$MODEL" "$out/read.ids" --n=4096 --layerwise=4096 --pin --draft=3 "$vram" > "$out/wide.log" 2>&1 || r=1; result $r "a read against steps of 4, bit for bit"
+    # past 2048 tokens the card itself chooses which cells attention reads
+    r=0; ELBOW_CHECK=1 "$E" check-wide "$MODEL" "$out/read.ids" --n=2304 --layerwise=2304 --pin --draft=3 "$vram" > "$out/bounds.log" 2>&1 || r=1; result $r "the same with every launch checked (ELBOW_CHECK)"
+    if [ -n "$MMPROJ" ]; then
+      r=0; ELBOW_CHECK=1 "$E" check-vision "$MMPROJ" tests/images/rectangle.png --gpu > "$out/vision.log" 2>&1 || r=1; result $r "an image, encoder on the card against the host"
+    else
+      echo "skipped an image: no MMPROJ in elbowroom.conf"
+    fi
     for p in chat-hip raw-build; do
       r=0; "$E" generate "$MODEL" "prompts/$p.txt" --n=128 --draft=3 --verify --pin --slots=$slots --trace="$out/$p.trace" > "$out/$p.txt" 2> "$out/$p.err" || r=1
       cmp -s "$out/$p.trace" "tests/traces/$p.trace" || r=1
