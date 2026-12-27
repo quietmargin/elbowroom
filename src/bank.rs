@@ -25,9 +25,13 @@ struct DevPlan {
     /// per key the slot or -1; per slot the key or -1
     slot_tab: Shared<i32>,
     key_tab: Shared<i32>,
-    /// the slots in the order the device takes them for a missing expert, and its place in that list
+    /// the slots in the order the device takes them for a missing expert
     victims: Shared<i32>,
-    cursor: Shared<i32>,
+    /// the device's place in that list, for the device alone. In shared memory, with the host setting it to 0 for each
+    /// step, a step now and then went on from the place of the step before: `settle` waits for the log, not for this
+    cursor: DevBuf<i32>,
+    /// the next plan is the first of a step and starts at the head of the list
+    restart: bool,
     /// layers whose plan the host has not followed yet
     pending: usize,
     /// what a plan leaves for the fetch after it: where each missing expert is and goes, and how many
@@ -289,7 +293,8 @@ impl ExpertBank {
             slot_tab: gpu.shared(filled.len())?,
             key_tab: gpu.shared(max_slots)?,
             victims: gpu.shared(max_slots)?,
-            cursor: gpu.shared(1)?,
+            cursor: gpu.alloc(1)?,
+            restart: true,
             pending: 0,
             src_off: gpu.alloc(64)?,
             dst: gpu.alloc(64)?,
@@ -312,7 +317,7 @@ impl ExpertBank {
     /// slots first, then the `VICTIMS_IN_ORDER` slots with the largest age / 2^class, oldest use first among
     /// equals, then the rest. Every plan of the step before must have been followed (`follow`).
     pub fn begin_step(&mut self) -> Result<(), String> {
-        let Some(d) = &self.dev else { return Ok(()) };
+        let Some(d) = &mut self.dev else { return Ok(()) };
         if d.pending != 0 {
             return Err("a step began before the host followed the plans of the step before".into());
         }
@@ -334,7 +339,7 @@ impl ExpertBank {
         let mut list: Vec<i32> = (self.key_of.len()..self.n_slots).map(|s| s as i32).collect();
         list.extend(order.iter().map(|o| o.2));
         d.victims.write(&list);
-        d.cursor.set(0, 0);
+        d.restart = true;
         Ok(())
     }
 
@@ -366,6 +371,7 @@ impl ExpertBank {
             &d.victims,
             self.n_slots,
             &d.cursor,
+            std::mem::take(&mut d.restart),
             slots,
             uniq,
             log,

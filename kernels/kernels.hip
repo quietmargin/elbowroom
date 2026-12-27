@@ -722,11 +722,11 @@ extern "C" __global__ void elb_fetch(const elb_u128 * __restrict__ src, const ui
 // Where the experts that elb_route chose are in the bank, with no word from the host. ids are the n_sel choices
 // of a layer whose keys start at key0. slot_tab[key] is the slot of an expert or -1, key_tab[slot] the key in a
 // slot or -1. An expert that is not in the bank takes the next slot of `victims` (a ring, *cursor the next
-// entry) that holds no expert of these choices; a elb_fetch after this kernel copies it there from pinned host
-// memory, where the record of a key starts at key * slot16 * 16 bytes: its lists are src_off and dst, and
-// *n_fetch the count. Writes slots[sel], the list elb_mv_q6_k takes (n_sel entries, a slot of -1 after the last
-// used one), and log: the count of copies, then (expert, slot) of each. A count of -2: no slot was free. The
-// count is written last. One block of 64 threads; n_sel <= 64.
+// entry, set to its start first with restart) that holds no expert of these choices; a elb_fetch after this
+// kernel copies it there from pinned host memory, where the record of a key starts at key * slot16 * 16 bytes:
+// its lists are src_off and dst, and *n_fetch the count. Writes slots[sel], the list elb_mv_q6_k takes (n_sel
+// entries, a slot of -1 after the last used one), and log: the count of copies, then (expert, slot) of each. A
+// count of -2: no slot was free. The count is written last. One block of 64 threads; n_sel <= 64.
 // held and brought, if given: the entries of uniq again in two lists of the same form, the experts that were in
 // the bank and the ones the fetch copies, so that the products of the first need not wait for the fetch.
 extern "C" __global__ void elb_plan(const int * __restrict__ ids, int n_sel, int key0, int n_expert, int * __restrict__ slot_tab,
@@ -734,7 +734,7 @@ extern "C" __global__ void elb_plan(const int * __restrict__ ids, int n_sel, int
                                     int * __restrict__ slots, int * __restrict__ uniq, int * __restrict__ log,
                                     uint64_t * __restrict__ src_off, uint64_t * __restrict__ dst, int * __restrict__ n_fetch,
                                     const uint64_t * __restrict__ chunks, int per_chunk, size_t slot16, int * __restrict__ held,
-                                    int * __restrict__ brought) {
+                                    int * __restrict__ brought, int restart) {
     __shared__ int sid[64];
     __shared__ int sslot[64];
     __shared__ int first[64];
@@ -750,6 +750,9 @@ extern "C" __global__ void elb_plan(const int * __restrict__ ids, int n_sel, int
     if (i == 0) {
         int nm = 0;
         bool full = false;
+        if (restart) {
+            *cursor = 0;
+        }
         for (int s = 0; s < n_sel; ++s) {
             if (sslot[s] >= 0) {
                 continue;

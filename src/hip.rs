@@ -1900,7 +1900,8 @@ impl Gpu {
         key_tab: &Shared<i32>,
         victims: &Shared<i32>,
         n_victims: usize,
-        cursor: &Shared<i32>,
+        cursor: &DevBuf<i32>,
+        restart: bool,
         slots: &DevBuf<i32>,
         uniq: &DevBuf<i32>,
         log: &DevBuf<i32>,
@@ -1936,7 +1937,7 @@ impl Gpu {
                     key_tab.mem.dev,
                     victims.mem.dev,
                     nv,
-                    cursor.mem.dev,
+                    cursor.ptr,
                     slots.ptr,
                     uniq.ptr,
                     log.ptr,
@@ -1947,7 +1948,8 @@ impl Gpu {
                     per,
                     slot16,
                     held,
-                    brought
+                    brought,
+                    restart as i32
                 ],
             )
         }
