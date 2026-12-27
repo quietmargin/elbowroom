@@ -107,6 +107,23 @@ With all of them, prompts of 7,000 to 15,000 tokens are read at 3,038 to 3,149 t
 - **Page-locked experts were in RAM twice,** once in the page cache. Giving the file's pages back freed over 20 GB and shortened the pauses seen when a desktop program wants memory.
 - **The driver pauses the queue now and then** when the machine is short of memory. That shows as a slow moment in a reply.
 
+## What the checks can see
+
+Faults put into the kernels on purpose, and which check noticed. `check-exact` compares the distance from a pass in 64-bit arithmetic with llama.cpp's distance; the figure is the ratio after layer 0, on a text and on a prompt with an image, its rows included. Unbroken builds give up to 1.02, and the limit is 1.1.
+
+| fault | ratio | `check-exact` | check of that layer |
+|---|--:|---|---|
+| 8-bit rounding cut off | 3.8 to 4.7 | over the limit | not tried |
+| one expert left out | 1.8 to 2.0 | over the limit | `check-ffn` |
+| delta-net decay 1% off | 1.13 to 1.32 | over the limit | `check-gdn` |
+| delta-net decay 0.1% off | 1.02 to 1.09 | not seen | not tried |
+| attention scores 5% off | unchanged | not seen | `check-attn` |
+| rotation of attention's positions 1% off | unchanged | not seen | `check-attn` |
+
+- **Whole passes hide small faults** in all but the first layers: the rounding of the layers before is larger.
+- **The same top token as llama.cpp is no test on a short prompt.** On 122 tokens the pass in 64-bit arithmetic agreed with llama.cpp on 112, with the engine on 114.
+- **Few tokens mislead.** 20 tokens of text around an image gave a mean ratio of 1.33 over the layers, 68 and 92 around the same image 1.01.
+
 ## Traps in measuring
 
 - The first run of a series is slower. Compare from the second on, and run both builds within the same hour.
