@@ -79,7 +79,8 @@ tools/check.sh gate base.bin base-256.bin
 | `ELBOW_ROUTE_LOG=<file>`, then `bank-replay <file>` | what another number of slots or another cache rule would copy, without running the model |
 | `check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram` | one kind of layer against a dump from llama.cpp (`tools/dump-ref.cpp`) |
 | `tools/compare-kernels.py <commit>` | which kernels compile to other machine code than at a commit; for moved code and ports. Needs no card |
-| `check-exact` | the engine and llama.cpp against a pass in 64-bit arithmetic |
+| `check-exact` | the engine and llama.cpp against a pass in 64-bit arithmetic, on a dump of a prompt with 30 tokens of text or more; fewer give no verdict. Fails if the engine is clearly further from it than llama.cpp. A small fault in a later layer, such as attention, does not show here: use the check of that layer |
+| `check-forward`, `check-image` | the whole pass, or a prompt with an image, beside llama.cpp's. They only report the distance, but `check-image --gpu` fails if an image read at once and in steps leaves different bits |
 | `bench-launch`, `bench-merge`, `bench-overlap`, `bench-free` | what the card itself costs: a launch, a merge, a copy beside a product, a freed buffer. No model needed |
 
 `target/release/elbowroom` without arguments lists everything.

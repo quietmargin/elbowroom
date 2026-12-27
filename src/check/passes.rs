@@ -9,7 +9,8 @@ use crate::refdump::Dump;
 use std::path::Path;
 
 /// The whole forward pass over the tokens of a --steps dump. Nothing comes from the dump but the tokens:
-/// every layer reads what the engine's own layers before it wrote.
+/// every layer reads what the engine's own layers before it wrote. It reports and gives no verdict: llama.cpp's own
+/// rounding moves its output as far as the engine's does. `check_exact` holds both against the exact result.
 pub fn check_forward(model_path: &str, dump_dir: &str, on_gpu: bool) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
@@ -72,11 +73,18 @@ pub fn check_forward(model_path: &str, dump_dir: &str, on_gpu: bool) -> Result<(
     let mut w = Worst::default();
     w.add(&last.0, &want);
     println!("last token against llama.cpp's own logits: relative error {:.1e}, top token {} and {}", w.0, argmax(&last.0), argmax(&want));
-    if kl_sum / n as f64 > 0.04 || argmax(&last.0) != argmax(&want) {
-        return Err("check-forward FAILED".into());
-    }
     Ok(())
 }
+
+/// `check_exact` fails when the engine is further from the f64 pass than this many times llama.cpp's distance, over
+/// the tokens of text, after layer 0 or as the mean over the layers. Prompts of 30 to 90 tokens gave at most 1.022 and
+/// 1.102. With faults put in on purpose, a decay in the delta-net 1% off gave 1.13 or more after layer 0. A fault that
+/// first shows in a later layer drowns in the rounding of the layers before it: the checks in `layers` are for that.
+/// An image's rows have no limit: llama.cpp reads them as one batch, which rounds otherwise.
+const MAX_FIRST: f64 = 1.1;
+const MAX_MEAN: f64 = 1.25;
+/// Fewer tokens of text give no verdict: 20 of them once gave a mean of 1.326, and 68 and 92 with the same image 1.01.
+const MIN_TEXT: usize = 30;
 
 /// What one contender of `check_exact` has for one cell: the streams after each layer and the head's input.
 /// A part it does not have is empty.
@@ -103,7 +111,8 @@ fn dump_row(all: &[f32], wide: usize, col: usize, of: usize) -> Vec<f32> {
 
 /// llama.cpp and the engine against the forward pass in f64 (`exact::Exact`), on a --steps dump of dump-ref
 /// (with `batch_dir`, also a dump of the same prompt decoded as one batch) or on a dump of dump-image.
-/// Nothing comes from a dump but the tokens and the image's rows; it says who is nearer, and fails nothing.
+/// Nothing comes from a dump but the tokens and the image's rows. It fails when the engine is clearly further from
+/// the f64 pass than llama.cpp, see `MAX_FIRST`.
 pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, llama_rounding: bool, on_gpu: bool) -> Result<(), String> {
     use crate::exact::{Exact, Rounding};
     let g = Gguf::open(Path::new(model_path))?;
@@ -261,6 +270,51 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
             println!("  {part:52} {:5} {} {kl}", mine.len(), cols.iter().map(|c| c.0.as_str()).collect::<Vec<_>>().join(" "));
             println!("  {:52} {:5} {}", "", "", cols.iter().map(|c| c.1.as_str()).collect::<Vec<_>>().join(" "));
         }
+    }
+    if llama_rounding {
+        // this pass rounds as llama.cpp does, which is no fair ground for a verdict
+        return Ok(());
+    }
+
+    let fork = &all[0].1;
+    println!("the engine's distance over llama.cpp's, geometric mean over the cells:");
+    let mut failed = false;
+    for (name, got) in all[1..].iter().filter(|(name, _)| !name.starts_with("llama.cpp")) {
+        // per layer, the mean of the ratio's logarithm over the cells of text or over an image's rows
+        let log_ratios = |image: bool| -> Vec<f64> {
+            let of_layer = |il: usize| {
+                let logs: Vec<f64> = (0..cells.len())
+                    .filter(|c| (cells[*c].0 == 1) == image)
+                    .filter_map(|c| {
+                        let (mine, theirs) = (got[c].layers.get(il)?, fork[c].layers.get(il)?);
+                        (mine.len() == wide && theirs.len() == wide)
+                            .then(|| (rel(mine, &want[c].layers[il]).max(1e-12) / rel(theirs, &want[c].layers[il]).max(1e-12)).ln())
+                    })
+                    .collect();
+                (!logs.is_empty()).then(|| logs.iter().sum::<f64>() / logs.len() as f64)
+            };
+            (0..hp.n_layer).filter_map(of_layer).collect()
+        };
+        let mean = |r: &[f64]| (r.iter().sum::<f64>() / r.len() as f64).exp();
+        let text = log_ratios(false);
+        if text.len() != hp.n_layer {
+            return Err(format!("{name}: only {} of {} layers can be compared", text.len(), hp.n_layer));
+        }
+        let (first, all_layers) = (text[0].exp(), mean(&text));
+        println!("  {name:30} text: after layer 0 {first:.3} (limit {MAX_FIRST}), mean over the layers {all_layers:.3} (limit {MAX_MEAN})");
+        // not `>`, so that a NaN fails
+        failed |= !(first <= MAX_FIRST && all_layers <= MAX_MEAN);
+        let rows = log_ratios(true);
+        if !rows.is_empty() {
+            println!("  {:30} the image's rows, no limit: {:.3}, {:.3}", "", rows[0].exp(), mean(&rows));
+        }
+    }
+    let n_text = cells.iter().filter(|c| c.0 != 1).count();
+    if n_text < MIN_TEXT {
+        return Err(format!("check-exact: no verdict on {n_text} tokens of text, it takes {MIN_TEXT}"));
+    }
+    if failed {
+        return Err("check-exact FAILED".into());
     }
     Ok(())
 }

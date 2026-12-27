@@ -83,7 +83,8 @@ const USAGE: &str = "usage:
                                           llama.cpp (a --steps dump of dump-ref, with --batch also the same
                                           prompt as one batch, or a dump of dump-image) and the engine against
                                           the forward pass in f64; --llama-rounding rounds in it what llama.cpp
-                                          rounds. Says who is nearer, fails nothing
+                                          rounds. Fails if the engine is clearly further from it than llama.cpp
+                                          (not with --llama-rounding), and with fewer than 30 tokens of text
   elbowroom check-image <model.gguf> <dump dir> --attn | --engram
                                           the attention layers, or the engram, piece by piece on a dump made
                                           with --names all (--attn: hc_mixed, Qcur, Kcur, indexer_q,
