@@ -6,7 +6,9 @@
 
 use crate::hip::{DevBuf, Gpu, Kernel, Pinned, Shared};
 use crate::model::FfnWeights;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const N_CLASS: usize = 8;
@@ -54,7 +56,107 @@ fn route_log(line: std::fmt::Arguments) {
     }
 }
 
+/// The banks of the trunk's layers: one per size of expert, as the slots of a bank are all of one size. Each has the
+/// same number of slots per layer, and they get and give back memory together.
+pub struct Banks {
+    banks: Vec<Rc<RefCell<ExpertBank>>>,
+    /// slots per layer that `drop_chunk` leaves
+    least: usize,
+}
+
+impl Banks {
+    /// `slot_bytes`: the size of an expert in each layer; `per_layer`: slots per layer. With `pin` every expert gets
+    /// page-locked host memory. `elastic`: an allocation holds one slot per layer, for `add_chunk` and `drop_chunk`,
+    /// and no bank gets fewer slots than `step`, the most experts a step of one layer uses.
+    pub fn new(gpu: &Gpu, slot_bytes: &[usize], per_layer: usize, n_expert: usize, step: usize, pin: bool, elastic: bool) -> Result<Banks, String> {
+        let mut sizes: Vec<(usize, Vec<usize>)> = Vec::new();
+        for (il, &bytes) in slot_bytes.iter().enumerate() {
+            match sizes.iter_mut().find(|s| s.0 == bytes) {
+                Some(s) => s.1.push(il),
+                None => sizes.push((bytes, vec![il])),
+            }
+        }
+        // a bank of few layers needs more slots per layer to hold a step's experts
+        let least = sizes.iter().map(|s| step.div_ceil(s.1.len())).max().unwrap_or(1);
+        let per_layer = if elastic { per_layer.max(least) } else { per_layer };
+        let bank = |(bytes, layers): (usize, Vec<usize>)| {
+            let n = layers.len();
+            ExpertBank::new(gpu, bytes, n * per_layer, n_expert, layers, pin, elastic.then_some(n)).map(|b| Rc::new(RefCell::new(b)))
+        };
+        Ok(Banks { banks: sizes.into_iter().map(bank).collect::<Result<_, _>>()?, least })
+    }
+
+    /// The bank that holds the experts of layer `il`.
+    pub fn of(&self, il: usize) -> Rc<RefCell<ExpertBank>> {
+        self.banks.iter().find(|b| b.borrow().layers.contains(&il)).expect("`new` gives every layer a bank").clone()
+    }
+
+    fn sum(&self, f: impl Fn(&ExpertBank) -> usize) -> usize {
+        self.banks.iter().map(|b| f(&b.borrow())).sum()
+    }
+
+    /// Slots of all layers.
+    pub fn n_slots(&self) -> usize {
+        self.sum(|b| b.n_slots)
+    }
+
+    /// Experts copied into the banks so far, and into the page-locked memory.
+    pub fn uploads(&self) -> usize {
+        self.sum(|b| b.uploads)
+    }
+
+    pub fn pinned(&self) -> usize {
+        self.sum(|b| b.pinned)
+    }
+
+    pub fn can_fetch(&self) -> bool {
+        self.banks.iter().all(|b| b.borrow().can_fetch())
+    }
+
+    /// Bytes `add_chunk` takes.
+    pub fn chunk_bytes(&self) -> usize {
+        self.sum(ExpertBank::chunk_bytes)
+    }
+
+    /// One more slot per layer.
+    pub fn add_chunk(&self, gpu: &Gpu) -> Result<(), String> {
+        self.banks.iter().try_for_each(|b| b.borrow_mut().add_chunk(gpu))
+    }
+
+    /// Gives back a slot per layer; false when a step needs those left. See `ExpertBank::drop_chunk`.
+    pub fn drop_chunk(&self, gpu: &Gpu) -> Result<bool, String> {
+        if self.banks.iter().any(|b| b.borrow().chunks.len() <= self.least) {
+            return Ok(false);
+        }
+        self.banks.iter().try_fold(true, |all, b| Ok(b.borrow_mut().drop_chunk(gpu)? && all))
+    }
+
+    /// `ExpertBank::begin_step` for every bank.
+    pub fn begin_step(&self) -> Result<(), String> {
+        route_log(format_args!("S {}", self.n_slots()));
+        self.banks.iter().try_for_each(|b| b.borrow_mut().begin_step())
+    }
+
+    /// Fills the page-locked memory (`ExpertBank::pin_all`), then the device plans. `layers`: the weights of all layers.
+    pub fn pin_all(&self, gpu: &Gpu, layers: &[&FfnWeights], done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
+        for bank in &self.banks {
+            let mut bank = bank.borrow_mut();
+            let own: Vec<&FfnWeights> = bank.layers.iter().map(|&il| layers[il]).collect();
+            bank.pin_all(&own, &done)?;
+            bank.plan_on_device(gpu)?;
+        }
+        Ok(())
+    }
+
+    /// `ExpertBank::fetch_cost` of the first bank.
+    pub fn fetch_cost(&self, gpu: &Gpu, blocks: usize, n: usize) -> Result<f64, String> {
+        self.banks[0].borrow().fetch_cost(gpu, blocks, n)
+    }
+}
+
 pub struct ExpertBank {
+    /// the layers whose experts it holds
+    layers: Vec<usize>,
     /// the slots, `per_chunk` in each allocation; with several, the last can be given back and others added
     chunks: Vec<DevBuf<u8>>,
     per_chunk: usize,
@@ -63,7 +165,7 @@ pub struct ExpertBank {
     pub slot_bytes: usize,
     n_slots: usize,
     n_expert: usize,
-    /// key = layer * n_expert + expert
+    /// key = place in `layers` * n_expert + expert
     slot_of: HashMap<usize, usize>,
     /// per filled slot: its key, its class as of its last use, and when that was in the order of all uses
     key_of: Vec<usize>,
@@ -86,19 +188,29 @@ pub struct ExpertBank {
 }
 
 impl ExpertBank {
-    /// `pin_layers`: layers whose experts get page-locked host memory, filled on first use; 0 for none, then
-    /// misses are copied from the model file's mapping.
+    /// A bank for the experts of `layers`, `slot_bytes` each.
+    /// `pin`: the experts get page-locked host memory, filled on first use; else misses are copied from the model
+    /// file's mapping.
     /// `per_chunk`: slots per allocation; `n_slots` is rounded down to whole allocations. None for one allocation.
-    pub fn new(gpu: &Gpu, slot_bytes: usize, n_slots: usize, n_expert: usize, pin_layers: usize, per_chunk: Option<usize>) -> Result<ExpertBank, String> {
+    pub fn new(
+        gpu: &Gpu,
+        slot_bytes: usize,
+        n_slots: usize,
+        n_expert: usize,
+        layers: Vec<usize>,
+        pin: bool,
+        per_chunk: Option<usize>,
+    ) -> Result<ExpertBank, String> {
         let per_chunk = per_chunk.unwrap_or(n_slots).max(1);
         let n_chunks = (n_slots / per_chunk).clamp(1, MAX_CHUNKS);
-        let host = if pin_layers > 0 {
-            let keys = pin_layers * n_expert;
+        let host = if pin {
+            let keys = layers.len() * n_expert;
             Some((gpu.pin(keys * slot_bytes)?, vec![false; keys], gpu.kernel("elb_fetch")?, gpu.shared(64)?, gpu.shared(64)?))
         } else {
             None
         };
         let mut bank = ExpertBank {
+            layers,
             host,
             dev: None,
             pinned: 0,
@@ -124,6 +236,12 @@ impl ExpertBank {
         Ok(bank)
     }
 
+    /// The first key of layer `il`.
+    fn key0(&self, il: usize) -> Result<usize, String> {
+        let at = self.layers.iter().position(|l| *l == il).ok_or_else(|| format!("layer {il} has another expert bank"))?;
+        Ok(at * self.n_expert)
+    }
+
     /// Whether every expert is in page-locked memory, so that `fetch_to` can copy any of them.
     pub fn can_fetch(&self) -> bool {
         self.host.as_ref().is_some_and(|h| self.pinned == h.1.len())
@@ -132,12 +250,12 @@ impl ExpertBank {
     /// The device address of expert `e` of layer `il`, if the bank holds it. With plans made on the device, only
     /// right once the host has followed them.
     pub fn addr_of(&self, il: usize, e: usize) -> Option<u64> {
-        self.slot_of.get(&(il * self.n_expert + e)).map(|s| self.addr(*s))
+        self.slot_of.get(&(self.key0(il).ok()? + e)).map(|s| self.addr(*s))
     }
 
     /// Where the record of expert `e` of layer `il` starts in the page-locked memory, in units of 16 bytes.
-    pub fn record_of(&self, il: usize, e: usize) -> u64 {
-        ((il * self.n_expert + e) * (self.slot_bytes / 16)) as u64
+    pub fn record_of(&self, il: usize, e: usize) -> Result<u64, String> {
+        Ok(((self.key0(il)? + e) * (self.slot_bytes / 16)) as u64)
     }
 
     /// Launches the copy of `n` experts from page-locked memory to device addresses outside the bank: expert m
@@ -151,10 +269,6 @@ impl ExpertBank {
     /// What the kernels take to find a slot: the list of allocations and the slots in each.
     pub fn mem(&self) -> (&DevBuf<u64>, usize) {
         (&self.table, self.per_chunk)
-    }
-
-    pub fn n_slots(&self) -> usize {
-        self.n_slots
     }
 
     /// Bytes of one allocation: what `drop_chunk` gives back.
@@ -213,13 +327,13 @@ impl ExpertBank {
         self.class_of[slot] = (self.crf[key].log2() as usize).min(N_CLASS - 1) as u8;
     }
 
-    /// The slot to give up: per class the least recently used one that this step does not use, then the one
-    /// with the largest age / 2^class.
-    fn victim(&self, il: usize, chosen: &[u32]) -> Option<usize> {
+    /// The slot to give up for the layer at place `at`: per class the least recently used one that this step does
+    /// not use, then the one with the largest age / 2^class.
+    fn victim(&self, at: usize, chosen: &[u32]) -> Option<usize> {
         let mut cand = [usize::MAX; N_CLASS];
         for s in 0..self.key_of.len() {
             let key = self.key_of[s];
-            if key / self.n_expert == il && chosen.contains(&((key % self.n_expert) as u32)) {
+            if key / self.n_expert == at && chosen.contains(&((key % self.n_expert) as u32)) {
                 continue;
             }
             let c = self.class_of[s] as usize;
@@ -244,10 +358,13 @@ impl ExpertBank {
 
     /// Fills the page-locked memory with every expert of the given layers, on several threads. `done` gets each
     /// layer's matrices once all of its experts are copied.
-    pub fn pin_all(&mut self, layers: &[&FfnWeights], gate_bytes: usize, down_bytes: usize, done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
+    fn pin_all(&mut self, layers: &[&FfnWeights], done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
         let Some((mem, filled, ..)) = &mut self.host else { return Err("no page-locked memory".into()) };
         let (slot_bytes, ne) = (self.slot_bytes, self.n_expert);
-        if layers.len() * ne != filled.len() || filled.len() * slot_bytes != mem.len() || 2 * gate_bytes + down_bytes != slot_bytes {
+        let gate_bytes = layers.first().map_or(0, |w| w.gate_exps.len() / ne);
+        let down_bytes = slot_bytes.saturating_sub(2 * gate_bytes);
+        let same = |w: &&FfnWeights| [w.gate_exps, w.up_exps, w.down_exps].map(|p| p.len()) == [gate_bytes, gate_bytes, down_bytes].map(|b| b * ne);
+        if layers.len() * ne != filled.len() || filled.len() * slot_bytes != mem.len() || !layers.iter().all(same) {
             return Err("the layers do not match the page-locked memory".into());
         }
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
@@ -321,7 +438,6 @@ impl ExpertBank {
         if d.pending != 0 {
             return Err("a step began before the host followed the plans of the step before".into());
         }
-        route_log(format_args!("S {}", self.n_slots));
         let mut order: Vec<(f64, u64, i32)> = (0..self.key_of.len())
             .map(|s| {
                 let key = self.key_of[s];
@@ -357,6 +473,7 @@ impl ExpertBank {
         log: &DevBuf<i32>,
         split: bool,
     ) -> Result<Option<(DevBuf<i32>, DevBuf<i32>)>, String> {
+        let key0 = self.key0(il)?;
         let (Some(d), Some((mem, _, k_fetch, ..))) = (&mut self.dev, &self.host) else { return Err("the device does not plan for this bank".into()) };
         d.pending += 1;
         let lists = (&d.src_off, &d.dst, &d.n_fetch);
@@ -364,7 +481,7 @@ impl ExpertBank {
             &d.k,
             ids,
             n_sel,
-            il * self.n_expert,
+            key0,
             self.n_expert,
             &d.slot_tab,
             &d.key_tab,
@@ -387,16 +504,17 @@ impl ExpertBank {
     /// The host's side of a plan the device made for layer `il`: the use counts of `plan`, and the experts the
     /// device copied, as (expert, slot) in its order.
     pub fn follow(&mut self, il: usize, experts: &[u32], t: usize, copied: &[(u32, usize)]) -> Result<(), String> {
+        let key0 = self.key0(il)?;
         let Some(d) = &mut self.dev else { return Err("the device does not plan for this bank".into()) };
         d.pending -= 1;
         route_log(format_args!("F {il} {t} {} {}", copied.len(), experts.iter().map(|e| e.to_string()).collect::<Vec<_>>().join(" ")));
-        let keys = (il + 1) * self.n_expert;
+        let (at, keys) = (key0 / self.n_expert, key0 + self.n_expert);
         if self.crf.len() < keys {
             self.crf.resize(keys, 0.0);
             self.last_use.resize(keys, 0);
-            self.clock.resize(il + 1, 0);
+            self.clock.resize(at + 1, 0);
         }
-        self.clock[il] += t as u64;
+        self.clock[at] += t as u64;
         let mut uniq: Vec<u32> = Vec::with_capacity(experts.len());
         for &e in experts {
             if e as usize >= self.n_expert {
@@ -407,17 +525,17 @@ impl ExpertBank {
             }
         }
         for &e in &uniq {
-            let key = il * self.n_expert + e as usize;
-            let decayed = self.crf[key] * (-((self.clock[il] - self.last_use[key]) as f32) / HALF_LIFE).exp2();
+            let key = key0 + e as usize;
+            let decayed = self.crf[key] * (-((self.clock[at] - self.last_use[key]) as f32) / HALF_LIFE).exp2();
             self.crf[key] = decayed + 1.0;
-            self.last_use[key] = self.clock[il];
+            self.last_use[key] = self.clock[at];
             if !copied.iter().any(|c| c.0 == e) {
                 let slot = *self.slot_of.get(&key).ok_or("the host's record of the bank does not match the device's")?;
                 self.touch(slot, key);
             }
         }
         for &(e, slot) in copied {
-            let key = il * self.n_expert + e as usize;
+            let key = key0 + e as usize;
             if slot == self.key_of.len() && slot < self.n_slots {
                 self.key_of.push(key);
                 self.class_of.push(0);
@@ -457,13 +575,14 @@ impl ExpertBank {
         if 2 * gate_bytes + down_bytes != self.slot_bytes {
             return Err("the expert does not fit the bank's slots".into());
         }
-        let keys = (il + 1) * self.n_expert;
+        let key0 = self.key0(il)?;
+        let (at, keys) = (key0 / self.n_expert, key0 + self.n_expert);
         if self.crf.len() < keys {
             self.crf.resize(keys, 0.0);
             self.last_use.resize(keys, 0);
-            self.clock.resize(il + 1, 0);
+            self.clock.resize(at + 1, 0);
         }
-        self.clock[il] += t as u64;
+        self.clock[at] += t as u64;
         let mut uniq: Vec<u32> = Vec::with_capacity(experts.len());
         for &e in experts {
             if !uniq.contains(&e) {
@@ -473,10 +592,10 @@ impl ExpertBank {
         // count the use of every chosen expert and refresh the cached ones before any victim is picked
         let mut misses = Vec::new();
         for &e in &uniq {
-            let key = il * self.n_expert + e as usize;
-            let decayed = self.crf[key] * (-((self.clock[il] - self.last_use[key]) as f32) / HALF_LIFE).exp2();
+            let key = key0 + e as usize;
+            let decayed = self.crf[key] * (-((self.clock[at] - self.last_use[key]) as f32) / HALF_LIFE).exp2();
             self.crf[key] = decayed + 1.0;
-            self.last_use[key] = self.clock[il];
+            self.last_use[key] = self.clock[at];
             match self.slot_of.get(&key) {
                 Some(&slot) => self.touch(slot, key),
                 None => misses.push(e),
@@ -484,14 +603,14 @@ impl ExpertBank {
         }
         let mut fetch = Vec::new();
         for e in misses {
-            let key = il * self.n_expert + e as usize;
+            let key = key0 + e as usize;
             let slot = if self.key_of.len() < self.n_slots {
                 self.key_of.push(key);
                 self.class_of.push(0);
                 self.stamp.push(0);
                 self.key_of.len() - 1
             } else {
-                let slot = self.victim(il, &uniq).ok_or("the expert bank is smaller than one step's experts")?;
+                let slot = self.victim(at, &uniq).ok_or("the expert bank is smaller than one step's experts")?;
                 self.slot_of.remove(&self.key_of[slot]);
                 self.key_of[slot] = key;
                 slot
@@ -499,7 +618,7 @@ impl ExpertBank {
             self.slot_of.insert(key, slot);
             self.touch(slot, key);
             self.uploads += 1;
-            let (e, at) = (e as usize, self.addr(slot));
+            let (e, addr) = (e as usize, self.addr(slot));
             let parts = [
                 &w.gate_exps[e * gate_bytes..(e + 1) * gate_bytes],
                 &w.up_exps[e * gate_bytes..(e + 1) * gate_bytes],
@@ -516,7 +635,7 @@ impl ExpertBank {
                         filled[key] = true;
                         self.pinned += 1;
                     }
-                    fetch.push((key * self.slot_bytes, at));
+                    fetch.push((key * self.slot_bytes, addr));
                 }
                 _ => {
                     let mut off = (slot % self.per_chunk) * self.slot_bytes;
@@ -536,6 +655,6 @@ impl ExpertBank {
                 gpu.fetch(k, mem, part, self.slot_bytes, src_off, dst_off, FETCH_BLOCKS)?;
             }
         }
-        Ok(experts.iter().map(|&e| self.slot_of[&(il * self.n_expert + e as usize)] as i32).collect())
+        Ok(experts.iter().map(|&e| self.slot_of[&(key0 + e as usize)] as i32).collect())
     }
 }

@@ -7,7 +7,7 @@
 //! picks the attention cells once a sequence is past the cell limit, and downloads the logits when asked.
 
 use crate::attn::{self, AttnState};
-use crate::bank::ExpertBank;
+use crate::bank::Banks;
 use crate::engram::{self, EngramState};
 use crate::ffn;
 use crate::gdn::{self, GdnState};
@@ -23,8 +23,6 @@ use crate::hip::{DevBuf, Gpu, LayerOut, T_MAX, WIDE_MAX};
 use crate::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Model};
 use crate::quant::matvec_q8_0;
 use crate::vision::Vision;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 /// What one token produced.
 pub struct Step {
@@ -190,8 +188,8 @@ pub struct GpuForward<'a> {
     k_engram: EngramKernels,
     mixers: Vec<GpuMixer>,
     ffn: Vec<GpuFfn<'a>>,
-    /// the experts of all trunk layers share one bank
-    bank: Rc<RefCell<ExpertBank>>,
+    /// where the experts of the trunk layers are on the device
+    banks: Banks,
     engram: GpuEngram<'a>,
     /// the residual streams of the last step and of the one before, [T_MAX][hc][n_embd] each; a step writes the
     /// buffer the last one did not
@@ -307,29 +305,20 @@ impl<'a> GpuForward<'a> {
         let gpu = hc.gpu();
         let mut mixers = Vec::with_capacity(hp.n_layer);
         let mut ffn = Vec::with_capacity(hp.n_layer);
-        let (gate_bytes, down_bytes) = m.expert_bytes(false);
-        let bank = Rc::new(RefCell::new(ExpertBank::new(
-            gpu,
-            2 * gate_bytes + down_bytes,
-            n_slots * hp.n_layer,
-            hp.n_expert,
-            if pin { hp.n_layer } else { 0 },
-            budget.map(|_| hp.n_layer),
-        )?));
+        let banks = Banks::new(gpu, &m.slot_bytes()?, n_slots, hp.n_expert, T_MAX * hp.n_expert_used, pin, budget.is_some())?;
         for il in 0..hp.n_layer {
             mixers.push(if hp.recurrent[il] { GpuMixer::Gdn(GpuGdn::new(gpu, m, il)?) } else { GpuMixer::Attn(GpuAttn::new(gpu, m, il, cap, n_ctx)?) });
-            ffn.push(GpuFfn::with_bank(gpu, m, il, bank.clone())?);
+            ffn.push(GpuFfn::with_bank(gpu, m, il, banks.of(il))?);
         }
         if pin {
             let layers: Vec<_> = ffn.iter().map(|f| f.weights()).collect();
             // held twice, the experts would push the engram table and other programs out of memory
             let keep = std::env::var_os("ELBOW_KEEP_FILE").is_some();
-            bank.borrow_mut().pin_all(&layers, gate_bytes, down_bytes, |part| {
+            banks.pin_all(gpu, &layers, |part| {
                 if !keep {
                     m.g.release(part)
                 }
             })?;
-            bank.borrow_mut().plan_on_device(gpu)?;
         }
         let wide = T_MAX * hp.hc * hp.n_embd;
         let res = [gpu.alloc(wide)?, gpu.alloc(wide)?];
@@ -343,7 +332,7 @@ impl<'a> GpuForward<'a> {
             k_engram: EngramKernels::new(gpu)?,
             mixers,
             ffn,
-            bank,
+            banks,
             engram: GpuEngram::new(gpu, m)?,
             res,
             cur: 0,
@@ -439,7 +428,7 @@ impl<'a> GpuForward<'a> {
         // the rows are on the card while they are read: the bank makes room for them
         if let Some(el) = &self.elastic {
             let gpu = self.hc.gpu();
-            while crate::hip::allocated() + 4 * rows.len() > el.budget && self.bank.borrow_mut().drop_chunk(gpu)? {}
+            while crate::hip::allocated() + 4 * rows.len() > el.budget && self.banks.drop_chunk(gpu)? {}
         }
         let dev = self.hc.gpu().upload(rows)?;
         self.hc.set_rows(Some(dev));
@@ -473,7 +462,7 @@ impl<'a> GpuForward<'a> {
 
     /// Slots of the expert bank now, per layer on average.
     pub fn slots(&self) -> usize {
-        self.bank.borrow().n_slots() / self.m.hp.n_layer
+        self.banks.n_slots() / self.m.hp.n_layer
     }
 
     /// Sets the room of every attention cache to `cap` tokens.
@@ -494,12 +483,10 @@ impl<'a> GpuForward<'a> {
     fn settle(&mut self) -> Result<(), String> {
         let Some(budget) = self.elastic.as_ref().map(|el| el.budget) else { return Ok(()) };
         let gpu = self.hc.gpu();
-        let mut bank = self.bank.borrow_mut();
-        while crate::hip::allocated() > budget && bank.drop_chunk(gpu)? {}
-        while crate::hip::allocated() + bank.chunk_bytes() <= budget {
-            bank.add_chunk(gpu)?;
+        while crate::hip::allocated() > budget && self.banks.drop_chunk(gpu)? {}
+        while crate::hip::allocated() + self.banks.chunk_bytes() <= budget {
+            self.banks.add_chunk(gpu)?;
         }
-        drop(bank);
         if let Some(el) = self.elastic.as_mut() {
             el.settled = crate::hip::allocated();
         }
@@ -523,7 +510,7 @@ impl<'a> GpuForward<'a> {
         gpu.sync()?;
         if let Some(el) = &self.elastic {
             while crate::hip::allocated() + need > el.budget {
-                if !self.bank.borrow_mut().drop_chunk(gpu)? {
+                if !self.banks.drop_chunk(gpu)? {
                     return Err(format!("no device memory left for the image encoder, {} MiB", need >> 20));
                 }
             }
@@ -562,7 +549,7 @@ impl<'a> GpuForward<'a> {
             let twice = 2 * new * m.hp.n_head_kv * m.hp.head_dim;
             let gpu = self.hc.gpu();
             while crate::hip::allocated() + grow + twice > budget {
-                if !self.bank.borrow_mut().drop_chunk(gpu)? {
+                if !self.banks.drop_chunk(gpu)? {
                     return Err(format!("no device memory left for a context of {new} tokens"));
                 }
             }
@@ -590,7 +577,7 @@ impl<'a> GpuForward<'a> {
         }
         // the draft block's cache holds the drafts after these tokens too
         self.fit(self.n + 2 * T_MAX)?;
-        self.bank.borrow_mut().begin_step()?;
+        self.banks.begin_step()?;
         self.see(tokens);
         self.place(tokens, t)?;
         let (wide, nb) = (hp.hc * hp.n_embd, 1 - self.cur);
@@ -668,14 +655,13 @@ impl<'a> GpuForward<'a> {
             self.attn_wide = Some(AttnWide::new(self.hc.gpu(), self.m, self.wide_cap, cells, ctx)?);
         }
         if self.gdn_wide.is_some() {
-            if self.ffn_wide.is_none() && self.bank.borrow().can_fetch() {
+            if self.ffn_wide.is_none() && self.banks.can_fetch() {
                 // a long read failed and took them along
                 let (gpu, m) = (self.hc.gpu(), self.m);
                 if let Some(el) = &self.elastic {
-                    let (gate_bytes, down_bytes) = m.expert_bytes(false);
-                    let need = self.wide_cap * FfnWide::token_bytes(m) + self.wide_scratch * (2 * gate_bytes + down_bytes);
-                    let mut bank = self.bank.borrow_mut();
-                    while crate::hip::allocated() + need > el.budget && bank.drop_chunk(gpu)? {}
+                    let slot_bytes = m.slot_bytes()?.into_iter().max().unwrap_or(0);
+                    let need = self.wide_cap * FfnWide::token_bytes(m) + self.wide_scratch * slot_bytes;
+                    while crate::hip::allocated() + need > el.budget && self.banks.drop_chunk(gpu)? {}
                 }
                 // without them a read is slow but right, so if there is no memory yet the next read tries again
                 self.ffn_wide = FfnWide::new(gpu, m, self.wide_cap, self.wide_scratch).ok();
@@ -691,7 +677,7 @@ impl<'a> GpuForward<'a> {
         }
         gpu.resize(&mut self.res_alt, cap * wide, 0)?;
         self.engram.grow(gpu, m, cap)?;
-        if self.bank.borrow().can_fetch() {
+        if self.banks.can_fetch() {
             self.ffn_wide = Some(FfnWide::new(gpu, m, cap, self.wide_scratch)?);
         }
         self.gdn_wide = Some(GdnWide::new(gpu, m, cap)?);
@@ -788,7 +774,7 @@ impl<'a> GpuForward<'a> {
             let tg = T_MAX.min(t - g);
             // the device's last write of the plan before must have landed before the host starts the list over
             self.hc.gpu().sync()?;
-            self.bank.borrow_mut().begin_step()?;
+            self.banks.begin_step()?;
             let (x, xq) = self.hc.mixed_at(g, tg);
             let parts = self.ffn[il].run_parts(self.hc.gpu(), &self.k_ffn, m, &x, Some(&xq), tg)?.0;
             let out = self.ffn[il].sum(self.hc.gpu(), &self.k_ffn, m, &parts, tg)?;
@@ -860,8 +846,8 @@ impl<'a> GpuForward<'a> {
         let (wide, nb) = (hp.hc * hp.n_embd, 1 - self.cur);
         // the streams of all tokens, for the time of the read; the bank makes room for them first
         if let Some(el) = &self.elastic {
-            let (gpu, mut bank) = (self.hc.gpu(), self.bank.borrow_mut());
-            while crate::hip::allocated() + 4 * t * wide > el.budget && bank.drop_chunk(gpu)? {}
+            let gpu = self.hc.gpu();
+            while crate::hip::allocated() + 4 * t * wide > el.budget && self.banks.drop_chunk(gpu)? {}
         }
         let all = self.hc.gpu().alloc::<f32>(t * wide)?;
         // tokens a layer's experts take at a time; 0 for a wide step's worth, with the buffers as they are
@@ -869,23 +855,21 @@ impl<'a> GpuForward<'a> {
         if let Some(el) = &self.elastic {
             let budget = el.budget;
             let gpu = self.hc.gpu();
-            let mut bank = self.bank.borrow_mut();
-            while crate::hip::allocated() > budget && bank.drop_chunk(gpu)? {}
+            while crate::hip::allocated() > budget && self.banks.drop_chunk(gpu)? {}
             // For the time of the read the expert buffers take more tokens, so an expert's weights are read once
             // for many of them, and the scratch area has a slot for each expert of a layer the bank has none for,
             // so each is fetched once. The bank gives up the room.
             // ELBOW_SCRATCH_FIXED: the buffers stay as they are. ELBOW_FFN_STEP: the most tokens, FFN_STEP if not set.
             if self.ffn_wide.is_some() && std::env::var_os("ELBOW_SCRATCH_FIXED").is_none() {
-                let (gate_bytes, down_bytes) = self.m.expert_bytes(false);
-                let slot_bytes = 2 * gate_bytes + down_bytes;
+                let slot_bytes = self.m.slot_bytes()?.into_iter().max().unwrap_or(0);
                 let per_tok = FfnWide::token_bytes(self.m) + self.hc.keep_bytes();
                 let most = std::env::var("ELBOW_FFN_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(FFN_STEP);
                 let mut step = t.min(most).div_ceil(self.wide_cap).max(1) * self.wide_cap;
                 gpu.sync()?;
                 self.ffn_wide = None;
                 let slots = loop {
-                    let mut slots = (hp.n_expert.saturating_sub(bank.n_slots() / hp.n_layer) + SCRATCH_SPARE).min(hp.n_expert);
-                    while crate::hip::allocated() + step * per_tok + slots * slot_bytes > budget && bank.drop_chunk(gpu)? {
+                    let mut slots = (hp.n_expert.saturating_sub(self.banks.n_slots() / hp.n_layer) + SCRATCH_SPARE).min(hp.n_expert);
+                    while crate::hip::allocated() + step * per_tok + slots * slot_bytes > budget && self.banks.drop_chunk(gpu)? {
                         slots = (slots + 1).min(hp.n_expert);
                     }
                     if crate::hip::allocated() + step * per_tok + slots * slot_bytes <= budget || step == self.wide_cap {
@@ -895,7 +879,6 @@ impl<'a> GpuForward<'a> {
                 };
                 self.ffn_wide = Some(FfnWide::new(gpu, self.m, step, slots)?);
                 if step > self.wide_cap {
-                    drop(bank);
                     self.hc.keep_room(step)?;
                     ffn_step = step;
                 }
@@ -1112,17 +1095,17 @@ impl<'a> GpuForward<'a> {
 
     /// Experts copied to the device so far, over all layers.
     pub fn expert_uploads(&self) -> usize {
-        self.bank.borrow().uploads
+        self.banks.uploads()
     }
 
     /// See `ExpertBank::fetch_cost`.
     pub fn fetch_cost(&self, blocks: usize, n: usize) -> Result<f64, String> {
-        self.bank.borrow().fetch_cost(self.hc.gpu(), blocks, n)
+        self.banks.fetch_cost(self.hc.gpu(), blocks, n)
     }
 
     /// Experts copied into page-locked host memory so far.
     pub fn expert_pins(&self) -> usize {
-        self.bank.borrow().pinned
+        self.banks.pinned()
     }
 
     /// Prints the kernel profile taken with ELBOW_PROFILE set, per token.

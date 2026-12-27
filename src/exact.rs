@@ -6,7 +6,7 @@
 
 use crate::engram;
 use crate::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Hparams, Model};
-use crate::quant::{f16_to_f32, f32_to_f16, q6k_block_ints, Q6Matrix, Q8Matrix, Q6K_BLOCK, Q6K_BLOCK_BYTES, Q8_BLOCK, Q8_BLOCK_BYTES};
+use crate::quant::{f16_to_f32, f32_to_f16, Matrix, Q8Matrix, K_BLOCK, Q8_BLOCK, Q8_BLOCK_BYTES};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Rounding {
@@ -77,7 +77,7 @@ fn stream_norm(x: &[f64], gain: &[f32], n: usize, eps: f64) -> Vec<f64> {
 struct Math(Rounding);
 
 impl Math {
-    /// The input of a product with a Q8_0 (blocks of 32) or Q6_K (blocks of 256) matrix.
+    /// The input of a product with a Q8_0 matrix (blocks of 32) or a Q6_K or Q5_K one (blocks of 256).
     fn act(&self, x: &[f64], block: usize) -> Vec<f64> {
         if self.0 == Rounding::None {
             return x.to_vec();
@@ -119,16 +119,14 @@ impl Math {
         })
     }
 
-    fn mv_q6(&self, w: &Q6Matrix, x: &[f64]) -> Vec<f64> {
+    fn mv_k(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
         assert!(x.len() == w.n_in);
-        let x = self.act(x, Q6K_BLOCK);
-        let bytes = w.row_bytes();
+        let x = self.act(x, K_BLOCK);
         par(w.n_out, |r| {
-            let mut ints = [0i32; Q6K_BLOCK];
             let mut sum = 0f64;
-            for (block, xb) in w.data[r * bytes..(r + 1) * bytes].as_chunks::<Q6K_BLOCK_BYTES>().0.iter().zip(x.as_chunks::<Q6K_BLOCK>().0) {
-                q6k_block_ints(block, &mut ints);
-                sum += f16_to_f32(u16::from_le_bytes([block[208], block[209]])) as f64 * ints.iter().zip(xb).map(|(a, b)| *a as f64 * b).sum::<f64>();
+            for (block, xb) in w.k_blocks(r).zip(x.as_chunks::<K_BLOCK>().0) {
+                sum += block.d as f64 * block.ints.iter().zip(xb).map(|(a, b)| *a as f64 * b).sum::<f64>();
+                sum -= block.dmin as f64 * block.mins.iter().zip(xb.as_chunks::<32>().0).map(|(m, b)| *m as f64 * b.iter().sum::<f64>()).sum::<f64>();
             }
             sum
         })
@@ -314,7 +312,7 @@ fn gdn(hp: &Hparams, math: Math, w: &GdnWeights, st: &mut GdnState, x: &[f64]) -
 }
 
 fn ffn(hp: &Hparams, math: Math, w: &FfnWeights, x: &[f64]) -> Vec<f64> {
-    assert!(!w.q8_experts, "the host path reads Q6_K experts only");
+    assert!(!w.q8_experts(), "the host path does not read Q8_0 experts");
     let (n, ff, k) = (hp.n_embd, hp.n_ff, hp.n_expert_used);
     let logits = math.mv_f(&w.router, x, false);
     let max = logits.iter().fold(f64::NEG_INFINITY, |m, v| m.max(*v));
@@ -328,8 +326,8 @@ fn ffn(hp: &Hparams, math: Math, w: &FfnWeights, x: &[f64]) -> Vec<f64> {
     let silu_pair = |g: Vec<f64>, u: Vec<f64>| -> Vec<f64> { g.iter().zip(&u).map(|(g, u)| g * sigmoid(*g) * u).collect() };
     let mut out = vec![0f64; n];
     for &e in &order {
-        let h = silu_pair(math.mv_q6(&Q6Matrix::of_stack(w.gate_exps, e, n, ff), x), math.mv_q6(&Q6Matrix::of_stack(w.up_exps, e, n, ff), x));
-        let down = math.mv_q6(&Q6Matrix::of_stack(w.down_exps, e, ff, n), &h);
+        let h = silu_pair(math.mv_k(&Matrix::of_stack(w.gate_exps, w.fmt.0, e, n, ff), x), math.mv_k(&Matrix::of_stack(w.up_exps, w.fmt.0, e, n, ff), x));
+        let down = math.mv_k(&Matrix::of_stack(w.down_exps, w.fmt.1, e, ff, n), &h);
         let weight = exp[e] / sum / chosen.max(6.103515625e-5);
         out.iter_mut().zip(&down).for_each(|(o, v)| *o += v * weight);
     }

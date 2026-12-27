@@ -5,6 +5,7 @@
 use crate::hc::HcMix;
 use crate::hip::{DevBuf, Gpu, Kernel, LayerOut, T_MAX};
 use crate::model::Model;
+use crate::quant::Format;
 use std::collections::HashMap;
 
 /// A layer input ([t][n_embd]) quantized on the device: for a Q8_0 product (q0, d0) and for a Q6_K product (qk, dk).
@@ -79,7 +80,7 @@ pub struct GpuHc<'a> {
     k_cat: Kernel,
     mtp: Option<DevMtp>,
     hc: HashMap<String, DevHc>,
-    tok_embd: Option<DevBuf<u8>>,
+    tok_embd: Option<(DevBuf<u8>, Format)>,
     output: Option<DevBuf<u8>>,
     // work buffers
     xn: DevBuf<f32>,
@@ -112,14 +113,15 @@ impl<'a> GpuHc<'a> {
         let lo_stride = (hp.hc_rank + hp.hc).div_ceil(32) * 32;
         let lo = gpu.alloc(T_MAX * lo_stride)?;
         gpu.zero(&lo)?;
+        let embd = if m.tok_embd()?.fmt == Format::Q6K { ["elb_embd_q6_k", "elb_embd_n_q6_k"] } else { ["elb_embd_q8_0", "elb_embd_n_q8_0"] };
         Ok(GpuHc {
             m,
-            k_embd: gpu.kernel("elb_embd_q8_0")?,
+            k_embd: gpu.kernel(embd[0])?,
             k_norm: gpu.kernel("elb_hc_norm")?,
             k_quant: gpu.kernel("elb_quant_q8_0")?,
             k_mv: gpu.kernel("elb_mv_q8_0")?,
             k_mv_rows: gpu.kernel("elb_mv_q8_0_rows")?,
-            k_embd_n: gpu.kernel("elb_embd_n_q8_0")?,
+            k_embd_n: gpu.kernel(embd[1])?,
             k_embd_rows: gpu.kernel("elb_embd_rows")?,
             rows: None,
             cap: T_MAX,
@@ -208,21 +210,22 @@ impl<'a> GpuHc<'a> {
             );
         }
         if self.tok_embd.is_none() {
-            self.tok_embd = Some(self.gpu.upload(self.m.tok_embd()?.data)?);
+            let table = self.m.tok_embd()?;
+            self.tok_embd = Some((self.gpu.upload(table.data)?, table.fmt));
         }
+        let (w, fmt) = self.tok_embd.as_ref().expect("loaded above");
         if tokens.len() > T_MAX {
-            let w = self.tok_embd.as_ref().unwrap();
-            let rows = w.len() / (hp.n_embd / 32 * 34);
+            let rows = w.len() / fmt.bytes(hp.n_embd);
             if tokens.len() > self.cap || tokens.iter().any(|t| *t as usize >= rows) {
                 return Err("embedding: too many tokens for the buffers, or a token out of range".into());
             }
             // kernels of the step before may still read the list
             self.gpu.sync()?;
             self.gpu.put(&self.tok_ids, &tokens.iter().map(|t| *t as i32).collect::<Vec<i32>>())?;
-            return self.gpu.embd_n_q8_0(&self.k_embd_n, w, &self.tok_ids, tokens.len(), hp.n_embd, hp.hc, &res.slice(0, tokens.len() * wide));
+            return self.gpu.embd_n(&self.k_embd_n, w, *fmt, &self.tok_ids, tokens.len(), hp.n_embd, hp.hc, &res.slice(0, tokens.len() * wide));
         }
         for (t, &token) in tokens.iter().enumerate() {
-            self.gpu.embd_q8_0(&self.k_embd, self.tok_embd.as_ref().unwrap(), token, hp.n_embd, hp.hc, &res.slice(t * wide, wide))?;
+            self.gpu.embd(&self.k_embd, w, *fmt, token, hp.n_embd, hp.hc, &res.slice(t * wide, wide))?;
         }
         Ok(())
     }

@@ -7,6 +7,7 @@ use crate::ffn::FfnOut;
 use crate::gpu_hc::MixedQ;
 use crate::hip::{mvw_q6_name, DevBuf, Gpu, Kernel, LayerOut, Shared, MVS_MIN, T_MAX};
 use crate::model::{FfnWeights, Model};
+use crate::quant::Format;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -31,6 +32,9 @@ pub struct FfnKernels {
     mvq_down: Kernel,
     mvqs2: Kernel,
     mvqs: Kernel,
+    // the same for a gate and an up in Q5_K
+    mvq_in_q5: Kernel,
+    mvqs2_q5: Kernel,
 }
 
 impl FfnKernels {
@@ -43,6 +47,8 @@ impl FfnKernels {
             mvq_down: gpu.kernel("elb_mvq_q6_k_b1")?,
             mvqs2: gpu.kernel("elb_mvqs2_q6_k")?,
             mvqs: gpu.kernel("elb_mvqs_q6_k")?,
+            mvq_in_q5: gpu.kernel("elb_mvq_q5_k_b3")?,
+            mvqs2_q5: gpu.kernel("elb_mvqs2_q5_k")?,
             mv_f32: gpu.kernel("elb_mv_f32")?,
             mv2_f32: gpu.kernel("elb_mv2_f32")?,
             route: gpu.kernel("elb_route")?,
@@ -101,7 +107,7 @@ impl FfnWide {
     pub fn new(gpu: &Gpu, m: &Model, cap: usize, scratch_slots: usize) -> Result<FfnWide, String> {
         let hp = &m.hp;
         let (n, ff, top, ne) = (hp.n_embd, hp.n_ff, hp.n_expert_used, hp.n_expert);
-        let (gate_bytes, down_bytes) = m.expert_bytes(false);
+        let slot_bytes = m.slot_bytes()?.into_iter().max().unwrap_or(0);
         Ok(FfnWide {
             logits: gpu.alloc(cap * ne)?,
             ids: gpu.alloc(cap * top)?,
@@ -127,7 +133,7 @@ impl FfnWide {
             work: gpu.alloc((4 * (ne + cap * top / 256 + 1)).max(3 * (ne + cap * top / 32 + 1)))?,
             src_off: gpu.alloc(ne)?,
             dst: gpu.alloc(ne)?,
-            scratch: gpu.alloc(scratch_slots.max(1) * (2 * gate_bytes + down_bytes))?,
+            scratch: gpu.alloc(scratch_slots.max(1) * slot_bytes)?,
             scratch_slots: scratch_slots.max(1),
             kept_il: usize::MAX,
             slot_exp: vec![None; scratch_slots.max(1)],
@@ -150,8 +156,10 @@ pub struct GpuFfn<'a> {
     gate_up_sh: DevBuf<u8>,
     down_sh: DevBuf<u8>,
     gate_inp_sh: DevBuf<f32>,
-    /// per slot: the expert's gate, up and down matrices, one after the other
-    /// the layer's key in the bank, and the bank, which layers may share
+    /// bytes of an expert's gate (or up) and of its down; a slot has gate, up and down one after the other
+    gate_bytes: usize,
+    down_bytes: usize,
+    /// the layer, and its bank, which layers may share
     il: usize,
     bank: Rc<RefCell<ExpertBank>>,
     // work buffers
@@ -190,8 +198,8 @@ impl<'a> GpuFfn<'a> {
 
     /// A layer with a bank of its own.
     pub fn new(gpu: &Gpu, m: &Model<'a>, il: usize, n_slots: usize) -> Result<GpuFfn<'a>, String> {
-        let (gate_bytes, down_bytes) = m.expert_bytes(m.ffn(il)?.q8_experts);
-        let bank = ExpertBank::new(gpu, 2 * gate_bytes + down_bytes, n_slots, m.hp.n_expert, 0, None)?;
+        let (gate_bytes, down_bytes) = m.expert_bytes(il)?;
+        let bank = ExpertBank::new(gpu, 2 * gate_bytes + down_bytes, n_slots, m.hp.n_expert, vec![il], false, None)?;
         GpuFfn::with_bank(gpu, m, il, Rc::new(RefCell::new(bank)))
     }
 
@@ -199,9 +207,15 @@ impl<'a> GpuFfn<'a> {
     pub fn with_bank(gpu: &Gpu, m: &Model<'a>, il: usize, bank: Rc<RefCell<ExpertBank>>) -> Result<GpuFfn<'a>, String> {
         let w = m.ffn(il)?;
         // values per activation block of the experts' weight type
-        let blk = if w.q8_experts { 32 } else { 256 };
+        let blk = if w.q8_experts() { 32 } else { 256 };
         let (n, ff, top) = (m.hp.n_embd, m.hp.n_ff, m.hp.n_expert_used);
+        if w.fmt.0 == Format::Q5K && (n, ff) != (2048, 512) {
+            return Err(format!("layer {il}: the Q5_K kernels are for experts of 2048 by 512"));
+        }
+        let (gate_bytes, down_bytes) = m.expert_bytes(il)?;
         Ok(GpuFfn {
+            gate_bytes,
+            down_bytes,
             router: gpu.upload(&w.router)?,
             gate_up_sh: gpu.upload(&crate::hip::regroup_q8_0_glu(w.gate_sh.data, w.up_sh.data, w.gate_sh.n_in))?,
             down_sh: gpu.upload(&crate::hip::regroup_q8_0_mat(w.down_sh.data, w.down_sh.n_in))?,
@@ -285,9 +299,9 @@ impl<'a> GpuFfn<'a> {
     pub fn run_parts(&mut self, gpu: &Gpu, k: &FfnKernels, m: &Model, x: &DevBuf<f32>, pre: Option<&MixedQ>, t: usize) -> Result<(LayerOut, Vec<u32>), String> {
         let hp = &m.hp;
         let (n, ff, top, ne) = (hp.n_embd, hp.n_ff, hp.n_expert_used, hp.n_expert);
-        let (gate_bytes, down_bytes) = m.expert_bytes(self.w.q8_experts);
+        let (gate_bytes, down_bytes) = (self.gate_bytes, self.down_bytes);
         let slot_bytes = 2 * gate_bytes + down_bytes;
-        let blk = if self.w.q8_experts { 32 } else { 256 };
+        let blk = if self.w.q8_experts() { 32 } else { 256 };
         let x = x.slice(0, t * n);
 
         // router: which experts, and with what weights
@@ -314,7 +328,7 @@ impl<'a> GpuFfn<'a> {
         let sel = t * top;
         let mut bank = self.bank.borrow_mut();
         // the shared expert's first product and those of the experts in the bank run beside the copies; the rest waits
-        let beside = gpu.overlap() && bank.on_device() && !self.w.q8_experts && gpu.q6_tiles(n, ff) && pre.is_some();
+        let beside = gpu.overlap() && bank.on_device() && !self.w.q8_experts() && self.tiles(gpu, n, ff) && pre.is_some();
         if !beside {
             shared_in()?;
             shared_out()?;
@@ -347,7 +361,7 @@ impl<'a> GpuFfn<'a> {
         let slots = self.slots.dev().slice(0, sel);
         let (gate, up, hidden) = (self.gate.slice(0, sel * ff), self.up.slice(0, sel * ff), self.hidden.slice(0, sel * ff));
         let (hq, hd, down) = (self.hq.slice(0, sel * ff), self.hd.slice(0, sel * ff / blk), self.down.slice(0, sel * n));
-        if self.w.q8_experts {
+        if self.w.q8_experts() {
             let (xq, xd) = (sq.slice(0, t * n), sd.slice(0, t * n / 32));
             gpu.mv_q8_0_sel(&k.mv_q8_sel, bank.mem(), &slots, slot_bytes, 0, &xq, &xd, n, ff, &gate)?;
             gpu.mv_q8_0_sel(&k.mv_q8_sel, bank.mem(), &slots, slot_bytes, gate_bytes, &xq, &xd, n, ff, &up)?;
@@ -362,8 +376,9 @@ impl<'a> GpuFfn<'a> {
                     (xq, xd)
                 }
             };
-            if gpu.q6_tiles(n, ff) {
-                let gate_up = |list: &DevBuf<i32>| gpu.mvqs2_q6_k(&k.mvqs2, bank.mem(), list, sel, slot_bytes, gate_bytes, &xq, &xd, n, ff, &gate, &up);
+            if self.tiles(gpu, n, ff) {
+                let (fmt, kernel) = (self.w.fmt.0, if self.w.fmt.0 == Format::Q5K { &k.mvqs2_q5 } else { &k.mvqs2 });
+                let gate_up = |list: &DevBuf<i32>| gpu.mvqs2_k(kernel, fmt, bank.mem(), list, sel, slot_bytes, gate_bytes, &xq, &xd, n, ff, &gate, &up);
                 if let Some((held, brought)) = &split {
                     gpu.unordered(|| shared_in().and_then(|_| gate_up(held)))?;
                     gate_up(brought)?;
@@ -390,9 +405,14 @@ impl<'a> GpuFfn<'a> {
         Ok((parts, experts))
     }
 
-    /// Whether the layer's experts are Q8_0; a wide step takes Q6_K experts only.
+    /// Whether the products of the Q6_K and Q5_K experts run in tiles.
+    fn tiles(&self, gpu: &Gpu, n: usize, ff: usize) -> bool {
+        self.w.fmt.0 == Format::Q5K || gpu.q6_tiles(n, ff)
+    }
+
+    /// Whether the layer's experts are Q8_0; a wide step takes experts in Q6_K and Q5_K only.
     pub fn q8(&self) -> bool {
-        self.w.q8_experts
+        self.w.q8_experts()
     }
 
     /// `run` for any number of tokens the buffers of `w` hold, with the same values. The host waits for the
@@ -403,10 +423,10 @@ impl<'a> GpuFfn<'a> {
     pub fn run_wide(&mut self, gpu: &Gpu, k: &FfnKernels, m: &Model, x: &DevBuf<f32>, pre: &MixedQ, t: usize, w: &mut FfnWide) -> Result<DevBuf<f32>, String> {
         let hp = &m.hp;
         let (n, ff, top, ne) = (hp.n_embd, hp.n_ff, hp.n_expert_used, hp.n_expert);
-        let (gate_bytes, down_bytes) = m.expert_bytes(false);
+        let (gate_bytes, down_bytes) = (self.gate_bytes, self.down_bytes);
         let slot_bytes = 2 * gate_bytes + down_bytes;
         let sel = t * top;
-        if self.w.q8_experts || self.planned > 0 || sel > w.sels.len() {
+        if self.w.q8_experts() || self.planned > 0 || sel > w.sels.len() {
             return Err("a wide step: Q8_0 experts, an unsettled plan, or too many tokens".into());
         }
         let x = x.slice(0, t * n);
@@ -462,7 +482,7 @@ impl<'a> GpuFfn<'a> {
         for (i, &e) in misses.iter().enumerate() {
             let slot = if i < fetch0 { free[i] } else { (i - fetch0) % w.scratch_slots };
             w.slot_exp[slot] = Some(e);
-            src_off.push(bank.record_of(self.il, e));
+            src_off.push(bank.record_of(self.il, e)?);
             dst.push(slot_addr(slot));
             order.push((e, slot_addr(slot)));
         }
@@ -484,7 +504,7 @@ impl<'a> GpuFfn<'a> {
             fetched += fetch;
         }
         // the down product per round: experts with few selections stay with the wide kernel
-        let tiles = gpu.q6_tiles(n, ff);
+        let tiles = self.tiles(gpu, n, ff);
         let mvs = !tiles && gpu.mvs_on() && ff == 512 && n % 512 == 0;
         let (mut few_addr, mut few_span, mut work) = (Vec::new(), Vec::new(), Vec::new());
         let mut down_plan: Vec<(usize, usize, Vec<(usize, usize)>)> = Vec::new();
@@ -541,10 +561,11 @@ impl<'a> GpuFfn<'a> {
             let (a, sp) = (w.addr.slice(first, count), w.span.slice(2 * first, 2 * count));
             if tiles {
                 let wk = w.work.slice(tile_plan[r].0, tile_plan[r].1);
-                gpu.mvq_q6_k(&k.mvq_in, &a, &sp, &w.sels, sel, &wk, 0, &xq, &xd, n, ff, &gate)?;
-                gpu.mvq_q6_k(&k.mvq_in, &a, &sp, &w.sels, sel, &wk, gate_bytes, &xq, &xd, n, ff, &up)?;
+                let (fmt, k_in) = (self.w.fmt.0, if self.w.fmt.0 == Format::Q5K { &k.mvq_in_q5 } else { &k.mvq_in });
+                gpu.mvq_k(k_in, fmt, &a, &sp, &w.sels, sel, &wk, 0, &xq, &xd, n, ff, &gate)?;
+                gpu.mvq_k(k_in, fmt, &a, &sp, &w.sels, sel, &wk, gate_bytes, &xq, &xd, n, ff, &up)?;
                 gpu.swiglu_q8_k(&k.swiglu_k, &gate, &up, &hidden, &hq, &hd)?;
-                gpu.mvq_q6_k(&k.mvq_down, &a, &sp, &w.sels, sel, &wk, 2 * gate_bytes, &hq, &hd, ff, n, &down)?;
+                gpu.mvq_k(&k.mvq_down, self.w.fmt.1, &a, &sp, &w.sels, sel, &wk, 2 * gate_bytes, &hq, &hd, ff, n, &down)?;
                 fetched += fetch;
                 continue;
             }

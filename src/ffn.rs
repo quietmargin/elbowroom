@@ -3,7 +3,7 @@
 //! Mirrors build_layer_ffn() in llama.cpp's src/models/qwen4exp.cpp and build_moe_ffn() in src/llama-graph.cpp.
 
 use crate::model::{FfnWeights, Hparams};
-use crate::quant::{matvec_q6_k, matvec_q8_0, Q6Matrix};
+use crate::quant::{matvec_k, matvec_q8_0, Matrix};
 
 /// The layer's output and the intermediate values a check compares.
 pub struct FfnOut {
@@ -40,9 +40,9 @@ pub fn route(logits: &[f32], k: usize) -> (Vec<u32>, Vec<f32>) {
     (order, weights)
 }
 
-/// Panics if the experts are Q8_0: the host has only the Q6_K product.
+/// Panics if the experts are Q8_0: the host has only the products of Q6_K and Q5_K.
 pub fn step(hp: &Hparams, w: &FfnWeights, x: &[f32]) -> FfnOut {
-    assert!(!w.q8_experts, "the host path reads Q6_K experts only");
+    assert!(!w.q8_experts(), "the host path does not read Q8_0 experts");
     let (n, ff, k) = (hp.n_embd, hp.n_ff, hp.n_expert_used);
 
     let logits: Vec<f32> = w.router.chunks_exact(n).map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum()).collect();
@@ -54,11 +54,11 @@ pub fn step(hp: &Hparams, w: &FfnWeights, x: &[f32]) -> FfnOut {
     let mut up = vec![0f32; ff];
     for (s, &e) in experts.iter().enumerate() {
         let h = &mut hidden[s * ff..(s + 1) * ff];
-        matvec_q6_k(&Q6Matrix::of_stack(w.gate_exps, e as usize, n, ff), x, h);
-        matvec_q6_k(&Q6Matrix::of_stack(w.up_exps, e as usize, n, ff), x, &mut up);
+        matvec_k(&Matrix::of_stack(w.gate_exps, w.fmt.0, e as usize, n, ff), x, h);
+        matvec_k(&Matrix::of_stack(w.up_exps, w.fmt.0, e as usize, n, ff), x, &mut up);
         h.iter_mut().zip(&up).for_each(|(g, u)| *g = silu(*g) * u);
         let d = &mut down[s * n..(s + 1) * n];
-        matvec_q6_k(&Q6Matrix::of_stack(w.down_exps, e as usize, ff, n), h, d);
+        matvec_k(&Matrix::of_stack(w.down_exps, w.fmt.1, e as usize, ff, n), h, d);
         moe_out.iter_mut().zip(d.iter()).for_each(|(o, v)| *o += v * weights[s]);
     }
 

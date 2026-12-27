@@ -24,6 +24,8 @@ A 16 GB card with a desktop on it has room for about a third of the experts.
 
 One pool of slots for all layers. A slot goes to the expert used least lately, weighted by how often it was used (llama.cpp's ClassLRU rule). The host keeps the counts and hands the card a list of slots to take at each step, so the card never waits for the host.
 
+A slot has the size of an expert. In the Q5 file the last 8 layers have larger experts than the others, so there is a pool for each size, with the same number of slots per layer. The Q6 file needs one.
+
 **Memory is elastic.** `--vram` is the most the engine may use. The attention caches start small and grow with the conversation; the bank has what is left and gives slots back as they grow. The image encoder is on the card only while an image is encoded. Where an expert sits never changes a result, only the time.
 
 ## Reading a prompt
@@ -44,7 +46,8 @@ llama.cpp is the reference. Weights are used as the file has them, and speed is 
 | `src/mmap.rs` | the mapping of the model file; with `hip.rs` the only file with `unsafe` code |
 | `kernels/kernels.hip` | every kernel |
 | `src/forward.rs` | the forward pass: steps, reads, rollback, elastic memory |
-| `src/bank.rs` | the expert bank |
+| `src/bank.rs` | the expert bank, one per size of expert |
+| `src/quant.rs` | the formats of the weights, unpacked on the host |
 | `src/gpu_*.rs` | the layers on the card |
 | `src/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels |
 | `src/exact.rs` | the forward pass in 64-bit arithmetic, for checks |

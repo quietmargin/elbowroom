@@ -1,7 +1,7 @@
 //! The model's weights as typed views of the GGUF, and its hyperparameters.
 
 use crate::gguf::{Gguf, Value};
-use crate::quant::{Q8Matrix, Q6K_BLOCK, Q6K_BLOCK_BYTES};
+use crate::quant::{Format, Matrix, Q8Matrix};
 
 pub struct Hparams {
     pub n_layer: usize,
@@ -68,8 +68,9 @@ impl Hparams {
 pub struct FfnWeights<'a> {
     /// [n_embd] per expert
     pub router: Vec<f32>,
-    /// the experts are Q8_0, as in the draft block, and not Q6_K
-    pub q8_experts: bool,
+    /// the formats of the experts' gate and up, and of down: Q8_0 for all, as in the Q6 file's draft block, or Q6_K or
+    /// Q5_K each
+    pub fmt: (Format, Format),
     /// all experts of the layer, expert after expert: gate and up are [n_embd -> n_ff], down is [n_ff -> n_embd]
     pub gate_exps: &'a [u8],
     pub up_exps: &'a [u8],
@@ -81,10 +82,16 @@ pub struct FfnWeights<'a> {
     pub gate_inp_sh: Vec<f32>,
 }
 
+impl FfnWeights<'_> {
+    pub fn q8_experts(&self) -> bool {
+        self.fmt.0 == Format::Q8_0
+    }
+}
+
 /// The weights of the engram lookup.
 pub struct EngramWeights<'a> {
     /// [ple_dim] per row; the heads' parts one after the other
-    pub table: Q8Matrix<'a>,
+    pub table: Matrix<'a>,
     /// stored as BF16: [n_embd -> hc * n_embd] and [n_embd -> n_embd]
     pub key: Vec<f32>,
     pub value: Vec<f32>,
@@ -249,6 +256,15 @@ impl<'a> Model<'a> {
         Ok(Q8Matrix { data: self.g.data(t), n_in, n_out })
     }
 
+    /// A table whose rows are looked up, left in the file's mapping. Fails if the format is not one of `allowed`.
+    fn table(&self, name: &str, n_in: usize, n_out: usize, allowed: &[Format]) -> Result<Matrix<'a>, String> {
+        let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
+        match Format::of(t.type_name()).filter(|f| allowed.contains(f)) {
+            Some(fmt) if t.dims == [n_in as u64, n_out as u64] => Ok(Matrix { data: self.g.data(t), fmt, n_in, n_out }),
+            _ => Err(format!("{name}: expected {allowed:?} [{n_in}, {n_out}], found {} {:?}", t.type_name(), t.dims)),
+        }
+    }
+
     /// An F32 tensor of `n` values, copied out of the file.
     pub fn f32s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
@@ -286,7 +302,7 @@ impl<'a> Model<'a> {
             return Err(format!("per_layer_token_embd.weight: {:?} does not hold {rows} rows of {}", t.dims, hp.ple_dim));
         }
         Ok(EngramWeights {
-            table: self.q8("per_layer_token_embd.weight", hp.ple_dim, t.dims[1] as usize)?,
+            table: self.table("per_layer_token_embd.weight", hp.ple_dim, t.dims[1] as usize, &[Format::Q8_0, Format::Q5_1])?,
             key: self.bf16s(&name("ple_key.weight"), n * wide)?,
             value: self.bf16s(&name("ple_value.weight"), n * n)?,
             norm_key: self.f32s(&name("ple_norm_key.weight"), wide)?,
@@ -341,39 +357,48 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// The data of a stack of `n_expert` matrices [n_in -> n_out], and whether it is Q8_0 (the other type allowed is Q6_K).
-    fn stack(&self, name: &str, n_in: usize, n_out: usize) -> Result<(&'a [u8], bool), String> {
+    /// The data and format of a stack of `n_expert` matrices [n_in -> n_out].
+    fn stack(&self, name: &str, n_in: usize, n_out: usize) -> Result<(&'a [u8], Format), String> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
         let dims = [n_in as u64, n_out as u64, self.hp.n_expert as u64];
-        let ty = t.type_name();
-        if !matches!(ty, "Q6_K" | "Q8_0") || t.dims != dims {
-            return Err(format!("{name}: expected Q6_K or Q8_0 {dims:?}, found {ty} {:?}", t.dims));
+        match Format::of(t.type_name()) {
+            Some(fmt @ (Format::Q8_0 | Format::Q6K | Format::Q5K)) if t.dims == dims => Ok((self.g.data(t), fmt)),
+            _ => Err(format!("{name}: expected Q8_0, Q6_K or Q5_K {dims:?}, found {} {:?}", t.type_name(), t.dims)),
         }
-        Ok((self.g.data(t), ty == "Q8_0"))
     }
 
-    /// Bytes of one expert's gate (or up) matrix and of its down matrix.
-    pub fn expert_bytes(&self, q8: bool) -> (usize, usize) {
+    /// The three expert stacks of a layer (gate, up, down) and their formats, see `FfnWeights::fmt`.
+    fn experts(&self, il: usize) -> Result<([&'a [u8]; 3], (Format, Format)), String> {
         let hp = &self.hp;
-        if q8 {
-            (hp.n_ff * (hp.n_embd / 32 * 34), hp.n_embd * (hp.n_ff / 32 * 34))
-        } else {
-            (hp.n_ff * (hp.n_embd / Q6K_BLOCK * Q6K_BLOCK_BYTES), hp.n_embd * (hp.n_ff / Q6K_BLOCK * Q6K_BLOCK_BYTES))
+        let name = |n: &str| format!("blk.{il}.ffn_{n}_exps.weight");
+        let (gate, fmt) = self.stack(&name("gate"), hp.n_embd, hp.n_ff)?;
+        let (up, fmt_up) = self.stack(&name("up"), hp.n_embd, hp.n_ff)?;
+        let (down, fmt_down) = self.stack(&name("down"), hp.n_ff, hp.n_embd)?;
+        let kernels = matches!((fmt, fmt_down), (Format::Q8_0, Format::Q8_0) | (Format::Q6K | Format::Q5K, Format::Q6K));
+        if fmt_up != fmt || !kernels {
+            return Err(format!("layer {il}: no kernels for experts in {fmt:?}, {fmt_up:?} and {fmt_down:?}"));
         }
+        Ok(([gate, up, down], (fmt, fmt_down)))
+    }
+
+    /// Bytes of one expert's gate (or up) matrix and of its down matrix, in layer `il`.
+    pub fn expert_bytes(&self, il: usize) -> Result<(usize, usize), String> {
+        let (hp, (fmt, fmt_down)) = (&self.hp, self.experts(il)?.1);
+        Ok((hp.n_ff * fmt.bytes(hp.n_embd), hp.n_embd * fmt_down.bytes(hp.n_ff)))
+    }
+
+    /// Bytes of one expert of each trunk layer.
+    pub fn slot_bytes(&self) -> Result<Vec<usize>, String> {
+        (0..self.hp.n_layer).map(|il| self.expert_bytes(il).map(|(gate, down)| 2 * gate + down)).collect()
     }
 
     pub fn ffn(&self, il: usize) -> Result<FfnWeights<'a>, String> {
         let hp = &self.hp;
         let name = |n: &str| format!("blk.{il}.{n}");
-        let (gate_exps, q8) = self.stack(&name("ffn_gate_exps.weight"), hp.n_embd, hp.n_ff)?;
-        let (up_exps, q8_up) = self.stack(&name("ffn_up_exps.weight"), hp.n_embd, hp.n_ff)?;
-        let (down_exps, q8_down) = self.stack(&name("ffn_down_exps.weight"), hp.n_ff, hp.n_embd)?;
-        if q8_up != q8 || q8_down != q8 {
-            return Err(format!("layer {il}: the expert stacks have different types"));
-        }
+        let ([gate_exps, up_exps, down_exps], fmt) = self.experts(il)?;
         Ok(FfnWeights {
             router: self.f32s(&name("ffn_gate_inp.weight"), hp.n_embd * hp.n_expert)?,
-            q8_experts: q8,
+            fmt,
             gate_exps,
             up_exps,
             down_exps,
@@ -391,8 +416,8 @@ impl<'a> Model<'a> {
         Ok((self.q8(&name("eh_proj"), 2 * hp.n_embd, hp.n_embd)?, self.f32s(&name("enorm"), hp.n_embd)?, self.f32s(&name("hnorm"), hp.hc * hp.n_embd)?))
     }
 
-    pub fn tok_embd(&self) -> Result<Q8Matrix<'a>, String> {
-        self.q8("token_embd.weight", self.hp.n_embd, self.hp.n_vocab)
+    pub fn tok_embd(&self) -> Result<Matrix<'a>, String> {
+        self.table("token_embd.weight", self.hp.n_embd, self.hp.n_vocab, &[Format::Q8_0, Format::Q6K])
     }
 
     pub fn output(&self) -> Result<Q8Matrix<'a>, String> {
