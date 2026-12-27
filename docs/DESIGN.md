@@ -52,4 +52,4 @@ llama.cpp is the reference. Weights are used as the file has them, and speed is 
 | `src/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels |
 | `src/exact.rs` | the forward pass in 64-bit arithmetic, for checks |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
-| `src/check.rs`, `gate.rs`, `replay.rs` | checks and measurements |
+| `src/check/`, `gate.rs`, `replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |
