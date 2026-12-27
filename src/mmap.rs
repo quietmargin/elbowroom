@@ -1,5 +1,5 @@
 //! Read-only mapping of a file, and the hints to the system that go with it.
-//! With `hip.rs` the only module that may use `unsafe`.
+//! With `hip/` the only module that may use `unsafe`.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;

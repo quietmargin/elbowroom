@@ -29,7 +29,7 @@ Unattempted so far. The kernels should not need a change, since AMD's HIP exists
 | part | now | on Windows |
 |---|---|---|
 | `src/mmap.rs` | `mmap`, `madvise`, `posix_fadvise` for the model file | `CreateFileMapping`, `PrefetchVirtualMemory`, and a way to give the file's pages back |
-| `src/hip.rs`, `card_used` | the card's memory in use, from the Linux driver | without it the engine already falls back to waiting a fixed time. That is enough to start; a real count needs DXGI |
+| `src/hip/memory.rs`, `card_used` | the card's memory in use, from the Linux driver | without it the engine already falls back to waiting a fixed time. That is enough to start; a real count needs DXGI |
 | `src/generate.rs` | page faults from `/proc` | only a printed figure, 0 without it |
 | `build.rs` | the kit's Linux layout and library name | AMD publishes the same kit, same versions, as Windows wheels; their layout is unchecked |
 | `install.sh`, `run.sh`, `tools/*.sh` | bash, `/sys`, `/proc` | PowerShell, with `VRAM_MIB` set |
@@ -42,7 +42,7 @@ WSL2 is no shortcut we can vouch for: the card is reached another way there, `/s
 
 ## Other backends
 
-All calls to the HIP runtime are in **`src/hip.rs`**: 21 runtime functions, and a typed wrapper for each kernel. The rest of the engine sees buffers and those wrappers. The device code is 112 kernels in `kernels/`, a file per kind of layer.
+All calls to the HIP runtime are in **`src/hip/`**: 21 runtime functions, and a typed wrapper for each kernel. The rest of the engine sees buffers and those wrappers. The device code is 112 kernels in `kernels/`, a file per kind of layer.
 
 There is no general layer for several backends. We would rather shape one around a second backend that exists than guess at it beforehand.
 
@@ -74,7 +74,7 @@ You need the ROCm kit for this, not the card. A path of your own behind `#if` sh
 
 **That the port is right.**
 
-The checks go through the engine and not around it, so they run on any backend once `src/hip.rs` has its counterpart.
+The checks go through the engine and not around it, so they run on any backend once `src/hip/` has its counterpart.
 
 | check | on another chip or backend |
 |---|---|

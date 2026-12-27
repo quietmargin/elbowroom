@@ -64,7 +64,7 @@ case "$what" in
     r=0; cargo test --release --locked > "$out/unit.log" 2>&1 || r=1; result $r "unit tests: $(grep -oE '[0-9]+ passed; [0-9]+ failed' "$out/unit.log" || echo 'did not build')"
     r=0; "$E" selftest > "$out/selftest.log" 2>&1 || r=1; result $r "a kernel on the card"
     r=0; "$E" check-pick > "$out/pick.log" 2>&1 || r=1; result $r "choice of attention blocks, card against host"
-    "$E" tokenize "$MODEL" src/hip.rs > "$out/read.ids"
+    "$E" tokenize "$MODEL" tests/gate-text.txt > "$out/read.ids"
     r=0; "$E" check-wide "$MODEL" "$out/read.ids" --n=4096 --layerwise=4096 --pin --draft=3 "$vram" > "$out/wide.log" 2>&1 || r=1; result $r "a read against steps of 4, bit for bit"
     # past 2048 tokens the card itself chooses which cells attention reads
     r=0; ELBOW_CHECK=1 "$E" check-wide "$MODEL" "$out/read.ids" --n=2304 --layerwise=2304 --pin --draft=3 "$vram" > "$out/bounds.log" 2>&1 || r=1; result $r "the same with every launch checked (ELBOW_CHECK)"

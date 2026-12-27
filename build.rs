@@ -58,7 +58,7 @@ fn main() {
     println!("cargo:rustc-link-arg=-Wl,-rpath,{sdk}/_rocm_sdk_core/lib");
 }
 
-/// Every kernel with its parameters, as the Rust source of a list of (name, parameters); see `Param` in src/hip.rs.
+/// Every kernel with its parameters, as the Rust source of a list of (name, parameters); see `Param` in src/hip/args.rs.
 fn signatures(source: &str) -> String {
     let mut out = String::from("&[\n");
     for part in source.split("__attribute__((global)) void elb_").skip(1) {
