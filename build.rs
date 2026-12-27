@@ -1,4 +1,4 @@
-// Compiles kernels/kernels.hip to a device code object and links the HIP runtime.
+// Compiles kernels/kernels.hip, which includes the other files there, to a device code object and links the HIP runtime.
 // The ROCm kit is AMD's pip packages (rocm-sdk-core, rocm-sdk-devel). ELBOW_ROCM_SDK names the site-packages
 // directory that holds them; without it ./rocm (made by install.sh) and ~/.local are searched.
 use std::env;

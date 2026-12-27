@@ -691,7 +691,7 @@ impl Gpu {
         })
     }
 
-    /// Looks a kernel up by its name in `kernels.hip`.
+    /// Looks a kernel up by its name in `kernels/`.
     pub fn kernel(&self, name: &str) -> Result<Kernel, String> {
         let cname = CString::new(name).map_err(|e| e.to_string())?;
         let mut func = ptr::null_mut();
