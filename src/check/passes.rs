@@ -109,11 +109,56 @@ fn dump_row(all: &[f32], wide: usize, col: usize, of: usize) -> Vec<f32> {
     }
 }
 
+/// How far llama.cpp was from the f64 pass on one prompt, so that `check_exact` can do without llama.cpp and its dump.
+/// The files are tests/exact/<quant>.txt, one line per token.
+struct Reference {
+    tokens: Vec<u32>,
+    /// the length of the streams after the last layer in the f64 pass: another model file gives other ones
+    lengths: Vec<f64>,
+    /// per token and layer the relative RMS distance of llama.cpp
+    distances: Vec<Vec<f64>>,
+}
+
+impl Reference {
+    const HEAD: &str = "# How far llama.cpp was from the pass in 64-bit arithmetic, written by check-exact --save.
+# Per line: the token, the length of the exact streams after the last layer, and llama.cpp's distance after each layer.
+";
+
+    fn parse(text: &str, n_layer: usize) -> Result<Reference, String> {
+        let mut r = Reference { tokens: Vec::new(), lengths: Vec::new(), distances: Vec::new() };
+        for (i, line) in text.lines().enumerate().filter(|(_, l)| !l.starts_with('#') && !l.is_empty()) {
+            let bad = || format!("line {} of the reference is not a token, a length and {n_layer} distances", i + 1);
+            let (token, rest) = line.split_once(' ').ok_or_else(bad)?;
+            let mut values: Vec<f64> = rest.split(' ').map(|v| v.parse().map_err(|_| bad())).collect::<Result<_, _>>()?;
+            if values.len() != n_layer + 1 || values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                return Err(bad());
+            }
+            r.tokens.push(token.parse().map_err(|_| bad())?);
+            r.lengths.push(values.remove(0));
+            r.distances.push(values);
+        }
+        Ok(r)
+    }
+
+    fn text(&self) -> String {
+        let mut out = Self::HEAD.to_string();
+        for ((token, length), distances) in self.tokens.iter().zip(&self.lengths).zip(&self.distances) {
+            out += &format!("{token} {length:.9e}");
+            for d in distances {
+                out += &format!(" {d:.3e}");
+            }
+            out.push('\n');
+        }
+        out
+    }
+}
+
 /// llama.cpp and the engine against the forward pass in f64 (`exact::Exact`), on a --steps dump of dump-ref
 /// (with `batch_dir`, also a dump of the same prompt decoded as one batch) or on a dump of dump-image.
 /// Nothing comes from a dump but the tokens and the image's rows. It fails when the engine is clearly further from
-/// the f64 pass than llama.cpp, see `MAX_FIRST`.
-pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, llama_rounding: bool, on_gpu: bool) -> Result<(), String> {
+/// the f64 pass than llama.cpp, see `MAX_FIRST`. In place of the dump it takes a file of `Reference`, which `save`
+/// writes from a dump of text.
+pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, save: Option<&str>, llama_rounding: bool, on_gpu: bool) -> Result<(), String> {
     use crate::exact::{Exact, Rounding};
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
@@ -121,9 +166,24 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
     let (n, wide) = (hp.n_embd, hp.hc * hp.n_embd);
     let dir = Path::new(dump_dir);
 
+    let reference = if dir.is_file() {
+        let text = std::fs::read_to_string(dir).map_err(|e| format!("{dump_dir}: {e}"))?;
+        Some(Reference::parse(&text, hp.n_layer).map_err(|e| format!("{dump_dir}: {e}"))?)
+    } else {
+        None
+    };
+    if reference.is_some() && (batch_dir.is_some() || save.is_some() || llama_rounding) {
+        return Err("--batch, --save and --llama-rounding need a dump, not a reference file".into());
+    }
+
     // the decodes: a token, or an image of nx by ny rows
     let image_dump = dir.join("items.txt").exists();
-    let items: Vec<(u32, usize, usize)> = if image_dump {
+    if save.is_some() && (image_dump || llama_rounding) {
+        return Err("--save takes a dump of text, without --llama-rounding".into());
+    }
+    let items: Vec<(u32, usize, usize)> = if let Some(r) = &reference {
+        r.tokens.iter().map(|t| (*t, 0, 0)).collect()
+    } else if image_dump {
         let text = std::fs::read_to_string(dir.join("items.txt")).map_err(|e| format!("items.txt: {e}"))?;
         text.lines()
             .map(|l| {
@@ -174,17 +234,31 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
         }
     );
 
+    let rel = |a: &[f32], b: &[f64]| -> f64 {
+        let err: f64 = a.iter().zip(b).map(|(x, y)| (*x as f64 - y).powi(2)).sum();
+        (err / b.iter().map(|y| y * y).sum::<f64>().max(1e-300)).sqrt()
+    };
+    let lengths: Vec<f64> = want.iter().map(|w| w.layers.last().map_or(0.0, |l| l.iter().map(|y| y * y).sum::<f64>().sqrt())).collect();
+    if let Some(r) = &reference {
+        // the same file and the same arithmetic give the same numbers but for the order of sums
+        if let Some(c) = (0..cells.len()).find(|c| (lengths[*c] / r.lengths[*c] - 1.0).abs() > 1e-6) {
+            return Err(format!("{dump_dir} is of another model file, or `exact` works otherwise than when it was written: token {} differs", c + 1));
+        }
+    }
+
     let mut all: Vec<(String, Vec<Got>)> = Vec::new();
     // llama.cpp, as the dump has it
-    let mut fork = Vec::with_capacity(cells.len());
-    for (i, item) in items.iter().enumerate() {
-        let d = dir.join(format!("t{i}"));
-        let count = (item.1 * item.2).max(1);
-        let layers: Vec<Vec<f32>> = (0..hp.n_layer).map(|il| floats(&d.join(format!("l_last-{il}.bin")))).collect();
-        let head = floats(&d.join("result_norm.bin"));
-        fork.extend((0..count).map(|r| Got { layers: layers.iter().map(|l| dump_row(l, wide, r, count)).collect(), head: dump_row(&head, n, r, count) }));
+    if reference.is_none() {
+        let mut fork = Vec::with_capacity(cells.len());
+        for (i, item) in items.iter().enumerate() {
+            let d = dir.join(format!("t{i}"));
+            let count = (item.1 * item.2).max(1);
+            let layers: Vec<Vec<f32>> = (0..hp.n_layer).map(|il| floats(&d.join(format!("l_last-{il}.bin")))).collect();
+            let head = floats(&d.join("result_norm.bin"));
+            fork.extend((0..count).map(|r| Got { layers: layers.iter().map(|l| dump_row(l, wide, r, count)).collect(), head: dump_row(&head, n, r, count) }));
+        }
+        all.push((if image_dump { "llama.cpp: text a token a decode, the image one batch" } else { "llama.cpp: a token a decode" }.to_string(), fork));
     }
-    all.push((if image_dump { "llama.cpp: text a token a decode, the image one batch" } else { "llama.cpp: a token a decode" }.to_string(), fork));
     if let Some(b) = batch_dir {
         let b = Path::new(b);
         let layers: Vec<Vec<f32>> = (0..hp.n_layer).map(|il| floats(&b.join(format!("l_last-{il}.bin")))).collect();
@@ -226,10 +300,6 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
         all.push(("the engine on the card".to_string(), got));
     }
 
-    let rel = |a: &[f32], b: &[f64]| -> f64 {
-        let err: f64 = a.iter().zip(b).map(|(x, y)| (*x as f64 - y).powi(2)).sum();
-        (err / b.iter().map(|y| y * y).sum::<f64>().max(1e-300)).sqrt()
-    };
     let shown: Vec<usize> = [0, 1, 2, 3, 9, 19, 29, 38, 39].into_iter().filter(|il| *il < hp.n_layer).collect();
     let output = m.output()?;
     println!("relative RMS distance from the f64 pass, the root mean square over the cells and (second line) the largest;");
@@ -276,19 +346,33 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
         return Ok(());
     }
 
-    let fork = &all[0].1;
+    // llama.cpp's distance per cell and layer; none where the dump lacks the part
+    let theirs: Vec<Vec<Option<f64>>> = match &reference {
+        Some(r) => r.distances.iter().map(|d| d.iter().map(|x| Some(*x)).collect()).collect(),
+        None => {
+            let of_cell = |(got, want): (&Got, &crate::exact::ExactStep)| {
+                got.layers.iter().zip(&want.layers).map(|(g, w)| (g.len() == wide).then(|| rel(g, w).max(1e-12))).collect()
+            };
+            all[0].1.iter().zip(&want).map(of_cell).collect()
+        }
+    };
+    if let Some(file) = save {
+        let distances = theirs.iter().map(|d| d.iter().copied().collect::<Option<Vec<f64>>>()).collect::<Option<Vec<_>>>();
+        let r = Reference { tokens: items.iter().map(|i| i.0).collect(), lengths, distances: distances.ok_or("the dump lacks layers")? };
+        std::fs::write(file, r.text()).map_err(|e| format!("{file}: {e}"))?;
+        println!("wrote {file}");
+    }
     println!("the engine's distance over llama.cpp's, geometric mean over the cells:");
     let mut failed = false;
-    for (name, got) in all[1..].iter().filter(|(name, _)| !name.starts_with("llama.cpp")) {
+    for (name, got) in all.iter().filter(|(name, _)| !name.starts_with("llama.cpp")) {
         // per layer, the mean of the ratio's logarithm over the cells of text or over an image's rows
         let log_ratios = |image: bool| -> Vec<f64> {
             let of_layer = |il: usize| {
                 let logs: Vec<f64> = (0..cells.len())
                     .filter(|c| (cells[*c].0 == 1) == image)
                     .filter_map(|c| {
-                        let (mine, theirs) = (got[c].layers.get(il)?, fork[c].layers.get(il)?);
-                        (mine.len() == wide && theirs.len() == wide)
-                            .then(|| (rel(mine, &want[c].layers[il]).max(1e-12) / rel(theirs, &want[c].layers[il]).max(1e-12)).ln())
+                        let (mine, theirs) = (got[c].layers.get(il)?, (*theirs[c].get(il)?)?);
+                        (mine.len() == wide).then(|| (rel(mine, &want[c].layers[il]).max(1e-12) / theirs).ln())
                     })
                     .collect();
                 (!logs.is_empty()).then(|| logs.iter().sum::<f64>() / logs.len() as f64)
@@ -317,4 +401,23 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, ll
         return Err("check-exact FAILED".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Reference;
+
+    #[test]
+    fn a_reference_survives_writing_and_reading() {
+        let r = Reference { tokens: vec![7, 248053], lengths: vec![12.5, 3.25e4], distances: vec![vec![1.5e-3, 0.25], vec![2.5e-2, 1.0]] };
+        let back = Reference::parse(&r.text(), 2).unwrap();
+        assert_eq!((back.tokens, back.lengths, back.distances), (r.tokens, r.lengths, r.distances));
+    }
+
+    #[test]
+    fn a_damaged_reference_is_refused() {
+        for bad in ["7 1.0 0.1", "7 1.0 0.1 0.2 0.3", "7 1.0 0.1 NaN", "7 1.0 0.1 0", "x 1.0 0.1 0.2", "7"] {
+            assert!(Reference::parse(bad, 2).is_err(), "{bad}");
+        }
+    }
 }

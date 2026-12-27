@@ -21,16 +21,45 @@ A change made for speed comes with figures from before and after, taken within t
 ```sh
 tools/check.sh code                      # seconds, without the card or the model: format, lints, unit tests; lists changed kernels
 tools/check.sh quick                     # about two minutes: unit tests, the card, reads against single steps, launches held to their bounds, an image, two known texts
-tools/check.sh speed <llama.cpp folder>  # gdepth: tokens/s over code, prose and reasoning
+tools/check.sh exact                     # about two minutes: is the engine as near to the exact result as llama.cpp? Needs no llama.cpp
+tools/check.sh speed [llama.cpp folder]  # gdepth: tokens/s over code, prose and reasoning
 tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
 tools/check.sh gate <base file>          # accuracy against llama.cpp, see below
 ```
 
-Run `quick` before every pull request, and `speed` as well if you touched the forward pass or a kernel. Stop the server first: two copies do not fit on one card.
+Run `quick` before every pull request, and `exact` and `speed` as well if you touched the forward pass or a kernel. Stop the server first: two copies do not fit on one card.
 
 There are two known texts for each quant in `tests/traces/`; `quick` takes those of your model. They were made on `gfx1201`. On another chip a near tie may go the other way, which is no fault by itself; `gate` decides then.
 
 `quick` and `gate` need about 9 GB of card memory for the engine. On a 12 GB card `quick` takes fewer slots by itself, which changes the time and not the result.
+
+### Comparing with llama.cpp
+
+`code`, `quick`, `exact` and `soak` need no llama.cpp. `speed` takes its texts from llama.cpp's source, the gate needs a file that llama.cpp writes, and the checks of single layers need a dump. To set it up for those:
+
+```sh
+tools/setup-llama.sh
+```
+
+It fetches and builds llama.cpp b13144, or takes a folder you point it to: the source of b13144 or newer, built with shared libraries. An installed llama.cpp is not enough, as it has the programs only. A build for the processor will do. The checks were also tried with llama.cpp's master of 27 December 2026 (`fd36a77`). The script then builds the tools that write dumps, tests them against the engine, and keeps the folder in `elbowroom.conf`.
+
+A dump and the checks that read it, about 0.5 GB per token with every tensor:
+
+```sh
+. ./elbowroom.conf; mkdir -p ref
+printf 'The quick brown fox' > ref/prompt.txt
+target/dump-ref "$MODEL" ref/prompt.txt ref/steps --steps --names all
+target/release/elbowroom check-attn "$MODEL" ref/steps --gpu    # likewise check-gdn, check-ffn, check-engram, check-forward
+target/dump-ref "$MODEL" ref/prompt.txt ref/batch --names all
+target/release/elbowroom check-hc "$MODEL" ref/batch --gpu
+```
+
+`exact` does without all this because `tests/exact/` keeps how far llama.cpp was from the exact result on one prompt. If `src/exact.rs` changes its results or a quant is added, write the file anew, from a dump with less in it:
+
+```sh
+target/dump-ref "$MODEL" tests/exact/prompt.txt ref/exact --steps --names l_last,result_norm
+target/release/elbowroom check-exact "$MODEL" ref/exact --save=tests/exact/q6.txt --gpu
+```
 
 ### The accuracy gate
 
@@ -41,10 +70,11 @@ It compares the engine with llama.cpp on 24,564 positions of `tests/gate-text.tx
 | mean KL divergence | at most 0.045 |
 | same top token | at least 94% |
 
-First llama.cpp writes its side, on any card or backend it supports, or on the CPU. Then the gate runs, about 20 minutes on an RX 9070 XT:
+First llama.cpp writes its side, on any card or backend it supports, or on the CPU: the build of `tools/setup-llama.sh` took about 20 seconds for each of the 12 chunks on a 16-core processor. Then the gate runs, about 20 minutes on an RX 9070 XT:
 
 ```sh
-llama-perplexity -m <model> -f tests/gate-text.txt -c 4096 --chunks 12 -b 4096 -ub 1024 \
+. ./elbowroom.conf
+"$LLAMA_BIN"/llama-perplexity -m "$MODEL" -f tests/gate-text.txt -c 4096 --chunks 12 -b 4096 -ub 1024 \
   -ngl 99 -cmoe -ot per_layer_token_embd=CPU --kl-divergence-base base.bin
 tools/check.sh gate base.bin
 ```
@@ -79,7 +109,7 @@ tools/check.sh gate base.bin base-256.bin
 | `ELBOW_ROUTE_LOG=<file>`, then `bank-replay <file>` | what another number of slots or another cache rule would copy, without running the model |
 | `check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram` | one kind of layer against a dump from llama.cpp (`tools/dump-ref.cpp`) |
 | `tools/compare-kernels.py <commit>` | which kernels compile to other machine code than at a commit; for moved code and ports. Needs no card |
-| `check-exact` | the engine and llama.cpp against a pass in 64-bit arithmetic, on a dump of a prompt with 30 tokens of text or more; fewer give no verdict. Fails if the engine is clearly further from it than llama.cpp. A small fault in a later layer, such as attention, does not show here: use the check of that layer |
+| `check-exact` | what `tools/check.sh exact` runs: the engine and llama.cpp against a pass in 64-bit arithmetic, on a file of `tests/exact/` or on a dump of a prompt with 30 tokens of text or more; fewer give no verdict. Fails if the engine is clearly further from it than llama.cpp. A small fault in a later layer, such as attention, does not show here: use the check of that layer |
 | `check-forward`, `check-image` | the whole pass, or a prompt with an image, beside llama.cpp's. They only report the distance, but `check-image --gpu` fails if an image read at once and in steps leaves different bits |
 | `bench-launch`, `bench-merge`, `bench-overlap`, `bench-free` | what the card itself costs: a launch, a merge, a copy beside a product, a freed buffer. No model needed |
 

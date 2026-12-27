@@ -58,7 +58,7 @@ There is no general layer for several backends. We would rather shape one around
 **An order that works.** It is how this engine was built:
 
 1. The plain kernels, checked one kind of layer at a time against dumps from llama.cpp (`check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram`).
-2. The whole pass (`check-forward` to see where it departs, `check-exact` for a verdict), then the accuracy gate.
+2. The whole pass (`check-forward` to see where it departs, `tools/check.sh exact` for a verdict), then the accuracy gate.
 3. Steps of several tokens, then reads, with `check-wide` after each.
 4. Only then the fast forms.
 

@@ -3,7 +3,8 @@
 #   tools/check.sh code                       format, lints and unit tests; seconds, without the card or the model; the commit hook.
 #                                             If kernels/ changed, also which kernels compile to other code than before
 #   tools/check.sh quick                      unit tests, the card, reads against single steps, launches held to their bounds, images, two known texts; about two minutes
-#   tools/check.sh speed <llama.cpp folder>   gdepth: tokens/s over code, prose and reasoning, twice
+#   tools/check.sh exact                      the engine and llama.cpp against a pass in 64-bit arithmetic; needs no llama.cpp; about two minutes
+#   tools/check.sh speed [llama.cpp folder]   gdepth: tokens/s over code, prose and reasoning, twice; the folder is that of tools/setup-llama.sh
 #   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn (60 turns)
 #   tools/check.sh gate <base file> [<other>]  accuracy against llama.cpp, see CONTRIBUTING.md
 # What they write goes to ref/, which git leaves alone. Stop the server first, except for `code`: two copies do not fit on one card.
@@ -41,7 +42,7 @@ if [ "${1:-}" = code ]; then
 fi
 
 [ -f elbowroom.conf ] || die "no elbowroom.conf; run ./install.sh first"
-LEAVE_MIB=2048 CTX=131072 MODEL='' MMPROJ='' ROCM_SDK='' GPU_ARCH=gfx1201
+LEAVE_MIB=2048 CTX=131072 MODEL='' MMPROJ='' ROCM_SDK='' GPU_ARCH=gfx1201 LLAMA_DIR=''
 . ./elbowroom.conf
 [ -f "$MODEL" ] || die "MODEL in elbowroom.conf is not a file: '$MODEL'"
 [ -z "$ROCM_SDK" ] || export ELBOW_ROCM_SDK=$ROCM_SDK
@@ -80,10 +81,19 @@ case "$what" in
     done
     [ $failed = 0 ] || die "something failed; the logs are in $out/"
     ;;
+  exact)
+    mkdir -p ref/check
+    cargo build --release --locked 2>&1 | tail -1
+    r=0; "$E" check-exact "$MODEL" "tests/exact/$quant.txt" --gpu > ref/check/exact.log 2>&1 || r=1
+    sed -n '/^the engine.s distance/,$p' ref/check/exact.log
+    result $r "no further from the exact result than llama.cpp, $quant"
+    [ $failed = 0 ] || die "the log is ref/check/exact.log"
+    ;;
   speed)
-    [ -f "${2:-}/src/llama-moe-cache.cpp" ] || die "give a llama.cpp folder that has src/llama-moe-cache.cpp"
+    llama=${2:-$LLAMA_DIR}
+    [ -f "$llama/src/llama-moe-cache.cpp" ] || die "give a llama.cpp folder that has src/llama-moe-cache.cpp, or run tools/setup-llama.sh"
     out=ref/gdepth; mkdir -p "$out"
-    python3 -I tools/gdepth-convs.py "$2" "$out"
+    python3 -I tools/gdepth-convs.py "$llama" "$out"
     for i in 1 2; do
       "$E" converse "$MODEL" "$out/code.conv" "$out/prose.conv" "$out/reason.conv" --n=400 --ctx="$CTX" "$vram" --draft=3 --pin --draft-vocab=65536 > "$out/run-$i.log" 2>&1 || die "it stopped: $(tail -1 "$out/run-$i.log")"
       echo "run $i"; grep '^==' "$out/run-$i.log"
@@ -102,5 +112,5 @@ case "$what" in
     [ "$quant" = q6 ] || [ -n "${3:-}" ] || die "for $quant give two base files, see CONTRIBUTING.md"
     "$E" gate "$MODEL" "$2" ${3:+"$3"} --gpu
     ;;
-  *) sed -n '2,9p' "$0" | cut -c3-; exit 2 ;;
+  *) sed -n '2,10p' "$0" | cut -c3-; exit 2 ;;
 esac

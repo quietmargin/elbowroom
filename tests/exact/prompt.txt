@@ -1,0 +1,7 @@
+The harbour master keeps two logs. One lists every ship by name and length; the other is a short program:
+
+fn berth(length: u32) -> Option<usize> {
+    BERTHS.iter().position(|b| *b >= length)
+}
+
+On 14 March the

@@ -79,12 +79,15 @@ const USAGE: &str = "usage:
                                           a turn of text, then a turn with the images, the encoder on the card
                                           only while they are encoded: memory against the budget, times, and
                                           the same bits as with the encoder on the card throughout
-  elbowroom check-exact <model.gguf> <dump dir> [--batch=<dump dir>] [--llama-rounding] [--gpu]
+  elbowroom check-exact <model.gguf> <dump dir> [--batch=<dump dir>] [--save=<file>] [--llama-rounding] [--gpu]
+  elbowroom check-exact <model.gguf> <reference file> [--gpu]
                                           llama.cpp (a --steps dump of dump-ref, with --batch also the same
                                           prompt as one batch, or a dump of dump-image) and the engine against
                                           the forward pass in f64; --llama-rounding rounds in it what llama.cpp
                                           rounds. Fails if the engine is clearly further from it than llama.cpp
-                                          (not with --llama-rounding), and with fewer than 30 tokens of text
+                                          (not with --llama-rounding), and with fewer than 30 tokens of text.
+                                          --save keeps llama.cpp's distances in a small file that does in place of
+                                          a dump: tests/exact/ has one per quant, so llama.cpp is not needed
   elbowroom check-image <model.gguf> <dump dir> --attn | --engram
                                           the attention layers, or the engram, piece by piece on a dump made
                                           with --names all (--attn: hc_mixed, Qcur, Kcur, indexer_q,
@@ -282,7 +285,8 @@ fn main() -> ExitCode {
             flag("--alone"),
         ),
         ["check-exact", model, dump] => {
-            check::check_exact(model, dump, args.iter().find_map(|a| a.strip_prefix("--batch=")), flag("--llama-rounding"), flag("--gpu"))
+            let path = |name| args.iter().find_map(|a| a.strip_prefix(name));
+            check::check_exact(model, dump, path("--batch="), path("--save="), flag("--llama-rounding"), flag("--gpu"))
         }
         ["check-image", model, dump] if flag("--attn") => check::check_image_attn(model, dump),
         ["check-image", model, dump] if flag("--engram") => check::check_image_engram(model, dump),

@@ -333,7 +333,17 @@ pub fn check_attn(model_path: &str, dump_dir: &str, on_gpu: bool) -> Result<(), 
                 worst[6].add(&out.scores, &scores[..out.scores.len()]);
             }
             let mask = dmp.load_f16(&file("indexer_sel"))?;
-            let want: Vec<u32> = (0..mask.len() as u32).filter(|c| mask[*c as usize] == 0.0).collect();
+            // the mask is over all cells, or in a newer llama.cpp over a list of them
+            let cells: Vec<u32> = if dmp.has(&file("indexer_sel_rows")) {
+                dmp.load_i32(&file("indexer_sel_rows"))?.iter().map(|c| *c as u32).collect()
+            } else {
+                (0..mask.len() as u32).collect()
+            };
+            if cells.len() != mask.len() {
+                return Err(format!("layer {il}, position {pos}: {} cells listed and {} in the mask", cells.len(), mask.len()));
+            }
+            let mut want: Vec<u32> = cells.iter().zip(&mask).filter(|(_, m)| **m == 0.0).map(|(c, _)| *c).collect();
+            want.sort_unstable();
             same += (out.cells == want) as usize;
             worst[7].add(&out.pregate, &dmp.load(&file("attn_pregate"), out.pregate.len())?.data);
             worst[8].add(&out.out, &dmp.load(&file("attn_output"), hp.n_embd)?.data);

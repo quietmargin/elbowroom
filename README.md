@@ -96,7 +96,7 @@ You should be able to trust what you run. Elbowroom is kept small on purpose, so
 
 | what | what you will find |
 |---|---|
-| Size | 18,500 lines of Rust (2,900 are checks and measurements), 3,500 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
+| Size | 18,600 lines of Rust (2,900 are checks and measurements), 3,500 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
 | Dependencies | 13 small image reading packages |
 | Network | No outgoing connections. The server listens on `127.0.0.1` only |
 | Files | The server writes none by default. Two debug variables can save conversations: `ELBOW_PROMPT_IDS` and `ELBOW_DRAFT_PROBE_OUT` |

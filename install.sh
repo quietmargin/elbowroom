@@ -17,32 +17,7 @@ case "${1:-}" in
   *) sed -n '2,5p' "$0" | cut -c3-; exit 2 ;;
 esac
 
-bold() { printf '\n\033[1m%s\033[0m\n' "$*"; }
-ok()   { echo "  ok: $*"; }
-note() { echo "  note: $*"; }
-stop() { echo; echo "Stopped. ${1:-Run ./install.sh again to go on.}"; exit "${2:-1}"; }
-
-# ask "question" "letters": the answer in $answer; the first letter is the default; no more input means stop
-ask() {
-  while true; do
-    printf '  %s ' "$1"
-    read -r answer || { echo; stop "No answer to read." ; }
-    answer=${answer:-${2:0:1}}; answer=${answer,,}
-    case "$answer" in ["$2"]) return ;; esac
-  done
-}
-offer() { ask "[i]nstall, [s]kip or [q]uit? (i)" isq; [ "$answer" != q ] || stop; [ "$answer" = i ]; }
-run() { if (( dry )); then echo "  would run: $*"; else "$@"; fi; }
-
-# keep KEY VALUE: writes a setting to elbowroom.conf
-keep() {
-  if (( dry )); then echo "  would set $1=$2 in elbowroom.conf"; return; fi
-  [ -f elbowroom.conf ] || cp elbowroom.conf.example elbowroom.conf
-  local line; line="$1=$(printf %q "$2")"; [ -n "$2" ] || line="$1="
-  # a file from before this setting was there
-  grep -q "^$1=" elbowroom.conf || { [ -z "$(tail -c1 elbowroom.conf)" ] || echo; echo "$1="; } >> elbowroom.conf
-  { while IFS= read -r l || [ -n "$l" ]; do case "$l" in "$1="*) printf '%s\n' "$line" ;; *) printf '%s\n' "$l" ;; esac; done < elbowroom.conf; } > elbowroom.conf.new && mv elbowroom.conf.new elbowroom.conf
-}
+. tools/ask.sh
 
 # editor_settings KIT ARCH: tells clangd, which many editors use, how the kernels are compiled. The build does not read it.
 editor_settings() {
@@ -270,3 +245,4 @@ bold "Done"
 if (( dry )); then echo "  Nothing was changed."
 elif [ -n "$model" ] && [ -x target/release/elbowroom ]; then echo "  Start it with ./run.sh. Settings are in elbowroom.conf."
 else echo "  Something was left out. Run ./install.sh again when you want the rest."; fi
+echo "  To work on the engine itself, see CONTRIBUTING.md; tools/setup-llama.sh sets up llama.cpp to compare it with."

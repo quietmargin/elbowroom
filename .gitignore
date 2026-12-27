@@ -1,6 +1,7 @@
 /target
 /rocm
 /ref
+/llama.cpp
 /elbowroom.conf
 /.clangd
 __pycache__/

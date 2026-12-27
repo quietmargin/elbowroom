@@ -26,3 +26,7 @@ PORT=9931
 # the site-packages folder that holds AMD's ROCm kit (empty: ./rocm and ~/.local are searched), and the card's target
 ROCM_SDK=
 GPU_ARCH=gfx1201
+
+# for contributors: a llama.cpp folder and its built libraries, to compare with. tools/setup-llama.sh sets both
+LLAMA_DIR=
+LLAMA_BIN=
