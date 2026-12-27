@@ -39,6 +39,8 @@ keep() {
   if (( dry )); then echo "  would set $1=$2 in elbowroom.conf"; return; fi
   [ -f elbowroom.conf ] || cp elbowroom.conf.example elbowroom.conf
   local line; line="$1=$(printf %q "$2")"; [ -n "$2" ] || line="$1="
+  # a file from before this setting was there
+  grep -q "^$1=" elbowroom.conf || { [ -z "$(tail -c1 elbowroom.conf)" ] || echo; echo "$1="; } >> elbowroom.conf
   { while IFS= read -r l || [ -n "$l" ]; do case "$l" in "$1="*) printf '%s\n' "$line" ;; *) printf '%s\n' "$l" ;; esac; done < elbowroom.conf; } > elbowroom.conf.new && mv elbowroom.conf.new elbowroom.conf
 }
 
@@ -76,13 +78,13 @@ case "$card_arch" in
   '') note "no AMD card found that ROCm can use. The engine will not run here." ;;
   *) note "card $card_arch, $vram MiB. Only RDNA 4 (gfx1200, gfx1201) works for now; see docs/PORTING.md." ;;
 esac
-(( vram == 0 || vram >= 15000 )) || note "the Q6 model wants a 16 GB card. Smaller quants for smaller cards are planned."
+(( vram == 0 || vram >= 15000 )) || note "Q6 and Q5 want a 16 GB card. Smaller quants for smaller cards are planned."
 [ ! -e /dev/kfd ] || { [ -r /dev/kfd ] && [ -w /dev/kfd ]; } || note "you may not use /dev/kfd. Add yourself to its group ($(stat -c %G /dev/kfd)) and log in again."
 ram=$(awk '/^MemTotal/ { print int($2 / 1048576) }' /proc/meminfo)
 # the system keeps some of what is built in: 64 GB show as 60 to 62 GiB
 if (( ram >= 44 )); then ok "$ram GiB of RAM"
-elif (( ram >= 28 )); then note "$ram GiB of RAM. The engine takes about 26 GiB of it while it runs, so keep little else open. Untested at this size."
-else note "$ram GiB of RAM is too little: the engine takes about 26 GiB."; fi
+elif (( ram >= 28 )); then note "$ram GiB of RAM. Take Q5 in part 6: with it the engine holds about 24 GiB while it runs. Tried under a memory limit, not on such a machine."
+else note "$ram GiB of RAM is too little: the engine holds about 24 GiB with Q5, 26 with Q6."; fi
 ask "[c]ontinue or [q]uit? (c)" cq; [ "$answer" = c ] || stop
 
 bold "2 of 6: basic tools"
@@ -183,15 +185,34 @@ else
 fi
 
 bold "6 of 6: the model"
-model=''
+model='' new=''
 [ ! -f elbowroom.conf ] || model=$(. ./elbowroom.conf; echo "${MODEL:-}")
 if [ -n "$model" ] && python3 -I tools/model.py check "$model" > /dev/null; then
   ok "the model is already set up: $model"
+  ask "[k]eep it or choose [a]nother? (k)" ka; [ "$answer" = k ] || model=''
 else
-  model='' usual=$HOME/models/Qwen4-35B-A3B-UD-Q6_K_XL; into=$usual
-  echo "  Qwen4-35B-A3B, UD-Q6_K_XL, by Unsloth (Apache 2.0). 49 GiB in two files from huggingface.co."
+  model=''
+fi
+if [ -z "$model" ]; then
+  new=1 fits=6; (( ram >= 44 )) || fits=5
+  echo "  Qwen4-35B-A3B by Unsloth (Apache 2.0), from huggingface.co. Two versions:"
+  echo "    Q6  closest to the original; for 48 GB of RAM or more. 49 GiB of disk"
+  echo "    Q5  holds 2 GiB less RAM, which suits 32 GB. 46 or 40 GiB of disk"
+  ask "Q[6] or Q[5]? ($fits)" "$fits$((11 - fits))"
+  quant=q6 name=Qwen4-35B-A3B-UD-Q6_K_XL size=49 usual_way=p
+  if [ "$answer" = 5 ]; then
+    quant=q5 name=Qwen4-35B-A3B-UD-Q5_K_XL size=40
+    echo "  Q5's lookup table can be the one of Q6. That comes a little closer to Q6 at the same speed and RAM, for 6 GiB more disk."
+    ask "the table of Q[6] or the [s]tandard one? (6)" 6s
+    if [ "$answer" = 6 ]; then
+      quant=q5-q8table name=$name-Q8_0-table size=46 usual_way=d
+      echo "  Download links the parts that are in ~/models or beside the new folder, and fetches only the others."
+    fi
+  fi
+  usual=$HOME/models/$name into=$usual pointed=''
   while [ -z "$model" ]; do
-    ask "[d]ownload it to a folder you choose, [p]oint to a folder that has it, [s]kip or [q]uit? (p)" pdsq
+    letters=pdsq; [ "$usual_way" = p ] || letters=dpsq
+    ask "[d]ownload it to a folder you choose, [p]oint to a folder that has it, [s]kip or [q]uit? ($usual_way)" "$letters"
     case "$answer" in
       q) stop ;;
       s) break ;;
@@ -201,20 +222,26 @@ else
         into=${where:-$into}; into=${into/#\~/$HOME}
         if (( dry )); then echo "  would fetch it into $into"; break; fi
         # the folder of a download that broke off is offered again
-        model=$(python3 -I tools/model.py download "$into") || { model=''; compgen -G "$into/*.part" > /dev/null || into=$usual; } ;;
+        model=$(python3 -I tools/model.py download --quant="$quant" "$into" ${pointed:+"$pointed"}) || { model=''; compgen -G "$into/*.part" > /dev/null || into=$usual; } ;;
       p)
         printf '  folder (~/models): '; read -r where || stop "No answer to read."
         where=${where:-$HOME/models}; where=${where/#\~/$HOME}
-        model=$(python3 -I tools/model.py check "$where") || model=''
+        model=$(python3 -I tools/model.py check "$where" --quant="$quant") || model=''
         if [ -n "$model" ]; then
-          ask "read all 49 GiB to check the checksums too? A few minutes at most on a fast disk. [n]o or [y]es? (n)" ny
-          if [ "$answer" = y ]; then python3 -I tools/model.py check "$model" --sha > /dev/null || model=''; fi
+          ask "read all $size GiB to check the checksums too? A few minutes at most on a fast disk. [n]o or [y]es? (n)" ny
+          if [ "$answer" = y ]; then python3 -I tools/model.py check "$model" --quant="$quant" --sha > /dev/null || model=''; fi
+        elif [ "$quant" = q5-q8table ]; then
+          pointed=$where; echo "  If its parts are there under their own names, choose download: it links them."
         fi ;;
     esac
   done
 fi
 if [ -n "$model" ]; then
   keep MODEL "$model"
+  copies=''; [ ! -f elbowroom.conf ] || copies=$(. ./elbowroom.conf; echo "${COPIES:-16}")
+  if [ -n "$new" ] && (( ram < 44 )) && [ "${copies:-16}" = 16 ]; then
+    keep COPIES 4; note "COPIES is 4 in place of 16, to hold 750 MiB less RAM. Going back in a long conversation may read more of it again."
+  fi
   echo "  To read images it needs one more file, mmproj-BF16.gguf, 0.9 GB."
   enc=''
   [ ! -f elbowroom.conf ] || enc=$(. ./elbowroom.conf; echo "${MMPROJ:-}")

@@ -28,7 +28,7 @@ tools/check.sh gate <base file>          # accuracy against llama.cpp, see below
 
 Run `quick` before every pull request, and `speed` as well if you touched the forward pass or a kernel. Stop the server first: two copies do not fit on one card.
 
-The two known texts were made on `gfx1201`. On another chip a near tie may go the other way, which is no fault by itself; `gate` decides then.
+There are two known texts for each quant in `tests/traces/`; `quick` takes those of your model. They were made on `gfx1201`. On another chip a near tie may go the other way, which is no fault by itself; `gate` decides then.
 
 `quick` and `gate` need about 9 GB of card memory for the engine. On a 12 GB card `quick` takes fewer slots by itself, which changes the time and not the result.
 
@@ -57,6 +57,8 @@ tools/check.sh gate base.bin
 |---|--:|--:|
 | llama.cpp with `-ub 1024` and with `-ub 256` | 0.038 | 95.1% |
 | llama.cpp and Elbowroom, by llama.cpp build and `-ub` | 0.041 to 0.043 | 94.9 to 95.0% |
+| the same with Q5 | 0.041 | 94.9% |
+| the same with Q5 and the lookup table of Q6 | 0.042 | 95.1% |
 
 Harmless changes, such as another order of sums, have moved the engine's figure by up to 0.001, and the choice of llama.cpp file by up to 0.002. A port that lands just above the limit is not wrong for that alone: make both files on your own hardware, and say in the pull request where the difference comes from.
 

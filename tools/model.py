@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Finds, fetches and checks the model files.
 
-  model.py check <folder or first file> [--sha]   is it the right quant, and complete? --sha also reads every byte
-  model.py download [<folder>]                    fetch it, to ~/models/ unless given; a broken-off download goes on
-  model.py image-encoder <folder>                 fetch the image encoder
-  model.py find-encoder <folder or file>          is the image encoder there? Under any name
+  model.py check <folder or first file> [--quant=Q] [--sha]   is it a quant Elbowroom runs, and complete? --sha also reads every byte
+  model.py download [--quant=Q] [<folder> [<other>]]          fetch it, to ~/models/ unless given; a broken-off download goes on
+  model.py quant <first file>                                 which quant it is
+  model.py image-encoder <folder>                             fetch the image encoder
+  model.py find-encoder <folder or file>                      is the image encoder there? Under any name
 
+Q is q6, q5 or q5-q8table: the Q5 file with the lookup table of the Q6 file, which is closer to the original. For that
+one, `download` links the parts that are in ~/models, beside <folder> or in <other>, and fetches the rest.
 The last line printed on success is the path of the first file. Standard library only."""
 import hashlib
 import os
@@ -14,16 +17,28 @@ import struct
 import subprocess
 import sys
 
-NAME = 'Qwen4-35B-A3B-UD-Q6_K_XL'
+Q6, Q5 = 'Qwen4-35B-A3B-UD-Q6_K_XL', 'Qwen4-35B-A3B-UD-Q5_K_XL'
 # a fixed revision, so that the sums below stay true
 BASE = 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/'
-FILES = [  # path in the repository, bytes, sha256
-    (f'UD-Q6_K_XL/{NAME}-00001-of-00002.gguf', 30450999392, '106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33'),
-    (f'UD-Q6_K_XL/{NAME}-00002-of-00002.gguf', 21760487616, '537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e'),
+# path in the repository, bytes, sha256
+Q6_FILES = [
+    (f'UD-Q6_K_XL/{Q6}-00001-of-00002.gguf', 30450999392, '106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33'),
+    (f'UD-Q6_K_XL/{Q6}-00002-of-00002.gguf', 21760487616, '537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e'),
 ]
+Q5_FILES = [
+    (f'UD-Q5_K_XL/{Q5}-00001-of-00002.gguf', 27838636640, '22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3'),
+    (f'UD-Q5_K_XL/{Q5}-00002-of-00002.gguf', 15360344256, '936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e'),
+]
+# the name its files have here, and the files; the second file of each quant holds the lookup table and nothing else
+QUANTS = {
+    'q6': (Q6, Q6_FILES),
+    'q5': (Q5, Q5_FILES),
+    'q5-q8table': (f'{Q5}-Q8_0-table', [Q5_FILES[0], Q6_FILES[1]]),
+}
 ENCODER = ('mmproj-BF16.gguf', 902822144, 'db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e')
 ARCH, LAYERS = 'qwen4exp', 40
-F32, F16, Q8_0, Q6_K, BF16 = 0, 1, 8, 14, 30
+TABLE = 'per_layer_token_embd.weight'
+F32, F16, Q5_1, Q8_0, Q5_K, Q6_K, BF16 = 0, 1, 7, 8, 13, 14, 30
 TYPES = {0: 'F32', 1: 'F16', 2: 'Q4_0', 7: 'Q5_1', 8: 'Q8_0', 10: 'Q2_K', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K', 14: 'Q6_K', 20: 'IQ4_NL', 21: 'IQ3_S', 23: 'IQ4_XS', 30: 'BF16'}
 
 
@@ -83,28 +98,57 @@ def read_gguf(path):
         return meta, tensors
 
 
-def find_first(where):
+def local_files(quant):
+    """The files of a quant under the names they have here: (name, path in the repository, bytes, sha256)."""
+    name, files = QUANTS[quant]
+    return [(f'{name}-{i:05}-of-{len(files):05}.gguf', *f) for i, f in enumerate(files, 1)]
+
+
+def walk(where):
+    """The folders under `where`, three deep, with the names of their files."""
+    for folder, dirs, files in os.walk(where):
+        if folder[len(where):].count(os.sep) >= 3:
+            dirs.clear()
+        yield folder, sorted(files)
+
+
+def find_first(where, quants):
     where = os.path.abspath(os.path.expanduser(where))
     if os.path.isfile(where):
         return where
     if not os.path.isdir(where):
         raise Bad(f'no such file or folder: {where}')
+    names = [local_files(q)[0][0] for q in quants]
     found, other = [], []
-    for folder, dirs, files in os.walk(where):
-        if folder[len(where):].count(os.sep) >= 3:
-            dirs.clear()
+    for folder, files in walk(where):
         for name in files:
-            if name == os.path.basename(FILES[0][0]):
-                found.append(os.path.join(folder, name))
+            if name in names:
+                found.append((names.index(name), os.path.join(folder, name)))
             elif name.endswith('.gguf') and 'mmproj' not in name:
                 other.append(name)
     if not found:
-        raise Bad(f'{os.path.basename(FILES[0][0])} is not under {where}' + (f'; there is {", ".join(sorted(other)[:4])}' if other else ''))
-    return sorted(found)[0]
+        raise Bad(f'{" or ".join(names)} is not under {where}' + (f'; there is {", ".join(sorted(other)[:4])}' if other else ''))
+    return sorted(found)[0][1]
 
 
-def check(where, sha):
-    first = find_first(where)
+def quant_of(tensors):
+    """Which of QUANTS has these types; the engine's own rule is in `experts` of src/model.rs."""
+    named = lambda types: ', '.join(sorted(TYPES.get(t, f'type {t}') for t in types))
+    part = lambda name: {tensors.get(f'blk.{il}.ffn_{name}_exps.weight') for il in range(LAYERS)}
+    gate_up, down = part('gate') | part('up'), part('down')
+    if down != {Q6_K} or not gate_up <= {Q5_K, Q6_K}:
+        raise Bad(f'the wrong quant: its experts are {named(gate_up | down)}. Elbowroom runs {Q6} and {Q5} for now.')
+    others = set(tensors.values()) - {F32, F16, Q5_1, Q8_0, Q5_K, Q6_K, BF16}
+    if others:
+        raise Bad(f'the wrong quant: it has {named(others)} tensors, which Elbowroom cannot read yet. It runs {Q6} and {Q5}.')
+    if gate_up == {Q6_K}:
+        return 'q6'
+    return 'q5-q8table' if tensors.get(TABLE) == Q8_0 else 'q5'
+
+
+def check(where, sha, quant=None):
+    """The first file and the quant; `quant`: only that one will do."""
+    first = find_first(where, [quant] if quant else list(QUANTS))
     meta, tensors = read_gguf(first)
     if meta.get('split.no', 0) != 0:
         raise Bad(f'{first} is not the first file of the model; give the one that ends in 00001-of-{meta.get("split.count", 0):05}.gguf')
@@ -123,14 +167,10 @@ def check(where, sha):
         tensors.update(read_gguf(p)[1])
     if len(tensors) != meta.get('split.tensors.count', len(tensors)):
         raise Bad(f'{len(tensors)} tensors found, {meta["split.tensors.count"]} expected')
-    named = lambda types: ', '.join(sorted(TYPES.get(t, f'type {t}') for t in types))
-    experts = {tensors.get(f'blk.{il}.ffn_{part}_exps.weight') for il in range(LAYERS) for part in ('gate', 'up', 'down')}
-    if experts != {Q6_K}:
-        raise Bad(f'the wrong quant: its experts are {named(experts)}. Elbowroom runs {NAME} for now.')
-    others = set(tensors.values()) - {F32, F16, Q8_0, Q6_K, BF16}
-    if others:
-        raise Bad(f'the wrong quant: it has {named(others)} tensors, which Elbowroom cannot read yet. It runs {NAME}.')
-    known = {os.path.basename(p): (size, digest) for p, size, digest in FILES}
+    is_quant = quant_of(tensors)
+    if quant and is_quant != quant:
+        raise Bad(f'{first} is {QUANTS[is_quant][0]}, not {QUANTS[quant][0]}')
+    known = {name: (size, digest) for q in QUANTS for name, _, size, digest in local_files(q)}
     for p in paths:
         size, digest = known.get(os.path.basename(p), (None, None))
         if size is None:
@@ -142,8 +182,8 @@ def check(where, sha):
             say(f'reading {os.path.basename(p)} for its checksum ...')
             if sha256(p) != digest:
                 raise Bad(f'{p}: the checksum is wrong')
-    say(f'right model and quant, {len(paths)} files, {sum(map(os.path.getsize, paths)) / 2**30:.1f} GiB' + (', checksums right' if sha else ''))
-    return first
+    say(f'{QUANTS[is_quant][0]}, {len(paths)} files, {sum(map(os.path.getsize, paths)) / 2**30:.1f} GiB' + (', checksums right' if sha else ''))
+    return first, is_quant
 
 
 def find_encoder(where):
@@ -152,10 +192,8 @@ def find_encoder(where):
         raise Bad(f'no such file or folder: {where}')
     _, size, digest = ENCODER
     paths = [where] if os.path.isfile(where) else []
-    for folder, dirs, files in os.walk(where):
-        if folder[len(where):].count(os.sep) >= 3:
-            dirs.clear()
-        paths += [os.path.join(folder, name) for name in sorted(files) if name.endswith('.gguf')]
+    for folder, files in walk(where):
+        paths += [os.path.join(folder, name) for name in files if name.endswith('.gguf')]
     for p in paths:
         if os.path.isfile(p) and os.path.getsize(p) == size and sha256(p) == digest:
             return p
@@ -174,18 +212,42 @@ def _sha256(f):
     return h.hexdigest()
 
 
+def link_parts(folder, files, places):
+    """Links the files that are in `places` already, under the names they have in `folder`."""
+    os.makedirs(folder, exist_ok=True)
+    for name, path, size, digest in files:
+        at = os.path.join(folder, name)
+        if os.path.exists(at) or os.path.exists(at + '.part'):
+            continue
+        for p in (os.path.join(d, os.path.basename(path)) for place in places for d, _ in walk(place)):
+            if os.path.isfile(p) and os.path.getsize(p) == size:
+                say(f'{os.path.basename(p)} is here already; checking its checksum ...')
+                if sha256(p) != digest:
+                    say(f'note: the checksum of {p} is wrong; not used')
+                    continue
+                if os.path.islink(at):  # to a file that is gone
+                    os.unlink(at)
+                try:
+                    os.symlink(os.path.realpath(p), at)
+                except OSError as e:
+                    raise Bad(f'no link to {p} could be made in {folder}: {e.strerror}. Choose a folder on another disk')
+                say(f'linked {p}; keep that file')
+                break
+
+
 def fetch(folder, files):
+    """`files`: (name here, path in the repository, bytes, sha256)."""
     os.makedirs(folder, exist_ok=True)
     todo = 0
-    for path, size, _ in files:
-        at = os.path.join(folder, os.path.basename(path))
+    for name, _, size, _ in files:
+        at = os.path.join(folder, name)
         part = at + '.part'
         todo += 0 if os.path.exists(at) else size - (os.path.getsize(part) if os.path.exists(part) else 0)
     free = shutil.disk_usage(folder).free
     if todo + (1 << 30) > free:
         raise Bad(f'{todo / 2**30:.0f} GiB to fetch and {free / 2**30:.0f} GiB free in {folder}')
-    for path, size, digest in files:
-        at = os.path.join(folder, os.path.basename(path))
+    for name, path, size, digest in files:
+        at = os.path.join(folder, name)
         if os.path.exists(at):
             if os.path.getsize(at) != size:
                 raise Bad(f'{at} is there with another size; move it away first')
@@ -205,18 +267,27 @@ def fetch(folder, files):
 def main(args):
     flags = [a for a in args if a.startswith('--')]
     args = [a for a in args if not a.startswith('--')]
-    if [f for f in flags if f != '--sha']:
-        raise Bad(f'unknown option {flags[0]}')
+    quant = next((f[len('--quant='):] for f in flags if f.startswith('--quant=')), None)
+    if unknown := [f for f in flags if f != '--sha' and not f.startswith('--quant=')]:
+        raise Bad(f'unknown option {unknown[0]}')
+    if quant is not None and quant not in QUANTS:
+        raise Bad(f'no quant {quant!r}; there are {", ".join(QUANTS)}')
     match args:
         case ['check', where]:
-            print(check(where, '--sha' in flags))
-        case ['download'] | ['download', _]:
-            folder = os.path.expanduser(args[1] if len(args) > 1 else os.path.join('~', 'models', NAME))
-            fetch(folder, FILES)
-            print(check(folder, False))
+            print(check(where, '--sha' in flags, quant)[0])
+        case ['quant', where]:
+            print(check(where, False)[1])
+        case ['download'] | ['download', _] | ['download', _, _]:
+            quant = quant or 'q6'
+            models = os.path.expanduser(os.path.join('~', 'models'))
+            folder = os.path.abspath(os.path.expanduser(args[1]) if len(args) > 1 else os.path.join(models, QUANTS[quant][0]))
+            if quant == 'q5-q8table':
+                link_parts(folder, local_files(quant), [os.path.dirname(folder), models] + [os.path.abspath(os.path.expanduser(a)) for a in args[2:]])
+            fetch(folder, local_files(quant))
+            print(check(folder, False, quant)[0])
         case ['image-encoder', folder]:
             folder = os.path.abspath(os.path.expanduser(folder))
-            fetch(folder, [ENCODER])
+            fetch(folder, [(ENCODER[0], *ENCODER)])
             print(os.path.join(folder, ENCODER[0]))
         case ['find-encoder', where]:
             print(find_encoder(where))

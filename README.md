@@ -1,8 +1,8 @@
 # Elbowroom
 
-A local inference engine for one model, **Qwen4-35B-A3B**, on one AMD RDNA 4 card. It runs a quant larger than the card at a good speed and leaves room on the card for your desktop.
+A local inference engine for one model, **Qwen4-35B-A3B**, on one AMD RDNA 4 card. It runs quants larger than the card at a good speed and leaves room on the card for your desktop.
 
-The Q6 file is 49 GiB and a 16 GB card cannot hold it. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
+The Q6 files are 49 GiB, the Q5 files 40, and a 16 GB card cannot hold either. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
 
 It is a chat server with an OpenAI-style API, so editors and agents that talk to a local llama.cpp server can talk to it. It takes tool calls and images.
 
@@ -12,17 +12,32 @@ Built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM and PCIe 5 
 
 | feature | measured or supported |
 |---|---|
-| Model | Qwen4-35B-A3B, [Unsloth's UD-Q6_K_XL](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), as published |
-| Replies | about 120 tokens/s over a mix of code, prose and reasoning (roughly 100 to 145 by kind of text) |
+| Model | Qwen4-35B-A3B, Unsloth's UD-Q6_K_XL or UD-Q5_K_XL, [as published](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF). [Which one?](#q6-or-q5) |
+| Replies | about 120 tokens/s with Q6 and 125 with Q5 over a mix of code, prose and reasoning (roughly 100 to 160 by kind of text) |
 | Reading a prompt | about 3,000 tokens/s for prompts of 7,000 to 15,000 tokens |
 | Context | up to 131,072 tokens |
 | Card memory | 14,256 MiB of 16,304 by default |
-| RAM | 24.6 GiB for the experts, held in place while it runs |
-| Accuracy | close to llama.cpp: the same top token on 95.0% of 24,564 positions, where two batch sizes of llama.cpp agree on 95.1% |
+| RAM | held in place while it runs: 24.6 GiB for the experts of Q6, 22.5 for those of Q5. The server needs up to 1.6 GiB more |
+| Accuracy | close to llama.cpp on the same files: with Q6 the same top token on 95.0% of 24,564 positions, where two batch sizes of llama.cpp agree on 95.1%; with Q5 94.9 and 95.2% |
 
 Speeds are from the machine above, with drafting on.
 
-**Planned:** Q5, which takes about 2 GiB less RAM, a help on 32 GB machines, and 8 GiB less disk. Then Q4, which would suit 12 GB cards.
+### Q6 or Q5
+
+| | Q6 | Q5 with the lookup table of Q6 | Q5 as published |
+|---|--:|--:|--:|
+| Made for | 48 GB of RAM or more | 32 GB | 32 GB, less disk |
+| Disk | 49 GiB | 46 GiB | 40 GiB |
+| RAM the server cannot do without | about 26.3 GiB | about 24.1 GiB | about 24.1 GiB |
+| Distance from Q6 (mean KL, less is closer) | 0.038 | 0.049 | 0.053 |
+
+The distance was measured with llama.cpp alone. Two runs of Q6 with different batch sizes are 0.038 apart, so that is as close as this measure gets.
+
+The lookup table is the second of the two files. The Q5 one rounds more; the one of Q6 fits as it is, and changes neither the speed nor the RAM. The installer offers all three, and links files you already have.
+
+**32 GB of RAM was tried under a memory limit, not on a real 32 GB machine.** With 25,000 MiB for the engine, Q5 answered at close to full speed, images included. That leaves about 2 GiB to spare next to a light desktop, so keep heavy programs closed.
+
+**Planned:** Q4, which would suit 12 GB cards.
 
 **Being looked at:** Q3 for 8 GB cards. The memory works out on paper; its accuracy has not been measured.
 
@@ -32,8 +47,8 @@ Speeds are from the machine above, with drafting on.
 |---|---|---|
 | System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora 45, Ubuntu 24.04 in a container |
 | Card | RDNA 4 with 16 GB or more. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
-| RAM | 48 GB recommended. 32 GB should be possible with little else running | 64 GB |
-| Disk | 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
+| RAM | 48 GB for Q6, 32 GB for Q5 with little else running | 64 GB, and Q5 under a limit of 25,000 MiB |
+| Disk | 43 to 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
 
 The R9700 uses the same chip as the RX 9070 XT, and the kernels also compile for the RX 9060 series. Both are untested.
 
@@ -68,6 +83,7 @@ The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b`. 
 | `LEAVE_MIB` | 2048 | card memory left for everything else, in MiB. The engine gets the rest; 0 gives it the whole card |
 | `CTX` | 131072 | the longest context, in tokens. Memory for it is taken as it grows |
 | `DRAFT` | 3 | tokens guessed ahead per step, 0 to 3. They change the speed, not the reply |
+| `COPIES` | 16 | states kept in RAM to go back in a conversation without reading it all again, 63 MiB each. The installer sets 4 on a 32 GB machine |
 | `PORT` | 9931 | the server's port |
 | `MODEL`, `MMPROJ` | set by the installer | the model's first file, and the image encoder's (empty: no images) |
 | `VRAM_MIB` | empty: ask the driver | how much memory the card has in total, in MiB. Only needed if the driver gives no size or that of another card. `LEAVE_MIB` is taken off it |
@@ -80,7 +96,7 @@ You should be able to trust what you run. Elbowroom is kept small on purpose, so
 
 | what | what you will find |
 |---|---|
-| Size | 17,200 lines of Rust (2,900 are checks and measurements), 3,100 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
+| Size | 18,300 lines of Rust (2,900 are checks and measurements), 3,400 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
 | Dependencies | 13 small image reading packages |
 | Network | No outgoing connections. The server listens on `127.0.0.1` only |
 | Files | The server writes none by default. Two debug variables can save conversations: `ELBOW_PROMPT_IDS` and `ELBOW_DRAFT_PROBE_OUT` |

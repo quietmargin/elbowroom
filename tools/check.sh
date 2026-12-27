@@ -43,6 +43,9 @@ vram=$(./run.sh --show | grep -oE -- '--vram=[0-9]+') || exit 1
 slots=$(( (${vram#--vram=} - 5600) / 100 )); (( slots <= 64 )) || slots=64
 (( slots >= 32 )) || die "too little memory for the checks: ${vram#--vram=} MiB, 8800 needed"
 
+# q6, q5 or q5-q8table, see tools/model.py
+quant=$(python3 -I tools/model.py quant "$MODEL" 2> /dev/null) || die "the model is not one Elbowroom runs: python3 tools/model.py check '$MODEL' says why"
+
 what=${1:-}
 case "$what" in
   quick)
@@ -62,8 +65,8 @@ case "$what" in
     fi
     for p in chat-hip raw-build; do
       r=0; "$E" generate "$MODEL" "prompts/$p.txt" --n=128 --draft=3 --verify --pin --slots=$slots --trace="$out/$p.trace" > "$out/$p.txt" 2> "$out/$p.err" || r=1
-      cmp -s "$out/$p.trace" "tests/traces/$p.trace" || r=1
-      result $r "known text $p"
+      cmp -s "$out/$p.trace" "tests/traces/$quant-$p.trace" || r=1
+      result $r "known text $p, $quant"
     done
     [ $failed = 0 ] || die "something failed; the logs are in $out/"
     ;;
@@ -85,6 +88,8 @@ case "$what" in
   gate)
     [ -f "${2:-}" ] || die "give the base file, see CONTRIBUTING.md"
     [ -z "${3:-}" ] || [ -f "$3" ] || die "no such file: $3"
+    # the engine's fixed limits are those of Q6
+    [ "$quant" = q6 ] || [ -n "${3:-}" ] || die "for $quant give two base files, see CONTRIBUTING.md"
     "$E" gate "$MODEL" "$2" ${3:+"$3"} --gpu
     ;;
   *) sed -n '2,8p' "$0" | cut -c3-; exit 2 ;;

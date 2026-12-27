@@ -18,6 +18,9 @@ CTX=131072
 # tokens guessed ahead per step, 0 to 3
 DRAFT=3
 
+# states kept in RAM to go back to an earlier point of a conversation without reading it all again, 63 MiB each
+COPIES=16
+
 PORT=9931
 
 # the site-packages folder that holds AMD's ROCm kit (empty: ./rocm and ~/.local are searched), and the card's target
