@@ -1,75 +1,10 @@
-//! GGUF reader: header, metadata, tensor table, read-only mmap of every shard.
+//! GGUF reader: header, metadata, tensor table, a read-only mapping of every shard.
 //! The file is outside input: every length and offset is checked before use.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::c_void;
-use std::fs::File;
-use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-extern "C" {
-    fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
-    fn munmap(addr: *mut c_void, len: usize) -> i32;
-    fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
-    fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
-}
-const PROT_READ: i32 = 1;
-const MAP_PRIVATE: i32 = 2;
-const MADV_DONTNEED: i32 = 4;
-const POSIX_FADV_DONTNEED: i32 = 4;
-const PAGE: usize = 4096;
-
-/// Read-only private mapping of a whole file.
-/// The bytes are only stable while nobody rewrites the file underneath.
-pub struct Mmap {
-    ptr: *mut c_void,
-    len: usize,
-    file: File,
-}
-
-unsafe impl Send for Mmap {}
-unsafe impl Sync for Mmap {}
-
-impl Mmap {
-    pub fn open(path: &Path) -> Result<Mmap, String> {
-        let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let len = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
-        let len = usize::try_from(len).map_err(|_| "file too large")?;
-        if len == 0 {
-            return Err(format!("{}: empty file", path.display()));
-        }
-        let ptr = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_PRIVATE, file.as_raw_fd(), 0) };
-        if ptr as isize == -1 {
-            return Err(format!("{}: mmap failed: {}", path.display(), std::io::Error::last_os_error()));
-        }
-        Ok(Mmap { ptr, len, file })
-    }
-
-    /// The whole file. Pages are read from disk when they are first touched. If the file is cut short while it is
-    /// mapped, reading past its new end kills the program (SIGBUS).
-    pub fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
-    }
-
-    /// Lets the system drop the whole pages of a range from memory. A later read brings them back from disk.
-    fn release(&self, start: usize, end: usize) {
-        let (start, end) = (start.next_multiple_of(PAGE), end.min(self.len) & !(PAGE - 1));
-        if start >= end {
-            return;
-        }
-        // hints: a failure costs memory, nothing else. The mapping goes first, mapped pages are not dropped
-        unsafe {
-            madvise((self.ptr as *mut u8).add(start) as *mut c_void, end - start, MADV_DONTNEED);
-            posix_fadvise(self.file.as_raw_fd(), start as i64, (end - start) as i64, POSIX_FADV_DONTNEED);
-        }
-    }
-}
-
-impl Drop for Mmap {
-    fn drop(&mut self) {
-        unsafe { munmap(self.ptr, self.len) };
-    }
-}
+use crate::mmap::Mmap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -313,8 +248,8 @@ impl Gguf {
     pub fn release(&self, data: &[u8]) {
         let at = data.as_ptr() as usize;
         for map in &self.maps {
-            let base = map.ptr as usize;
-            if at >= base && at < base + map.len {
+            let base = map.bytes().as_ptr() as usize;
+            if at >= base && at < base + map.bytes().len() {
                 map.release(at - base, at - base + data.len());
             }
         }

@@ -67,17 +67,7 @@ impl<'a> Q8Matrix<'a> {
     /// Asks the system to start reading the rows from disk, if they are in a mapped file and not in memory.
     /// It does not wait: reads of many rows overlap, and a later `row` waits only for what is still on its way.
     pub fn will_need(&self, rows: impl Iterator<Item = usize>) {
-        extern "C" {
-            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-        }
-        const MADV_WILLNEED: i32 = 3;
-        const PAGE: usize = 4096;
-        for r in rows {
-            let row = self.row(r).as_ptr_range();
-            let start = row.start as usize & !(PAGE - 1);
-            // a hint: a failure costs time, nothing else
-            unsafe { madvise(start as *mut std::ffi::c_void, row.end as usize - start, MADV_WILLNEED) };
-        }
+        rows.for_each(|r| crate::mmap::will_need(self.row(r)));
     }
 
     pub fn dequant_row(&self, r: usize, out: &mut [f32]) {

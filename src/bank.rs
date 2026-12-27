@@ -242,31 +242,28 @@ impl ExpertBank {
     /// layer's matrices once all of its experts are copied.
     pub fn pin_all(&mut self, layers: &[&FfnWeights], gate_bytes: usize, down_bytes: usize, done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
         let Some((mem, filled, ..)) = &mut self.host else { return Err("no page-locked memory".into()) };
-        let (ptr, len) = mem.host();
         let (slot_bytes, ne) = (self.slot_bytes, self.n_expert);
-        if layers.len() * ne != filled.len() || filled.len() * slot_bytes != len || 2 * gate_bytes + down_bytes != slot_bytes {
+        if layers.len() * ne != filled.len() || filled.len() * slot_bytes != mem.len() || 2 * gate_bytes + down_bytes != slot_bytes {
             return Err("the layers do not match the page-locked memory".into());
         }
-        let base = ptr as usize;
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+        // each thread gets the records of its own experts
+        let mut shares: Vec<Vec<(usize, &mut [u8])>> = (0..threads).map(|_| Vec::new()).collect();
+        for (key, record) in mem.bytes_mut().chunks_exact_mut(slot_bytes).enumerate() {
+            shares[key % threads].push((key, record));
+        }
         let left: Vec<AtomicUsize> = layers.iter().map(|_| AtomicUsize::new(ne)).collect();
         let (left, done) = (&left, &done);
         std::thread::scope(|sc| {
-            for th in 0..threads {
+            for share in shares {
                 sc.spawn(move || {
-                    for key in (th..layers.len() * ne).step_by(threads) {
+                    for (key, record) in share {
                         let (w, e) = (layers[key / ne], key % ne);
-                        let parts = [
-                            &w.gate_exps[e * gate_bytes..(e + 1) * gate_bytes],
-                            &w.up_exps[e * gate_bytes..(e + 1) * gate_bytes],
-                            &w.down_exps[e * down_bytes..(e + 1) * down_bytes],
-                        ];
-                        let mut off = key * slot_bytes;
-                        for part in parts {
-                            // each key has its own record inside the allocation, so the threads do not overlap
-                            unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), (base + off) as *mut u8, part.len()) };
-                            off += part.len();
-                        }
+                        let (gate, rest) = record.split_at_mut(gate_bytes);
+                        let (up, down) = rest.split_at_mut(gate_bytes);
+                        gate.copy_from_slice(&w.gate_exps[e * gate_bytes..(e + 1) * gate_bytes]);
+                        up.copy_from_slice(&w.up_exps[e * gate_bytes..(e + 1) * gate_bytes]);
+                        down.copy_from_slice(&w.down_exps[e * down_bytes..(e + 1) * down_bytes]);
                         if left[key / ne].fetch_sub(1, Ordering::AcqRel) == 1 {
                             [w.gate_exps, w.up_exps, w.down_exps].into_iter().for_each(done);
                         }

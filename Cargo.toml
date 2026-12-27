@@ -15,8 +15,14 @@ zune-jpeg = "0.5.17"
 name = "elbowroom"
 path = "src/main.rs"
 
+# `unsafe` stays in src/hip.rs and src/mmap.rs, which allow it at their top.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
 # Rules that do not suit code which mirrors formulas and passes many sizes to kernels.
 [lints.clippy]
+undocumented_unsafe_blocks = "deny"
 too_many_arguments = "allow"
 type_complexity = "allow"
 needless_range_loop = "allow"

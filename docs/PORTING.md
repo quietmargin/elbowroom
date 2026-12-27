@@ -28,7 +28,7 @@ Unattempted so far. The kernels should not need a change, since AMD's HIP exists
 
 | part | now | on Windows |
 |---|---|---|
-| `src/gguf.rs`, `src/quant.rs` | `mmap`, `madvise`, `posix_fadvise` for the model file | `CreateFileMapping`, `PrefetchVirtualMemory`, and a way to give the file's pages back |
+| `src/mmap.rs` | `mmap`, `madvise`, `posix_fadvise` for the model file | `CreateFileMapping`, `PrefetchVirtualMemory`, and a way to give the file's pages back |
 | `src/hip.rs`, `card_used` | the card's memory in use, from the Linux driver | without it the engine already falls back to waiting a fixed time. That is enough to start; a real count needs DXGI |
 | `src/generate.rs` | page faults from `/proc` | only a printed figure, 0 without it |
 | `build.rs` | the kit's Linux layout and library name | AMD publishes the same kit, same versions, as Windows wheels; their layout is unchecked |

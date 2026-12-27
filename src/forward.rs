@@ -1227,7 +1227,7 @@ impl<'a> GpuForward<'a> {
             fetch = fetch.min(start.elapsed().as_secs_f64());
             let start = std::time::Instant::now();
             for (b, h) in bufs.iter().zip(&host) {
-                gpu.write_any(b, unsafe { std::slice::from_raw_parts(h.as_ptr() as *const u8, 4 * h.len()) })?;
+                gpu.put(b, h)?;
             }
             gpu.sync()?;
             put = put.min(start.elapsed().as_secs_f64());

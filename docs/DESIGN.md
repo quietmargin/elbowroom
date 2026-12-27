@@ -41,6 +41,7 @@ llama.cpp is the reference. Weights are used as the file has them, and speed is 
 | file | what is in it |
 |---|---|
 | `src/hip.rs` | the only file that calls the HIP runtime |
+| `src/mmap.rs` | the mapping of the model file; with `hip.rs` the only file with `unsafe` code |
 | `kernels/kernels.hip` | every kernel |
 | `src/forward.rs` | the forward pass: steps, reads, rollback, elastic memory |
 | `src/bank.rs` | the expert bank |

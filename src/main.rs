@@ -19,6 +19,7 @@ mod hc;
 mod hip;
 mod image;
 mod json;
+mod mmap;
 mod model;
 mod output;
 mod quant;

@@ -1,6 +1,15 @@
 //! Thin binding to the HIP C API: load the kernel code object, allocate, copy, launch.
 //! Kernel arguments are packed by hand. Nothing checks them against the kernel signature,
 //! so every kernel gets one typed wrapper function and a test.
+//!
+//! With `mmap.rs` the only module that may use `unsafe`. The wrappers check the sizes of the buffers they are
+//! given. What they cannot check, and their callers answer for:
+//! - a `Kernel` is the one the wrapper names;
+//! - a view (`DevBuf::slice`, `Shared::dev`) is not used after the buffer it looks into is gone;
+//! - slots, addresses, cells and other indices that lie in device or shared memory are in range;
+//! - a buffer that a kernel writes is not passed to it a second time under another name;
+//! - the host leaves shared and page-locked memory alone while a kernel that uses it may still run.
+#![allow(unsafe_code)]
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
@@ -65,6 +74,24 @@ extern "C" {
     fn hipMemcpyAsync(dst: *mut c_void, src: *const c_void, size: usize, kind: u32, stream: *mut c_void) -> i32;
 }
 
+/// Types whose values may be copied to and from the card as bytes.
+///
+/// # Safety
+/// Every pattern of bits must be a value of the type, and the type must have no padding.
+pub unsafe trait Plain: Copy {}
+// SAFETY: integers and floats have no padding, and any bits are a value.
+unsafe impl Plain for u8 {}
+// SAFETY: as for u8.
+unsafe impl Plain for i8 {}
+// SAFETY: as for u8.
+unsafe impl Plain for u16 {}
+// SAFETY: as for u8.
+unsafe impl Plain for i32 {}
+// SAFETY: as for u8.
+unsafe impl Plain for u64 {}
+// SAFETY: as for u8.
+unsafe impl Plain for f32 {}
+
 fn need(ok: bool, msg: &str) -> Result<(), String> {
     if ok {
         Ok(())
@@ -85,6 +112,7 @@ fn check(what: &str, err: i32) -> Result<(), String> {
     if err == 0 {
         return Ok(());
     }
+    // SAFETY: the runtime returns a string constant for any number, known or not.
     let msg = unsafe { CStr::from_ptr(hipGetErrorString(err)) }.to_string_lossy().into_owned();
     Err(format!("{what}: HIP error {err} ({msg})"))
 }
@@ -246,10 +274,11 @@ fn card_used() -> Option<usize> {
             return None;
         }
         let mut id = [0 as c_char; 32];
+        // SAFETY: the runtime writes at most the length given.
         if unsafe { hipDeviceGetPCIBusId(id.as_mut_ptr(), id.len() as i32, 0) } != 0 {
             return None;
         }
-        let id = unsafe { std::ffi::CStr::from_ptr(id.as_ptr()) }.to_str().ok()?.to_lowercase();
+        let id = CStr::from_bytes_until_nul(&id.map(|c| c as u8)).ok()?.to_str().ok()?.to_lowercase();
         let file = format!("/sys/bus/pci/devices/{id}/mem_info_vram_used");
         std::fs::read_to_string(&file).ok().map(|_| file)
     });
@@ -290,6 +319,7 @@ fn wait_freed() {
 /// Bytes the card has free, as the runtime says.
 pub fn card_free() -> usize {
     let (mut free, mut total) = (0usize, 0usize);
+    // SAFETY: both are live and of the type the call writes.
     unsafe { hipMemGetInfo(&mut free, &mut total) };
     free
 }
@@ -300,7 +330,7 @@ pub fn allocated() -> usize {
 }
 
 /// Device memory holding `len` values of `T`.
-pub struct DevBuf<T: Copy> {
+pub struct DevBuf<T: Plain> {
     ptr: *mut c_void,
     len: usize,
     /// false for a view into another buffer, which frees nothing
@@ -308,7 +338,7 @@ pub struct DevBuf<T: Copy> {
     _t: std::marker::PhantomData<T>,
 }
 
-impl<T: Copy> DevBuf<T> {
+impl<T: Plain> DevBuf<T> {
     pub fn len(&self) -> usize {
         self.len
     }
@@ -321,7 +351,7 @@ impl<T: Copy> DevBuf<T> {
     /// A view of `len` values from `offset` on. The caller keeps the parent alive while the view is in use.
     pub fn slice(&self, offset: usize, len: usize) -> DevBuf<T> {
         assert!(offset.checked_add(len).is_some_and(|end| end <= self.len), "slice outside the buffer");
-        DevBuf { ptr: unsafe { (self.ptr as *mut T).add(offset) as *mut c_void }, len, owned: false, _t: std::marker::PhantomData }
+        DevBuf { ptr: (self.ptr as *mut T).wrapping_add(offset) as *mut c_void, len, owned: false, _t: std::marker::PhantomData }
     }
 }
 
@@ -336,27 +366,36 @@ pub struct Pinned {
 }
 
 impl Pinned {
-    /// The host address, for filling from several threads.
-    pub fn host(&self) -> (*mut u8, usize) {
-        (self.host, self.len)
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The memory on the host, for filling.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        if self.len == 0 {
+            return &mut [];
+        }
+        // SAFETY: `pin` got `len` bytes here that live as long as `self`, and `&mut self` keeps the rest of the
+        // host out. That no kernel uses them now is the caller's part, see the top of the file.
+        unsafe { std::slice::from_raw_parts_mut(self.host, self.len) }
     }
 
     /// Copies `data` into the memory at `offset`, on the host.
     pub fn write(&mut self, offset: usize, data: &[u8]) {
         assert!(offset.checked_add(data.len()).is_some_and(|end| end <= self.len), "write outside the pinned memory");
-        unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.host.add(offset), data.len()) };
+        self.bytes_mut()[offset..offset + data.len()].copy_from_slice(data);
     }
 }
 
 /// Page-locked host memory for `len` values that the host and the kernels both read and write, with no copy call.
 /// The host must not use it while a launched kernel that uses it may still run.
-pub struct Shared<T: Copy> {
+pub struct Shared<T: Plain> {
     mem: Pinned,
     len: usize,
     _t: std::marker::PhantomData<T>,
 }
 
-impl<T: Copy> Shared<T> {
+impl<T: Plain> Shared<T> {
     pub fn len(&self) -> usize {
         self.len
     }
@@ -369,31 +408,37 @@ impl<T: Copy> Shared<T> {
     /// Sets value `i`, on the host.
     pub fn set(&self, i: usize, v: T) {
         assert!(i < self.len, "write outside the shared memory");
+        // SAFETY: the memory has room for `len` values of T and starts on a page, and `i` is below `len`.
         unsafe { ptr::write_volatile((self.mem.host as *mut T).add(i), v) };
     }
 
     /// Copies `data` to the start of the memory, on the host.
     pub fn write(&self, data: &[T]) {
         assert!(data.len() <= self.len, "write outside the shared memory");
+        // SAFETY: the memory has room for `len` values of T and starts on a page. `data` is not
+        // in it: nothing hands out a slice of shared memory.
         unsafe { ptr::copy_nonoverlapping(data.as_ptr(), self.mem.host as *mut T, data.len()) };
     }
 
     /// The first `n` values, as a kernel left them.
     pub fn read(&self, n: usize) -> Vec<T> {
         assert!(n <= self.len, "read outside the shared memory");
+        // SAFETY: the memory has room for `len` values of T and starts on a page, `i` is below `len`,
+        // and whatever a kernel left there is a `Plain` value.
         (0..n).map(|i| unsafe { ptr::read_volatile((self.mem.host as *const T).add(i)) }).collect()
     }
 }
 
 impl Drop for Pinned {
     fn drop(&mut self) {
+        // SAFETY: `pin` got this memory and it is freed once. The runtime first waits for the device.
         unsafe { hipHostFree(self.host as *mut c_void) };
     }
 }
 
 /// Copies of one piece of carried state, the newest `RING - 1` tokens deep. A token reads `cur()` and writes
 /// `next()`, then `advance()` makes that the current one; `back(n)` returns to the state before the last n tokens.
-pub struct Ring<T: Copy> {
+pub struct Ring<T: Plain> {
     bufs: Vec<DevBuf<T>>,
     cur: usize,
 }
@@ -404,7 +449,7 @@ pub const RING: usize = 5;
 pub const T_MAX: usize = RING - 1;
 /// Tokens one wide step can take, see `GpuForward::step_wide`.
 pub const WIDE_MAX: usize = 256;
-impl<T: Copy + Default> Ring<T> {
+impl<T: Plain + Default> Ring<T> {
     /// `RING` buffers of `len` values; the current one is zero.
     pub fn new(gpu: &Gpu, len: usize) -> Result<Ring<T>, String> {
         let bufs = (0..RING).map(|_| gpu.alloc::<T>(len)).collect::<Result<Vec<_>, _>>()?;
@@ -450,6 +495,7 @@ impl<T: Copy + Default> Ring<T> {
 impl Gpu {
     pub fn new() -> Result<Gpu, String> {
         let mut module = ptr::null_mut();
+        // SAFETY: KERNELS is a whole code object made by the build, and `module` is where the handle goes.
         unsafe {
             check("hipInit", hipInit(0))?;
             check("hipModuleLoadData", hipModuleLoadData(&mut module, KERNELS.as_ptr() as *const c_void))?;
@@ -482,6 +528,7 @@ impl Gpu {
     pub fn kernel(&self, name: &str) -> Result<Kernel, String> {
         let cname = CString::new(name).map_err(|e| e.to_string())?;
         let mut func = ptr::null_mut();
+        // SAFETY: the module is loaded as long as `self` lives, and the name ends in a zero.
         check(name, unsafe { hipModuleGetFunction(&mut func, self.module, cname.as_ptr()) })?;
         if let Some(p) = &self.profile {
             p.borrow_mut().insert(func as usize, (name.to_string(), 0, 0.0));
@@ -491,7 +538,7 @@ impl Gpu {
 
     /// A new buffer. What is in it is not defined. A large one first waits until the card has given up the large
     /// buffers freed before, see `wait_freed`.
-    pub fn alloc<T: Copy>(&self, len: usize) -> Result<DevBuf<T>, String> {
+    pub fn alloc<T: Plain>(&self, len: usize) -> Result<DevBuf<T>, String> {
         let bytes = len.checked_mul(std::mem::size_of::<T>()).ok_or("allocation size overflow")?;
         if bytes >= FREE_WAIT_MIN {
             wait_freed();
@@ -502,49 +549,73 @@ impl Gpu {
             }
         }
         let mut p = ptr::null_mut();
+        // SAFETY: `p` is where the address goes.
         check("hipMalloc", unsafe { hipMalloc(&mut p, bytes) })?;
+        PEAK.fetch_max(ALLOCATED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes, std::sync::atomic::Ordering::Relaxed);
+        let buf = DevBuf { ptr: p, len, owned: true, _t: std::marker::PhantomData };
         // ELBOW_POISON=<byte>: every new buffer is filled with it, so that a read of memory nothing wrote shows:
         // 255 makes such values NaN, another byte changes them from run to run of the same work
         static POISON: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
         if let Some(byte) = *POISON.get_or_init(|| std::env::var("ELBOW_POISON").ok().and_then(|v| v.parse().ok())) {
             if bytes > 0 {
-                check("hipMemset", unsafe { hipMemset(p, byte, bytes) })?;
+                self.fill(&buf, byte)?;
             }
         }
-        PEAK.fetch_max(ALLOCATED.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes, std::sync::atomic::Ordering::Relaxed);
-        Ok(DevBuf { ptr: p, len, owned: true, _t: std::marker::PhantomData })
+        Ok(buf)
+    }
+
+    /// Sets every byte of a buffer to `byte`.
+    fn fill<T: Plain>(&self, buf: &DevBuf<T>, byte: i32) -> Result<(), String> {
+        // SAFETY: the buffer has `len` values, and any bytes are values of a `Plain` type.
+        check("hipMemset", unsafe { hipMemset(buf.ptr, byte, buf.len * std::mem::size_of::<T>()) })
+    }
+
+    /// Copies `data` into a buffer from value `at` on. Every copy from the host goes through here, but for the one
+    /// that `bench_overlap` times.
+    fn copy_in<T: Plain>(&self, buf: &DevBuf<T>, at: usize, data: &[T]) -> Result<(), String> {
+        need(at.checked_add(data.len()).is_some_and(|end| end <= buf.len), "copy to the card: outside the buffer")?;
+        let dst = (buf.ptr as *mut T).wrapping_add(at) as *mut c_void;
+        // SAFETY: the values fit behind `at`, as just checked, and the call returns once `data` has been read.
+        check("hipMemcpy", unsafe { hipMemcpy(dst, data.as_ptr() as *const c_void, std::mem::size_of_val(data), HIP_MEMCPY_HOST_TO_DEVICE) })
+    }
+
+    /// Copies the first `len` values of `src` to the start of `dst`, on the device.
+    fn copy_on_card<T: Plain>(&self, src: &DevBuf<T>, dst: &DevBuf<T>, len: usize) -> Result<(), String> {
+        need(len <= src.len && len <= dst.len, "copy on the card: outside a buffer")?;
+        // SAFETY: both have `len` values, as just checked. Two views that overlap are the caller's part.
+        check("hipMemcpy", unsafe { hipMemcpy(dst.ptr, src.ptr, len * std::mem::size_of::<T>(), HIP_MEMCPY_DEVICE_TO_DEVICE) })
     }
 
     /// Gives `buf` room for `len` values and keeps its first `keep`. Waits for the device first.
-    pub fn resize<T: Copy>(&self, buf: &mut DevBuf<T>, len: usize, keep: usize) -> Result<(), String> {
+    pub fn resize<T: Plain>(&self, buf: &mut DevBuf<T>, len: usize, keep: usize) -> Result<(), String> {
         need(buf.owned && keep <= len.min(buf.len), "resize: a view, or more to keep than there is")?;
         self.sync()?;
         let new = self.alloc::<T>(len)?;
         if keep > 0 {
-            check("hipMemcpy", unsafe { hipMemcpy(new.ptr, buf.ptr, keep * std::mem::size_of::<T>(), HIP_MEMCPY_DEVICE_TO_DEVICE) })?;
+            self.copy_on_card(buf, &new, keep)?;
         }
         *buf = new;
         Ok(())
     }
 
-    /// Copies `src` to the start of `dst` on the device, after the kernels launched so far.
-    pub fn copy<T: Copy>(&self, src: &DevBuf<T>, dst: &DevBuf<T>) -> Result<(), String> {
+    /// Copies `src` to the start of `dst` on the device, after the kernels launched so far. The two do not overlap.
+    pub fn copy<T: Plain>(&self, src: &DevBuf<T>, dst: &DevBuf<T>) -> Result<(), String> {
         need(src.len <= dst.len, "copy: larger than the buffer")?;
-        check("hipMemcpy", unsafe { hipMemcpy(dst.ptr, src.ptr, src.len * std::mem::size_of::<T>(), HIP_MEMCPY_DEVICE_TO_DEVICE) })
+        self.copy_on_card(src, dst, src.len)
     }
 
     /// A new buffer with a copy of `data`.
-    pub fn upload<T: Copy>(&self, data: &[T]) -> Result<DevBuf<T>, String> {
+    pub fn upload<T: Plain>(&self, data: &[T]) -> Result<DevBuf<T>, String> {
         let buf = self.alloc::<T>(data.len())?;
-        let bytes = std::mem::size_of_val(data);
-        check("hipMemcpy", unsafe { hipMemcpy(buf.ptr, data.as_ptr() as *const c_void, bytes, HIP_MEMCPY_HOST_TO_DEVICE) })?;
+        self.copy_in(&buf, 0, data)?;
         Ok(buf)
     }
 
     /// The whole buffer, copied to the host.
-    pub fn download<T: Copy + Default>(&self, buf: &DevBuf<T>) -> Result<Vec<T>, String> {
+    pub fn download<T: Plain + Default>(&self, buf: &DevBuf<T>) -> Result<Vec<T>, String> {
         let mut out = vec![T::default(); buf.len];
         let bytes = std::mem::size_of_val(out.as_slice());
+        // SAFETY: `out` has the length of the buffer, and any bytes are values of a `Plain` type.
         self.timed(2, || check("hipMemcpy", unsafe { hipMemcpy(out.as_mut_ptr() as *mut c_void, buf.ptr, bytes, HIP_MEMCPY_DEVICE_TO_HOST) }))?;
         Ok(out)
     }
@@ -561,6 +632,7 @@ impl Gpu {
 
     /// Waits until everything launched so far is done.
     pub fn sync(&self) -> Result<(), String> {
+        // SAFETY: the call takes nothing and only waits.
         self.timed(1, || check("hipDeviceSynchronize", unsafe { hipDeviceSynchronize() }))
     }
 
@@ -579,43 +651,40 @@ impl Gpu {
         !self.overlap_off
     }
 
-    /// Launch on the default stream with a 1-D grid.
-    /// Safety: `args` must match the kernel's parameter list in count, order, size and alignment.
+    /// Launch on the default stream with a 1-D grid. The runtime copies the arguments before it returns.
+    ///
+    /// # Safety
+    /// - `args` holds, for each parameter of the kernel and in the same order, a pointer to a live value of
+    ///   exactly the parameter's type.
+    /// - With these values, `grid` and `block` the kernel stays inside the buffers it is given.
+    ///
+    /// The callers, all in this file, check the second by the sizes of the buffers; what sizes do not show is
+    /// listed at the top of the file.
     unsafe fn launch(&self, k: &Kernel, grid: u32, block: u32, args: &mut [*mut c_void]) -> Result<(), String> {
         self.launches.set(self.launches.get() + 1);
+        let (stream, args, null) = (self.stream.get(), args.as_mut_ptr(), ptr::null_mut());
+        let in_order = || {
+            // SAFETY: the caller answers for the arguments, and the stream is the default one or one that is live.
+            let err = unsafe { hipModuleLaunchKernel(k.0, grid, 1, 1, block, 1, 1, 0, stream, args, ptr::null_mut()) };
+            check("hipModuleLaunchKernel", err)
+        };
         let Some(profile) = &self.profile else {
             if self.any_order.get() {
-                let (none, threads) = (ptr::null_mut(), grid.checked_mul(block).ok_or("launch: grid too large")?);
+                let threads = grid.checked_mul(block).ok_or("launch: grid too large")?;
                 return self.timed(0, || {
-                    check(
-                        "hipExtModuleLaunchKernel",
-                        hipExtModuleLaunchKernel(
-                            k.0,
-                            threads,
-                            1,
-                            1,
-                            block,
-                            1,
-                            1,
-                            0,
-                            self.stream.get(),
-                            args.as_mut_ptr(),
-                            ptr::null_mut(),
-                            none,
-                            none,
-                            HIP_EXT_ANY_ORDER_LAUNCH,
-                        ),
-                    )
+                    // SAFETY: as above; this call takes the grid in threads.
+                    let err = unsafe {
+                        hipExtModuleLaunchKernel(k.0, threads, 1, 1, block, 1, 1, 0, stream, args, ptr::null_mut(), null, null, HIP_EXT_ANY_ORDER_LAUNCH)
+                    };
+                    check("hipExtModuleLaunchKernel", err)
                 });
             }
-            return self.timed(0, || {
-                check("hipModuleLaunchKernel", hipModuleLaunchKernel(k.0, grid, 1, 1, block, 1, 1, 0, self.stream.get(), args.as_mut_ptr(), ptr::null_mut()))
-            });
+            return self.timed(0, in_order);
         };
         // waiting after every launch makes the run slower; the split between the kernels is what counts
         self.sync()?;
         let start = std::time::Instant::now();
-        check("hipModuleLaunchKernel", hipModuleLaunchKernel(k.0, grid, 1, 1, block, 1, 1, 0, self.stream.get(), args.as_mut_ptr(), ptr::null_mut()))?;
+        in_order()?;
         self.sync()?;
         let spent = start.elapsed().as_secs_f64();
         let mut profile = profile.borrow_mut();
@@ -657,6 +726,7 @@ impl Gpu {
     pub fn selftest_scale(&self, k: &Kernel, x: &DevBuf<f32>, y: &DevBuf<f32>, a: f32) -> Result<(), String> {
         need(x.len == y.len, "selftest_scale: length mismatch")?;
         let n = x.len as u32;
+        // SAFETY: the parameters of elb_selftest_scale in order, sizes checked above.
         unsafe { self.launch(k, n.div_ceil(256), 256, &mut args![x.ptr, y.ptr, a, n]) }
     }
 
@@ -666,6 +736,7 @@ impl Gpu {
         need((token as usize) < w.len / (n_embd / 32 * 34), "embd_q8_0: token out of range")?;
         need(out.len == n_embd * hc, "embd_q8_0: bad output size")?;
         let (token, n, hc) = (token as i32, n_embd as i32, hc as i32);
+        // SAFETY: the parameters of elb_embd_q8_0 in order, sizes checked above.
         unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![w.ptr, token, n, hc, out.ptr]) }
     }
 
@@ -684,6 +755,7 @@ impl Gpu {
         need(n_embd.is_multiple_of(32) && w.len.is_multiple_of(n_embd / 32 * 34), "embd_n_q8_0: bad table size")?;
         need(n_tok >= 1 && tokens.len >= n_tok && out.len == n_tok * n_embd * hc, "embd_n_q8_0: bad sizes")?;
         let (nt, n, hc) = (n_tok as i32, n_embd as i32, hc as i32);
+        // SAFETY: the parameters of elb_embd_n_q8_0 in order, sizes checked above; the token ids are the caller's part.
         unsafe { self.launch(k, ((n_tok * n_embd) as u32).div_ceil(256), 256, &mut args![w.ptr, tokens.ptr, nt, n, hc, out.ptr]) }
     }
 
@@ -691,6 +763,7 @@ impl Gpu {
     pub fn embd_rows(&self, k: &Kernel, rows: &DevBuf<f32>, n_embd: usize, hc: usize, out: &DevBuf<f32>) -> Result<(), String> {
         need(n_embd > 0 && rows.len.is_multiple_of(n_embd) && rows.len > 0 && out.len == rows.len * hc, "embd_rows: bad sizes")?;
         let (nt, n, h) = ((rows.len / n_embd) as i32, n_embd as i32, hc as i32);
+        // SAFETY: the parameters of elb_embd_rows in order, sizes checked above.
         unsafe { self.launch(k, (rows.len as u32).div_ceil(256), 256, &mut args![rows.ptr, nt, n, h, out.ptr]) }
     }
 
@@ -712,6 +785,7 @@ impl Gpu {
         }
         let (qp, dp) = q.map_or((ptr::null_mut(), ptr::null_mut()), |(q, d)| (q.ptr, d.ptr));
         let (n, gs) = (n_embd as i32, (gain.len / n_embd) as i32);
+        // SAFETY: the parameters of elb_hc_norm in order, sizes checked above.
         unsafe { self.launch(k, (res.len / n_embd) as u32, 256, &mut args![res.ptr, gain.ptr, n, eps, xn.ptr, gs, qp, dp]) }
     }
 
@@ -744,6 +818,7 @@ impl Gpu {
             LayerOut::Sum(o) => (o.ptr, null, null, null, null, 0i32),
             LayerOut::Ffn { down, weights, shexp, shared_gate, top } => (null, down.ptr, weights.ptr, shexp.ptr, shared_gate.ptr, *top as i32),
         };
+        // SAFETY: the parameters of elb_hc_combine_norm in order, sizes checked above.
         unsafe {
             self.launch(
                 k,
@@ -759,6 +834,7 @@ impl Gpu {
     pub fn quant_q8_0(&self, k: &Kernel, x: &DevBuf<f32>, n: usize, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
         need(n.is_multiple_of(32) && n <= x.len && n <= q.len && n / 32 <= d.len, "quant_q8_0: size mismatch")?;
         let n_blk = (n / 32) as i32;
+        // SAFETY: the parameters of elb_quant_q8_0 in order, sizes checked above.
         unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![x.ptr, n_blk, q.ptr, d.ptr]) }
     }
 
@@ -798,6 +874,7 @@ impl Gpu {
         need(n_in.is_multiple_of(32) && w.len == n_out * (n_in / 32 * 34), "mv_q8_0_rows: weight size mismatch")?;
         need(n_rows >= 1 && n_rows <= rows.len && xq.len >= n_in && xd.len >= n_in / 32 && y.len >= n_rows, "mv_q8_0_rows: size mismatch")?;
         let (nr, ni) = (n_rows as i32, n_in as i32);
+        // SAFETY: the parameters of elb_mv_q8_0_rows in order, sizes checked above; the row numbers are the caller's part.
         unsafe { self.launch(k, (n_rows as u32).div_ceil(32), 1024, &mut args![w.ptr, rows.ptr, nr, xq.ptr, xd.ptr, y.ptr, ni]) }
     }
 
@@ -829,6 +906,7 @@ impl Gpu {
         }
         let (yq_p, yd_p) = yq.map_or((ptr::null_mut(), ptr::null_mut()), |(q, d)| (q.ptr, d.ptr));
         let grid = (n_tok.div_ceil(4) * n_out.div_ceil(32)) as u32;
+        // SAFETY: the parameters of elb_mv_q8_0 in order, sizes checked above.
         unsafe { self.launch(k, grid, 1024, &mut args![w.ptr, xq.ptr, xd.ptr, y.ptr, n_in, n_out_i, scale, silu, nt, xs, ys, yq_p, yd_p]) }
     }
 
@@ -905,6 +983,7 @@ impl Gpu {
             parts[1].2 as i32,
             p2.2 as i32
         ];
+        // SAFETY: the parameters of elb_mvgsp_q8_0 in order, sizes checked above.
         unsafe { self.launch(k, n_out.div_ceil(16) as u32, (n_in / Q8G_SEG) as u32, &mut a) }
     }
 
@@ -956,11 +1035,13 @@ impl Gpu {
         let (ni, no, silu, nt, xs, ys) = (n_in as i32, n_out as i32, silu_rows as i32, n_tok as i32, x_stride as i32, y_stride as i32);
         let mut a = args![w.ptr, xq.ptr, xd.ptr, y.ptr, ni, no, scale, silu, nt, xs, ys];
         if n_tok <= 16 {
+            // SAFETY: the parameters of elb_mvgs*_q8_0 in order, sizes checked above.
             return unsafe { self.launch(&k[2], n_rg as u32, (n_in / Q8G_SEG) as u32, &mut a) };
         }
         // two groups of tokens a wave where that leaves the device 32 blocks (timed on gfx1201)
         let (groups, row_blocks) = (n_tok.div_ceil(16), n_rg.div_ceil(32));
         let ng = if groups.div_ceil(2) * row_blocks >= 32 { 2 } else { 1 };
+        // SAFETY: the parameters of elb_mvg1*_q8_0 or elb_mvg2*_q8_0 in order, sizes checked above.
         unsafe { self.launch(&k[ng - 1], (groups.div_ceil(ng) * row_blocks) as u32, 1024, &mut a) }
     }
 
@@ -1048,6 +1129,7 @@ impl Gpu {
             }
             let (xq0, xd0, y0) = (xq.slice(t0 * x_stride, n_in), xd.slice(t0 * x_stride / 32, n_blk), y.slice(t0 * y_stride, n_out));
             let (nti, nb, st, ch) = (nt as i32, n_blk as i32, (x_stride / 32) as i32, chunk as i32);
+            // SAFETY: the parameters of elb_xd_t and elb_mvt*_q8_0 in order, sizes checked above.
             unsafe {
                 self.launch(&s.xd_t, (n_blk * nt).div_ceil(256) as u32, 256, &mut args![xd0.ptr, st, nb, nti, s.xdt.ptr])?;
                 let grid = (row_blocks * groups.div_ceil(chunk)) as u32;
@@ -1087,6 +1169,7 @@ impl Gpu {
         let (n_in, n_out_i, silu) = (n_in as i32, n_out as i32, silu_rows as i32);
         let (nt, xs, ys, ch) = (n_tok as i32, x_stride as i32, y_stride as i32, chunk as i32);
         let grid = (n_tok.div_ceil(chunk) * n_out.div_ceil(32 * rows)) as u32;
+        // SAFETY: the parameters of elb_mvw*_q8_0 in order, sizes checked above.
         unsafe { self.launch(k, grid, 1024, &mut args![w.ptr, xq.ptr, xd.ptr, y.ptr, n_in, n_out_i, scale, silu, nt, xs, ys, ch]) }
     }
 
@@ -1109,6 +1192,7 @@ impl Gpu {
         need(len.is_multiple_of(n_embd) && len.is_multiple_of(256) && len > 0 && xn.len == len * hc && gate.len == xn.len, "hc_mixed: size mismatch")?;
         need(q0.len >= len && d0.len >= len / 32 && qk.len >= len && dk.len >= len / 256, "hc_mixed: quantized output too small")?;
         let (n, hc, nt) = (n_embd as i32, hc as i32, (len / n_embd) as i32);
+        // SAFETY: the parameters of elb_hc_mixed in order, sizes checked above.
         unsafe { self.launch(k, (len / 256) as u32, 256, &mut args![xn.ptr, gate.ptr, n, hc, mixed.ptr, nt, q0.ptr, d0.ptr, qk.ptr, dk.ptr]) }
     }
 
@@ -1130,6 +1214,7 @@ impl Gpu {
             "hc_combine: size mismatch",
         )?;
         let (n, hc, nt, st) = (n_embd as i32, hc as i32, n_tok as i32, stride as i32);
+        // SAFETY: the parameters of elb_hc_combine in order, sizes checked above.
         unsafe { self.launch(k, (res.len as u32).div_ceil(256), 256, &mut args![res.ptr, block_out.ptr, inject.ptr, n, hc, nt, st]) }
     }
 }
@@ -1159,7 +1244,7 @@ impl LayerOut {
 
 impl Gpu {
     /// The four output pointers of a launch that writes the next `t` states of a ring; the unused ones are null.
-    fn ring_outs<T: Copy + Default>(ring: &Ring<T>, t: usize) -> [*mut c_void; 4] {
+    fn ring_outs<T: Plain + Default>(ring: &Ring<T>, t: usize) -> [*mut c_void; 4] {
         std::array::from_fn(|i| if i < t { ring.ahead(i + 1).ptr } else { ptr::null_mut() })
     }
 
@@ -1193,6 +1278,7 @@ impl Gpu {
         let ho = Self::ring_outs(hist, t);
         let pre = pre.map_or(ptr::null_mut(), |p| p.ptr);
         let (xs, c, tp, da, nl, nt) = (x_stride as i32, channels as i32, taps as i32, d as i32, n_l2 as i32, t as i32);
+        // SAFETY: the parameters of elb_gdn_conv_l2 in order, sizes checked above.
         unsafe {
             self.launch(
                 k,
@@ -1231,6 +1317,7 @@ impl Gpu {
         )?;
         need(x_stride >= channels && x.len >= (t - 1) * x_stride + channels && out.len >= t * channels, "gdn_conv_l2_w: buffer too small")?;
         let (xs, c, tp, da, nl, nt) = (x_stride as i32, channels as i32, taps as i32, d as i32, n_l2 as i32, t as i32);
+        // SAFETY: the parameters of elb_gdn_conv_l2_w in order, sizes checked above.
         unsafe {
             self.launch(
                 k,
@@ -1275,17 +1362,22 @@ impl Gpu {
         let (c, da, kh, vha, nt) = (channels as i32, d as i32, k_heads as i32, vh as i32, t as i32);
         if self.gdn_rows4(d, vh) {
             need(gates.len >= t * 2 * vh, "gdn_steps_w: gates too small")?;
+            // SAFETY: the parameters of elb_gdn_gates in order, sizes checked above.
             unsafe { self.launch(k[1], ((t * vh) as u32).div_ceil(256), 256, &mut args![ba.ptr, dt_bias.ptr, a.ptr, vha, nt, gates.ptr]) }?;
+            // SAFETY: the parameters of elb_gdn_steps_cw in order, sizes checked above.
             return unsafe {
                 self.launch(k[3], ((vh * d / 4) as u32).div_ceil(8), 256, &mut args![s.ptr, s_out.ptr, qkv.ptr, c, gates.ptr, da, kh, vha, nt, attn.ptr])
             };
         }
         if !self.gdn_slow && gates.len >= t * 2 * vh {
+            // SAFETY: the parameters of elb_gdn_gates in order, sizes checked above.
             unsafe { self.launch(k[1], ((t * vh) as u32).div_ceil(256), 256, &mut args![ba.ptr, dt_bias.ptr, a.ptr, vha, nt, gates.ptr]) }?;
+            // SAFETY: the parameters of elb_gdn_steps_w2 in order, sizes checked above.
             return unsafe {
                 self.launch(k[2], ((vh * d / 2) as u32).div_ceil(8), 256, &mut args![s.ptr, s_out.ptr, qkv.ptr, c, gates.ptr, da, kh, vha, nt, attn.ptr])
             };
         }
+        // SAFETY: the parameters of elb_gdn_steps_w in order, sizes checked above.
         unsafe {
             self.launch(
                 k[0],
@@ -1322,6 +1414,7 @@ impl Gpu {
         let so = Self::ring_outs(s, t);
         let (c, da, kh, vha, nt) = (channels as i32, d as i32, k_heads as i32, vh as i32, t as i32);
         let (k, rows) = if self.gdn_rows4(d, vh) { (k[1], 4) } else { (k[0], 1) };
+        // SAFETY: the parameters of elb_gdn_steps or elb_gdn_steps_c in order, sizes checked above.
         unsafe {
             self.launch(
                 k,
@@ -1355,23 +1448,21 @@ impl Gpu {
             attn.len >= t * inner && out.len >= t * inner && q.len >= t * inner && dq.len >= t * inner / 32 && qkvz.len >= t * z_stride,
             "gdn_norm_gate_q: buffer too small",
         )?;
-        let z = unsafe { (qkvz.ptr as *mut f32).add(z_at) as *mut c_void };
+        let z = (qkvz.ptr as *mut f32).wrapping_add(z_at) as *mut c_void;
         let (zs, groups, da) = (z_stride as i32, (inner / d) as i32, d as i32);
+        // SAFETY: the parameters of elb_gdn_norm_gate_q in order, sizes checked above.
         unsafe { self.launch(k, (t * inner / d) as u32, d.min(256) as u32, &mut args![attn.ptr, gain.ptr, z, zs, groups, da, eps, out.ptr, q.ptr, dq.ptr]) }
     }
 
     /// Copies `data` to the start of a device buffer.
-    pub fn put<T: Copy>(&self, buf: &DevBuf<T>, data: &[T]) -> Result<(), String> {
+    pub fn put<T: Plain>(&self, buf: &DevBuf<T>, data: &[T]) -> Result<(), String> {
         need(data.len() <= buf.len, "put: larger than the buffer")?;
-        self.timed(3, || {
-            check("hipMemcpy", unsafe { hipMemcpy(buf.ptr, data.as_ptr() as *const c_void, std::mem::size_of_val(data), HIP_MEMCPY_HOST_TO_DEVICE) })
-        })
+        self.timed(3, || self.copy_in(buf, 0, data))
     }
 
     /// Overwrites a device buffer with zeros.
-    pub fn zero<T: Copy + Default>(&self, buf: &DevBuf<T>) -> Result<(), String> {
-        let zeros = vec![T::default(); buf.len];
-        check("hipMemcpy", unsafe { hipMemcpy(buf.ptr, zeros.as_ptr() as *const c_void, std::mem::size_of_val(zeros.as_slice()), HIP_MEMCPY_HOST_TO_DEVICE) })
+    pub fn zero<T: Plain + Default>(&self, buf: &DevBuf<T>) -> Result<(), String> {
+        self.copy_in(buf, 0, &vec![T::default(); buf.len])
     }
 }
 
@@ -1397,6 +1488,7 @@ impl Gpu {
         let (n_in, r1, r2) = (x.len / n_tok, y0.len / n_tok, y1.len / n_tok);
         need(n_in > 0 && w0.len == n_in * r1 && w1.len == n_in * r2, "mv2_f32: size mismatch")?;
         let grid = (n_tok * (r1 + r2).div_ceil(32)) as u32;
+        // SAFETY: the parameters of elb_mv2_f32 in order, sizes checked above.
         unsafe { self.launch(k2, grid, 1024, &mut args![w0.ptr, w1.ptr, x.ptr, y0.ptr, y1.ptr, n_in as i32, r1 as i32, (r1 + r2) as i32, n_tok as i32]) }
     }
 
@@ -1411,8 +1503,10 @@ impl Gpu {
         if !self.fl_slow && n_tok >= 8 && n_out % 4 == 0 {
             let held = self.fl_held()?;
             let grid = (n_tok.div_ceil(8) * n_out.div_ceil(128)) as u32;
+            // SAFETY: the parameters of elb_mvt48_f32 in order, sizes checked above.
             return unsafe { self.launch(&held.as_ref().expect("`fl_held` fills it").mvt48_f32, grid, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) };
         }
+        // SAFETY: the parameters of elb_mv_f32 in order, sizes checked above.
         unsafe { self.launch(k, (n_tok * n_out.div_ceil(32)) as u32, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) }
     }
 
@@ -1423,6 +1517,7 @@ impl Gpu {
         let t = logits.len / n;
         need(t >= 1 && ids.len == t * top && weights.len == t * top, "route: size mismatch")?;
         let (ni, ki) = (n as i32, top as i32);
+        // SAFETY: the parameters of elb_route in order, sizes checked above.
         unsafe { self.launch(k, t as u32, n as u32, &mut args![logits.ptr, ni, ki, ids.ptr, weights.ptr]) }
     }
     /// down is [t][top][n], weights [t][top], shared_gate [t], the rest [t][n].
@@ -1442,6 +1537,7 @@ impl Gpu {
         let n = shexp.len / t;
         need(down.len == t * top * n && moe_out.len == t * n && out.len == t * n, "ffn_sum: size mismatch")?;
         let (ki, ni, ti) = (top as i32, n as i32, t as i32);
+        // SAFETY: the parameters of elb_ffn_sum in order, sizes checked above.
         unsafe {
             self.launch(k, ((t * n) as u32).div_ceil(256), 256, &mut args![down.ptr, weights.ptr, shexp.ptr, shared_gate.ptr, ki, ni, ti, moe_out.ptr, out.ptr])
         }
@@ -1449,6 +1545,7 @@ impl Gpu {
     /// elb_quant_q8_k(const float * x, int8_t * q, float * d), over all of `x`
     pub fn quant_q8_k(&self, k: &Kernel, x: &DevBuf<f32>, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
         need(x.len.is_multiple_of(256) && q.len == x.len && d.len == x.len / 256, "quant_q8_k: size mismatch")?;
+        // SAFETY: the parameters of elb_quant_q8_k in order, sizes checked above.
         unsafe { self.launch(k, (x.len / 256) as u32, 256, &mut args![x.ptr, q.ptr, d.ptr]) }
     }
 
@@ -1476,6 +1573,7 @@ impl Gpu {
         need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mv_q6_k: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(32)) as u32;
+        // SAFETY: the parameters of elb_mv_q6_k in order, sizes checked above; what `uniq` lists is the caller's part.
         unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, uniq.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
     }
 
@@ -1508,6 +1606,7 @@ impl Gpu {
         )?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(32)) as u32;
+        // SAFETY: the parameters of elb_mv2_q6_k or elb_mvqs2_q6_k in order, sizes checked above; what `uniq` lists is the caller's part.
         unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, uniq.ptr, slot_bytes, mat_bytes, xq.ptr, xd.ptr, ps, ni, no, ya.ptr, yb.ptr]) }
     }
 
@@ -1544,6 +1643,7 @@ impl Gpu {
         let (ps, ni, no) = (x_div as i32, n_in as i32, n_out as i32);
         let yb = yb.map_or(ptr::null_mut(), |y| y.ptr);
         let grid = (n_uniq * n_out.div_ceil(32 * rows)) as u32;
+        // SAFETY: the parameters of elb_mvw*_q6_k in order, sizes checked above; addresses, spans and selections are the caller's part.
         unsafe { self.launch(k, grid, 1024, &mut args![addr.ptr, span.ptr, sels.ptr, mat_off, mat_bytes, xq.ptr, xd.ptr, ps, ni, no, ya.ptr, yb]) }
     }
 
@@ -1590,6 +1690,7 @@ impl Gpu {
         )?;
         need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvq_q6_k: vector size mismatch")?;
         let grid = (work.len / 3 * (n_out / 512)) as u32;
+        // SAFETY: the parameters of elb_mvq_q6_k_* in order, sizes checked above; addresses, spans, selections and `work` are the caller's part.
         unsafe { self.launch(k, grid, 1024, &mut args![addr.ptr, span.ptr, sels.ptr, work.ptr, mat_off, xq.ptr, xd.ptr, x_div as i32, n_out as i32, y.ptr]) }
     }
 
@@ -1638,6 +1739,7 @@ impl Gpu {
         need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvqs_q6_k: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(128)) as u32;
+        // SAFETY: the parameters of elb_mvqs_q6_k in order, sizes checked above; what `uniq` lists is the caller's part.
         unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, uniq.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
     }
 
@@ -1691,6 +1793,7 @@ impl Gpu {
         let held = self.mvt_held()?;
         let part = &held.as_ref().expect("`mvt_held` fills it").part;
         let grid = (work.len / 4 * (n_out / 512)) as u32;
+        // SAFETY: the parameters of elb_mvs_q6_k in order, sizes checked above; addresses, spans, selections and `work` are the caller's part.
         unsafe { self.launch(k, grid, 1024, &mut args![addr.ptr, span.ptr, sels.ptr, work.ptr, mat_off, xq.ptr, xd.ptr, n_out as i32, y.ptr, part.ptr]) }
     }
 
@@ -1728,6 +1831,7 @@ impl Gpu {
         need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 32 && y.len == n_sel * n_out, "mv_q8_0_sel: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_sel * n_out.div_ceil(32)) as u32;
+        // SAFETY: the parameters of elb_mv_q8_0_sel in order, sizes checked above; the slots are the caller's part.
         unsafe { self.launch(k, grid, 1024, &mut args![bank.0.ptr, per, slots.ptr, slot_bytes, mat_off, xq.ptr, xd.ptr, ps, ni, no, y.ptr]) }
     }
 
@@ -1735,20 +1839,19 @@ impl Gpu {
     pub fn cat2(&self, k: &Kernel, a: &DevBuf<f32>, b: &DevBuf<f32>, n: usize, out: &DevBuf<f32>) -> Result<(), String> {
         need(a.len.is_multiple_of(n) && b.len == a.len && out.len == 2 * a.len, "cat2: size mismatch")?;
         let (n_arg, hc) = (n as i32, (a.len / n) as i32);
+        // SAFETY: the parameters of elb_cat2 in order, sizes checked above.
         unsafe { self.launch(k, (a.len as u32).div_ceil(256), 256, &mut args![a.ptr, b.ptr, n_arg, hc, out.ptr]) }
     }
 
     /// `len` bytes of page-locked host memory, with the default flags.
     pub fn pin(&self, len: usize) -> Result<Pinned, String> {
-        let (mut host, mut dev) = (ptr::null_mut(), ptr::null_mut());
-        unsafe {
-            check("hipHostMalloc", hipHostMalloc(&mut host, len, 0))?;
-            if let Err(e) = check("hipHostGetDevicePointer", hipHostGetDevicePointer(&mut dev, host, 0)) {
-                hipHostFree(host);
-                return Err(e);
-            }
-        }
-        Ok(Pinned { host: host as *mut u8, dev, len })
+        let mut host = ptr::null_mut();
+        // SAFETY: `host` is where the address goes.
+        check("hipHostMalloc", unsafe { hipHostMalloc(&mut host, len, 0) })?;
+        let mut mem = Pinned { host: host as *mut u8, dev: ptr::null_mut(), len };
+        // SAFETY: `host` is from the call above, and `dev` is where its address on the device goes.
+        check("hipHostGetDevicePointer", unsafe { hipHostGetDevicePointer(&mut mem.dev, host, 0) })?;
+        Ok(mem)
     }
 
     /// Waits until a kernel has written the first `n` values of `ids`, which the host set to -1 before the launch,
@@ -1762,6 +1865,7 @@ impl Gpu {
         let start = std::time::Instant::now();
         let mut spins = 0u32;
         // asks whether the device is done, which hands it the launches so far; the answer is not used
+        // SAFETY: null is the default stream.
         unsafe { hipStreamQuery(ptr::null_mut()) };
         let got = loop {
             let got = ids.read(n);
@@ -1817,6 +1921,7 @@ impl Gpu {
             "plan: bad slot size or fetch lists",
         )?;
         let (ns, k0, ne, nv, per, slot16) = (n_sel as i32, key0 as i32, n_expert as i32, n_victims as i32, chunks.1 as i32, slot_bytes / 16);
+        // SAFETY: the parameters of elb_plan in order, sizes checked above; what the tables and `chunks` hold is the caller's part.
         unsafe {
             self.launch(
                 k,
@@ -1848,7 +1953,7 @@ impl Gpu {
         }
     }
 
-    pub fn shared<T: Copy>(&self, len: usize) -> Result<Shared<T>, String> {
+    pub fn shared<T: Plain>(&self, len: usize) -> Result<Shared<T>, String> {
         Ok(Shared { mem: self.pin(len.max(1) * std::mem::size_of::<T>())?, len, _t: std::marker::PhantomData })
     }
 
@@ -1873,6 +1978,7 @@ impl Gpu {
         dst.write(&offs.iter().map(|o| o.1).collect::<Vec<u64>>());
         let (chunk16, per) = (chunk / 16, blocks as i32);
         let none = ptr::null_mut::<c_void>();
+        // SAFETY: the parameters of elb_fetch in order, sizes checked above; the device addresses are the caller's part.
         unsafe { self.launch(k, (n * per as usize) as u32, 256, &mut args![src.dev, src_off.mem.dev, dst.mem.dev, chunk16, per, none]) }
     }
 
@@ -1893,6 +1999,7 @@ impl Gpu {
             "fetch_listed: bad lists",
         )?;
         let (chunk16, per) = (chunk / 16, blocks as i32);
+        // SAFETY: the parameters of elb_fetch in order, sizes checked above; the offsets and addresses listed are the caller's part.
         unsafe { self.launch(k, (max * blocks) as u32, 256, &mut args![src.dev, src_off.ptr, dst.ptr, chunk16, per, count.ptr]) }
     }
 
@@ -1902,6 +2009,7 @@ impl Gpu {
         need(n >= 1 && n <= src_off.len && n <= dst.len && chunk.is_multiple_of(16) && chunk > 0 && chunk <= src.len, "fetch_n: bad lists")?;
         let (chunk16, per) = (chunk / 16, blocks as i32);
         let none = ptr::null_mut::<c_void>();
+        // SAFETY: the parameters of elb_fetch in order, sizes checked above; the offsets and addresses listed are the caller's part.
         unsafe { self.launch(k, (n * blocks) as u32, 256, &mut args![src.dev, src_off.ptr, dst.ptr, chunk16, per, none]) }
     }
 
@@ -1909,6 +2017,7 @@ impl Gpu {
     pub fn swiglu_q8_k(&self, k: &Kernel, gate: &DevBuf<f32>, up: &DevBuf<f32>, out: &DevBuf<f32>, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
         let n = gate.len;
         need(n.is_multiple_of(256) && n > 0 && up.len == n && out.len == n && q.len == n && d.len == n / 256, "swiglu_q8_k: size mismatch")?;
+        // SAFETY: the parameters of elb_swiglu_q8_k in order, sizes checked above.
         unsafe { self.launch(k, (n / 256) as u32, 256, &mut args![gate.ptr, up.ptr, out.ptr, q.ptr, d.ptr]) }
     }
 
@@ -1917,23 +2026,21 @@ impl Gpu {
         let n = gate.len;
         need(n.is_multiple_of(32) && n > 0 && up.len == n && out.len == n && q.len >= n && d.len >= n / 32, "swiglu_q8_0: size mismatch")?;
         let ni = n as i32;
+        // SAFETY: the parameters of elb_swiglu_q8_0 in order, sizes checked above.
         unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![gate.ptr, up.ptr, ni, out.ptr, q.ptr, d.ptr]) }
     }
 
     /// Copies `data`, the bytes of whole values, to the start of a device buffer.
-    pub fn write_any<T: Copy>(&self, buf: &DevBuf<T>, data: &[u8]) -> Result<(), String> {
+    pub fn write_any<T: Plain>(&self, buf: &DevBuf<T>, data: &[u8]) -> Result<(), String> {
         need(data.len().is_multiple_of(std::mem::size_of::<T>()) && data.len() <= buf.len * std::mem::size_of::<T>(), "write_any: outside the buffer")?;
-        check("hipMemcpy", unsafe { hipMemcpy(buf.ptr, data.as_ptr() as *const c_void, data.len(), HIP_MEMCPY_HOST_TO_DEVICE) })
+        let bytes = DevBuf { ptr: buf.ptr, len: buf.len * std::mem::size_of::<T>(), owned: false, _t: std::marker::PhantomData };
+        self.copy_in(&bytes, 0, data)
     }
 
     /// Copies `data` into a device byte buffer at `offset`.
     pub fn write(&self, buf: &DevBuf<u8>, offset: usize, data: &[u8]) -> Result<(), String> {
         need(offset.checked_add(data.len()).is_some_and(|end| end <= buf.len), "write: outside the buffer")?;
-        self.timed(4, || {
-            check("hipMemcpy", unsafe {
-                hipMemcpy((buf.ptr as *mut u8).add(offset) as *mut c_void, data.as_ptr() as *const c_void, data.len(), HIP_MEMCPY_HOST_TO_DEVICE)
-            })
-        })
+        self.timed(4, || self.copy_in(buf, offset, data))
     }
 }
 
@@ -1956,6 +2063,7 @@ impl Gpu {
             let nt = t as i32;
             if t < MVM4_MIN {
                 let grid = (t.div_ceil(16) * n_out.div_ceil(512)) as u32;
+                // SAFETY: the parameters of elb_mvm1_bf16 in order, sizes checked above.
                 return unsafe { self.launch(&fl.mvm1_bf16, grid, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no, nt]) };
             }
             if fl.xb.len < x.len {
@@ -1964,10 +2072,13 @@ impl Gpu {
                 fl.xb = self.alloc(x.len)?;
             }
             let n = x.len as i32;
+            // SAFETY: the parameters of elb_to_bf16 in order, sizes checked above.
             unsafe { self.launch(&fl.to_bf16, (x.len as u32).div_ceil(256), 256, &mut args![x.ptr, fl.xb.ptr, n]) }?;
             let grid = (t.div_ceil(64) * n_out.div_ceil(512)) as u32;
+            // SAFETY: the parameters of elb_mvm4_bf16 in order, sizes checked above.
             return unsafe { self.launch(&fl.mvm4_bf16, grid, 1024, &mut args![w.ptr, fl.xb.ptr, y.ptr, ni, no, nt]) };
         }
+        // SAFETY: the parameters of elb_mv_bf16 in order, sizes checked above.
         unsafe { self.launch(k, (t * n_out.div_ceil(32)) as u32, 1024, &mut args![w.ptr, x.ptr, y.ptr, ni, no]) }
     }
 
@@ -2000,6 +2111,7 @@ impl Gpu {
             "norm_rope: size mismatch",
         )?;
         let (st, di, p, rd, hi, ts) = (stride as i32, d as i32, pos as i32, rope_dims as i32, heads as i32, tok_stride as i32);
+        // SAFETY: the parameters of elb_norm_rope in order, sizes checked above.
         unsafe { self.launch(k, (t * heads) as u32, d as u32, &mut args![x.ptr, st, gain.ptr, di, eps, p, rd, rope_step, out.ptr, hi, ts, p3]) }
     }
 
@@ -2007,6 +2119,7 @@ impl Gpu {
     pub fn store_f16(&self, k: &Kernel, src: &DevBuf<f32>, dst: &DevBuf<u16>, offset: usize) -> Result<(), String> {
         need(offset.checked_add(src.len).is_some_and(|end| end <= dst.len), "store_f16: outside the buffer")?;
         let n = src.len as i32;
+        // SAFETY: the parameters of elb_store_f16 in order, sizes checked above.
         unsafe { self.launch(k, (src.len as u32).div_ceil(256), 256, &mut args![src.ptr, n, dst.ptr, offset]) }
     }
 
@@ -2018,6 +2131,7 @@ impl Gpu {
         let [(s0, d0, o0), (s1, d1, o1), (s2, d2, o2)] = rows;
         let (n0, n1, n2) = (s0.len as i32, s1.len as i32, s2.len as i32);
         let grid = ((s0.len + s1.len + s2.len) as u32).div_ceil(256);
+        // SAFETY: the parameters of elb_store3_f16 in order, sizes checked above.
         unsafe { self.launch(k, grid, 256, &mut args![s0.ptr, n0, d0.ptr, o0, s1.ptr, n1, d1.ptr, o1, s2.ptr, n2, d2.ptr, o2]) }
     }
 
@@ -2026,6 +2140,7 @@ impl Gpu {
         let d = out.len;
         need(n_rows > 0 && first + n_rows * d <= rows.len, "mean_f16: outside the buffer")?;
         let (nr, di) = (n_rows as i32, d as i32);
+        // SAFETY: the parameters of elb_mean_f16 in order, sizes checked above.
         unsafe { self.launch(k, (d as u32).div_ceil(256), 256, &mut args![rows.ptr, first, nr, di, out.ptr]) }
     }
 
@@ -2050,6 +2165,7 @@ impl Gpu {
         need(pos3.is_none_or(|p| p.len >= 3 * (b0 + n_b) * ratio), "pool_w: positions missing")?;
         let (b, r, di, rd) = (b0 as i32, ratio as i32, d as i32, rope_dims as i32);
         let p3 = pos3.map_or(ptr::null_mut(), |p| p.ptr);
+        // SAFETY: the parameters of elb_pool_w in order, sizes checked above.
         unsafe { self.launch(k, n_b as u32, d as u32, &mut args![rows.ptr, b, r, di, gain.ptr, eps, rd, rope_step, pooled.ptr, p3]) }
     }
 
@@ -2080,6 +2196,7 @@ impl Gpu {
         let per_tok = n_pools.div_ceil(32);
         let (p0, r, kp, nh, di, pt, ss, cs, t0) =
             (pos0 as i32, ratio as i32, keep as i32, heads as i32, d as i32, per_tok as i32, n_pools as i32, cells_stride as i32, tok0 as i32);
+        // SAFETY: the parameters of elb_idx_score_w and elb_idx_pick_w in order, sizes checked above.
         unsafe {
             self.launch(k_score, (t * per_tok) as u32, 1024, &mut args![q.ptr, pooled.ptr, p0, r, kp, nh, di, weight, scores.ptr, pt, ss])?;
             self.launch(k_pick, t as u32, 1024, &mut args![scores.ptr, ss, p0, r, kp, lists.ptr, cs, t0])
@@ -2127,6 +2244,7 @@ impl Gpu {
         let pt_s = if fast { (n_head_kv * max_cells.div_ceil(CH)).div_ceil(32) } else { (n_head_kv * max_cells).div_ceil(32) };
         let pt_m = if fast { (n_head_kv * d / 8).div_ceil(32) } else { (n_head_kv * d).div_ceil(32) };
         let (pts, ptm) = (pt_s as i32, pt_m as i32);
+        // SAFETY: the parameters of the scores, softmax and mix kernels chosen in order, sizes checked above; the cells listed and `max_cells` are the caller's part.
         unsafe {
             if self.attn_m(d, n_head, n_head_kv) {
                 let pt = (n_head_kv * max_cells.div_ceil(128)).div_ceil(32);
@@ -2159,6 +2277,7 @@ impl Gpu {
         let n_cells = n_keep * ratio + tail;
         need(cells.len >= n_cells, "idx_cells: cell list too small")?;
         let (np, nk, r, p) = (n_pools as i32, n_keep as i32, ratio as i32, pos as i32);
+        // SAFETY: the parameters of elb_idx_pick in order, sizes checked above.
         unsafe {
             self.launch(k, 1, 1024, &mut args![scores.ptr, np, nk, r, p, cells.ptr])?;
         }
@@ -2180,6 +2299,7 @@ impl Gpu {
         let heads = q.len / d;
         need(heads <= 8 && q.len == heads * d && n_pools > 0 && n_pools * d <= pooled.len && scores.len == n_pools, "idx_score: size mismatch")?;
         let (np, nh, di) = (n_pools as i32, heads as i32, d as i32);
+        // SAFETY: the parameters of elb_idx_score in order, sizes checked above.
         unsafe { self.launch(k, (n_pools as u32).div_ceil(32), 1024, &mut args![q.ptr, pooled.ptr, np, nh, di, weight, scores.ptr]) }
     }
 
@@ -2217,6 +2337,7 @@ impl Gpu {
         let (nh, nkv) = (n_head as i32, n_head_kv as i32);
         let per_tok = (n_head_kv * last.div_ceil(16)).div_ceil(32);
         let (cs, pt, ss) = (cells_stride as i32, per_tok as i32, s_stride as i32);
+        // SAFETY: the parameters of elb_attn_scores_m in order, sizes checked above; the cells listed are the caller's part.
         unsafe { self.launch(k, (t * per_tok) as u32, 1024, &mut args![q.ptr, kc.ptr, cells.ptr, cs, n0, n1, n2, n3, nh, nkv, scale, s.ptr, pt, ss]) }
     }
 
@@ -2245,6 +2366,7 @@ impl Gpu {
         let (nh, nkv, di) = (n_head as i32, n_head_kv as i32, d as i32);
         let per_tok = (n_head_kv * last).div_ceil(32);
         let (cs, pt, ss) = (cells_stride as i32, per_tok as i32, s_stride as i32);
+        // SAFETY: the parameters of elb_attn_scores in order, sizes checked above; the cells listed are the caller's part.
         unsafe { self.launch(k, (t * per_tok) as u32, 1024, &mut args![q.ptr, kc.ptr, cells.ptr, cs, n0, n1, n2, n3, nh, nkv, di, scale, s.ptr, pt, ss]) }
     }
 
@@ -2257,6 +2379,7 @@ impl Gpu {
         )?;
         let [n0, n1, n2, n3] = Self::tok_cells(counts);
         let (nh, ss) = (n_head as i32, s_stride as i32);
+        // SAFETY: the parameters of elb_attn_softmax in order, sizes checked above.
         unsafe { self.launch(k, (t * n_head) as u32, 256, &mut args![s.ptr, n0, n1, n2, n3, nh, ss]) }
     }
 
@@ -2284,6 +2407,7 @@ impl Gpu {
         let (nh, nkv, di, cs, ps) = (n_head as i32, n_head_kv as i32, d as i32, cells_stride as i32, p_stride as i32);
         let per_tok = (n_head_kv * d).div_ceil(32);
         let pt = per_tok as i32;
+        // SAFETY: the parameters of elb_attn_mix in order, sizes checked above; the cells listed are the caller's part.
         unsafe { self.launch(k, (t * per_tok) as u32, 1024, &mut args![p.ptr, vc.ptr, cells.ptr, cs, n0, n1, n2, n3, nh, nkv, di, out.ptr, ps, pt]) }
     }
 
@@ -2305,6 +2429,7 @@ impl Gpu {
             "attn_gate: size mismatch",
         )?;
         let (di, ni) = (d as i32, n as i32);
+        // SAFETY: the parameters of elb_attn_gate in order, sizes checked above.
         unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &mut args![pregate.ptr, q_full.ptr, di, ni, out.ptr, q.ptr, dq.ptr]) }
     }
 }
@@ -2323,6 +2448,7 @@ impl Gpu {
         let (n, streams) = (value.len, gate.len);
         need(n > 0 && key.len == streams * n && query.len == key.len && gated.len == key.len, "ple_gate: size mismatch")?;
         let ni = n as i32;
+        // SAFETY: the parameters of elb_ple_gate in order, sizes checked above.
         unsafe { self.launch(k, streams as u32, 256, &mut args![key.ptr, query.ptr, value.ptr, ni, gate.ptr, gated.ptr]) }
     }
 
@@ -2339,6 +2465,7 @@ impl Gpu {
     ) -> Result<(), String> {
         need(n > 0 && value.len.is_multiple_of(n) && key.len == value.len * hc && query.len == key.len && gated.len == key.len, "ple_gate_w: size mismatch")?;
         let (ni, h) = (n as i32, hc as i32);
+        // SAFETY: the parameters of elb_ple_gate_w in order, sizes checked above.
         unsafe { self.launch(k, (key.len / n) as u32, 256, &mut args![key.ptr, query.ptr, value.ptr, ni, h, gated.ptr]) }
     }
 
@@ -2362,6 +2489,7 @@ impl Gpu {
         need(hist.len == ch * (taps - 1) * dil && hist_out.len == hist.len && hist_out.ptr != hist.ptr, "ple_conv_w: size mismatch")?;
         need(x.len == n_tok * ch && res.len == x.len && gated.len == x.len && res_out.len == x.len && res_out.ptr != res.ptr, "ple_conv_w: size mismatch")?;
         let (c, t, d, nt) = (ch as i32, taps as i32, dil as i32, n_tok as i32);
+        // SAFETY: the parameters of elb_ple_conv_w in order, sizes checked above.
         unsafe {
             self.launch(k, (ch as u32).div_ceil(256), 256, &mut args![hist.ptr, hist_out.ptr, x.ptr, taps_w.ptr, c, t, d, res.ptr, gated.ptr, res_out.ptr, nt])
         }
@@ -2390,6 +2518,7 @@ impl Gpu {
         )?;
         need(res.len == ch && gated.len == ch && conv_out.len == ch && res_out.len == ch, "ple_conv: size mismatch")?;
         let (c, t, d) = (ch as i32, taps as i32, dil as i32);
+        // SAFETY: the parameters of elb_ple_conv in order, sizes checked above.
         unsafe {
             self.launch(
                 k,
@@ -2405,11 +2534,15 @@ impl Drop for Gpu {
     fn drop(&mut self) {
         self.mvt.borrow_mut().take();
         self.fl.borrow_mut().take();
+        // a kernel that still runs needs its code
+        let _ = self.sync();
+        // SAFETY: `new` loaded the module, it is unloaded once, and nothing runs from it now. That no `Kernel` of
+        // it is launched later is the caller's part, see `Kernel`.
         unsafe { hipModuleUnload(self.module) };
     }
 }
 
-impl<T: Copy> Drop for DevBuf<T> {
+impl<T: Plain> Drop for DevBuf<T> {
     fn drop(&mut self) {
         if self.owned {
             let bytes = self.len * std::mem::size_of::<T>();
@@ -2421,6 +2554,7 @@ impl<T: Copy> Drop for DevBuf<T> {
                 }
                 freed.1 += bytes;
             }
+            // SAFETY: `alloc` got this memory and only its owner frees it. The runtime first waits for the device.
             unsafe { hipFree(self.ptr) };
         }
     }
@@ -2778,6 +2912,7 @@ impl Gpu {
     pub fn v_add(&self, k: &Kernel, x: &DevBuf<f32>, a: &DevBuf<f32>) -> Result<(), String> {
         need(x.len == a.len && x.len <= i32::MAX as usize, "v_add: size mismatch")?;
         let n = x.len as i32;
+        // SAFETY: the parameters of elb_v_add in order, sizes checked above.
         unsafe { self.launch(k, (x.len as u32).div_ceil(256), 256, &mut args![x.ptr, a.ptr, n]) }
     }
 
@@ -2787,6 +2922,7 @@ impl Gpu {
         let d = gain.len;
         need(d > 0 && bias.len == d && x.len.is_multiple_of(d) && out.len == x.len, "v_norm: size mismatch")?;
         let di = d as i32;
+        // SAFETY: the parameters of elb_v_norm in order, sizes checked above.
         unsafe { self.launch(k, (x.len / d) as u32, 256, &mut args![x.ptr, gain.ptr, bias.ptr, di, eps, out.ptr]) }
     }
 
@@ -2794,6 +2930,7 @@ impl Gpu {
     pub fn v_bias(&self, k: &Kernel, y: &DevBuf<f32>, b: &DevBuf<f32>, gelu: bool) -> Result<(), String> {
         need(b.len > 0 && y.len.is_multiple_of(b.len) && y.len <= i32::MAX as usize, "v_bias: size mismatch")?;
         let (no, n, g) = (b.len as i32, y.len as i32, gelu as i32);
+        // SAFETY: the parameters of elb_v_bias in order, sizes checked above.
         unsafe { self.launch(k, (y.len as u32).div_ceil(256), 256, &mut args![y.ptr, b.ptr, no, n, g]) }
     }
 
@@ -2801,6 +2938,7 @@ impl Gpu {
     pub fn v_add_bias(&self, k: &Kernel, x: &DevBuf<f32>, y: &DevBuf<f32>, b: &DevBuf<f32>) -> Result<(), String> {
         need(b.len > 0 && x.len == y.len && x.len.is_multiple_of(b.len) && x.len <= i32::MAX as usize, "v_add_bias: size mismatch")?;
         let (no, n) = (b.len as i32, x.len as i32);
+        // SAFETY: the parameters of elb_v_add_bias in order, sizes checked above.
         unsafe { self.launch(k, (x.len as u32).div_ceil(256), 256, &mut args![x.ptr, y.ptr, b.ptr, no, n]) }
     }
 
@@ -2824,6 +2962,7 @@ impl Gpu {
         )?;
         need(padded <= u32::MAX as usize, "v_split: too many patches")?;
         let ni = n as i32;
+        // SAFETY: the parameters of elb_v_split in order, sizes checked above.
         unsafe { self.launch(k, (padded as u32).div_ceil(256), 256, &mut args![qkv.ptr, bias.ptr, cs.ptr, q.ptr, kh.ptr, vt.ptr, ni]) }
     }
 
@@ -2832,6 +2971,7 @@ impl Gpu {
         let padded = n.next_multiple_of(16) * 16 * 80;
         need(n > 0 && q.len == n * 1152 && out.len == n * 1152 && kh.len == padded && vt.len == padded, "v_attn: size mismatch")?;
         let (ni, scale) = (n as i32, 1.0 / 72f32.sqrt());
+        // SAFETY: the parameters of elb_v_attn in order, sizes checked above.
         unsafe { self.launch(k, (16 * n.div_ceil(8)).div_ceil(32) as u32, 1024, &mut args![q.ptr, kh.ptr, vt.ptr, out.ptr, ni, scale]) }
     }
 }
@@ -2872,6 +3012,7 @@ pub fn bench_overlap(mib: usize, n_in: usize, n_out: usize, n_tok: usize) -> Res
     let (src_off, dst_off) = (gpu.shared::<u64>(n)?, gpu.shared::<u64>(n)?);
     let offs: Vec<(usize, u64)> = (0..n).map(|i| (i * chunk, dst.ptr as u64 + (i * chunk) as u64)).collect();
     let mut side = ptr::null_mut();
+    // SAFETY: `side` is where the handle goes.
     check("hipStreamCreate", unsafe { hipStreamCreate(&mut side) })?;
 
     let products = |reps: usize| -> Result<(), String> {
@@ -2884,6 +3025,7 @@ pub fn bench_overlap(mib: usize, n_in: usize, n_out: usize, n_tok: usize) -> Res
         r
     };
     let copy = |stream: *mut c_void| {
+        // SAFETY: both hold `n * chunk` bytes and outlive the copy: `time` waits for the device after each run.
         check("hipMemcpyAsync", unsafe { hipMemcpyAsync(dst.ptr, src.host as *const c_void, n * chunk, HIP_MEMCPY_HOST_TO_DEVICE, stream) })
     };
     // the best of 5, after a warm run
@@ -2925,6 +3067,7 @@ pub fn bench_overlap(mib: usize, n_in: usize, n_out: usize, n_tok: usize) -> Res
     line("copy call, the same stream", time(&|| copy(ptr::null_mut()).and_then(|_| products(reps)))?, t_copy);
     let got = gpu.download(&dst.slice(0, 64))?;
     need(got == piece[..64], "the copy is not the source")?;
+    // SAFETY: the stream was made above, `download` has waited for its work, and nothing uses it after this.
     check("hipStreamDestroy", unsafe { hipStreamDestroy(side) })
 }
 
@@ -2936,7 +3079,7 @@ pub fn bench_free(card: &str, mib: usize, reps: usize) -> Result<(), String> {
     let make = || -> Result<DevBuf<u8>, String> {
         let b = gpu.alloc::<u8>(mib << 20)?;
         // written, so that the card really holds it
-        check("hipMemset", unsafe { hipMemset(b.ptr, 1, mib << 20) })?;
+        gpu.fill(&b, 1)?;
         gpu.sync()?;
         Ok(b)
     };
