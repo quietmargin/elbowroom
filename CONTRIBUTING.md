@@ -19,7 +19,7 @@ A change made for speed comes with figures from before and after, taken within t
 ## The checks
 
 ```sh
-tools/check.sh code                      # seconds, without the card or the model: format, lints, unit tests
+tools/check.sh code                      # seconds, without the card or the model: format, lints, unit tests; lists changed kernels
 tools/check.sh quick                     # about two minutes: unit tests, the card, reads against single steps, launches held to their bounds, an image, two known texts
 tools/check.sh speed <llama.cpp folder>  # gdepth: tokens/s over code, prose and reasoning
 tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
@@ -78,6 +78,7 @@ tools/check.sh gate base.bin base-256.bin
 | `ELBOW_SERVE_HASH=1` | the server prints a digest of its state per request: two builds, the same requests, the same digests |
 | `ELBOW_ROUTE_LOG=<file>`, then `bank-replay <file>` | what another number of slots or another cache rule would copy, without running the model |
 | `check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram` | one kind of layer against a dump from llama.cpp (`tools/dump-ref.cpp`) |
+| `tools/compare-kernels.py <commit>` | which kernels compile to other machine code than at a commit; for moved code and ports. Needs no card |
 | `check-exact` | the engine and llama.cpp against a pass in 64-bit arithmetic |
 | `bench-launch`, `bench-merge`, `bench-overlap`, `bench-free` | what the card itself costs: a launch, a merge, a copy beside a product, a freed buffer. No model needed |
 
@@ -92,6 +93,6 @@ tools/check.sh gate base.bin base-256.bin
 
 ## Style
 
-Match the code around you, and let `tools/check.sh code` pass before each commit. `git config core.hooksPath .githooks`, once per clone, has git run it for you. Comments are short, say what the code cannot, and make sense to someone who was not there. A new dependency needs a reason and a permissive licence.
+Match the code around you, and let `tools/check.sh code` pass before each commit. `git config core.hooksPath .githooks`, once per clone, has git run it for you. If you changed something in `kernels/`, it lists the kernels that compile to other code than at the last commit. The list stops nothing: read it for kernels you did not mean to change. Comments are short, say what the code cannot, and make sense to someone who was not there. A new dependency needs a reason and a permissive licence.
 
 Code written with AI help is welcome. You answer for every line of it, and you have run the checks yourself.

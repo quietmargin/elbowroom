@@ -20,7 +20,7 @@ Set the target with `ELBOW_GPU_ARCH=gfx1100 cargo build --release`.
 
 **Mind the order of sums.** A kernel for reading a prompt and its counterpart for single steps must add in the same order, or the two paths part. Replace both together.
 
-**The dot product.** Everything goes through one helper, `dp4a`, at the top of the kernel file. RDNA 2 has `sdot4` and `udot4` but not the mixed form; the usual trick is to shift the unsigned side and correct the sum.
+**The dot product.** Everything goes through one helper, `dp4a` in `kernels/common.hip`. RDNA 2 has `sdot4` and `udot4` but not the mixed form; the usual trick is to shift the unsigned side and correct the sum.
 
 ## Windows
 
@@ -42,7 +42,7 @@ WSL2 is no shortcut we can vouch for: the card is reached another way there, `/s
 
 ## Other backends
 
-All calls to the HIP runtime are in **`src/hip.rs`**: 21 runtime functions, and a typed wrapper for each kernel. The rest of the engine sees buffers and those wrappers. The device code is 79 kernels in one file.
+All calls to the HIP runtime are in **`src/hip.rs`**: 21 runtime functions, and a typed wrapper for each kernel. The rest of the engine sees buffers and those wrappers. The device code is 112 kernels in `kernels/`, a file per kind of layer.
 
 There is no general layer for several backends. We would rather shape one around a second backend that exists than guess at it beforehand.
 
@@ -63,6 +63,16 @@ There is no general layer for several backends. We would rather shape one around
 4. Only then the fast forms.
 
 ## How to check a port
+
+**That the tested card is left alone.** If you change shared kernel files for another AMD card, compare what they compile to for RDNA 4 with the commit you started from:
+
+```sh
+python3 tools/compare-kernels.py <commit>
+```
+
+You need the ROCm kit for this, not the card. A path of your own behind `#if` should leave all kernels the same. Say in the pull request which ones changed and why. A changed kernel is not a wrong one: the compiler may only have picked other registers. Those that changed have to be tested again on an RDNA 4 card.
+
+**That the port is right.**
 
 The checks go through the engine and not around it, so they run on any backend once `src/hip.rs` has its counterpart.
 

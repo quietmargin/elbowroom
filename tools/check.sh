@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The checks used most, with the settings of elbowroom.conf.
-#   tools/check.sh code                       format, lints and unit tests; seconds, without the card or the model; the commit hook
+#   tools/check.sh code                       format, lints and unit tests; seconds, without the card or the model; the commit hook.
+#                                             If kernels/ changed, also which kernels compile to other code than before
 #   tools/check.sh quick                      unit tests, the card, reads against single steps, launches held to their bounds, images, two known texts; about two minutes
 #   tools/check.sh speed <llama.cpp folder>   gdepth: tokens/s over code, prose and reasoning, twice
 #   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn (60 turns)
@@ -27,6 +28,15 @@ if [ "${1:-}" = code ]; then
   run "format (cargo fmt mends it)" cargo fmt --check
   run "lints" cargo clippy --release --locked --all-targets -- -D warnings
   run "unit tests" cargo test --release --locked
+  # a list to read, not a test: most changes to kernels are meant. One that was not meant shows as a name too many
+  if [ -n "$(git status --porcelain -- kernels 2> /dev/null)" ]; then
+    r=0; out=$(python3 -I tools/compare-kernels.py HEAD --arch="${ELBOW_GPU_ARCH:-gfx1201}" 2>&1) || r=$?
+    case $r in
+      0) echo "ok      kernels: $out" ;;
+      1) echo "read    kernels that compile to other code than at the last commit. Is one here that you did not mean to change?"; sed 's/^/          /' <<< "$out" ;;
+      *) echo "note    the kernels could not be compared with the last commit:"; tail -5 <<< "$out" | sed 's/^/          /' ;;
+    esac
+  fi
   exit $failed
 fi
 
@@ -92,5 +102,5 @@ case "$what" in
     [ "$quant" = q6 ] || [ -n "${3:-}" ] || die "for $quant give two base files, see CONTRIBUTING.md"
     "$E" gate "$MODEL" "$2" ${3:+"$3"} --gpu
     ;;
-  *) sed -n '2,8p' "$0" | cut -c3-; exit 2 ;;
+  *) sed -n '2,9p' "$0" | cut -c3-; exit 2 ;;
 esac
