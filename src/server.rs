@@ -31,6 +31,8 @@ pub struct ServeOpts {
     pub n_ctx: usize,
     /// MiB of card memory the engine may take; then `n_slots` is not used and the slots are what fits
     pub vram: Option<usize>,
+    /// with `vram`: MiB kept free for other programs, for which the engine gives card memory back; None: it does not
+    pub give_back: Option<usize>,
     pub draft_vocab: usize,
     pub sample: SampleOpts,
     /// the file of the image encoder; without it a message with an image is refused
@@ -190,8 +192,8 @@ fn feed_pictures(
             px.push((eye.prep.normalize(&img), w, h));
         }
         let work = px.iter().map(|(_, w, h)| GpuVision::work_bytes(&eye.vision, *w, *h)).max().unwrap_or(0);
-        let (out, _) = fwd.with_vision(eye.file, &eye.vision, work, |gpu, gv| {
-            px.iter().map(|(px, w, h)| gv.encode(gpu, &eye.vision, px, *w, *h, None)).collect::<Result<Vec<_>, String>>()
+        let (out, _) = fwd.with_vision(eye.file, &eye.vision, work, |gpu, gv, look| {
+            px.iter().map(|(px, w, h)| gv.encode(gpu, &eye.vision, px, *w, *h, look, None)).collect::<Result<Vec<_>, String>>()
         })?;
         for (p, o) in fresh.iter().zip(out) {
             let r = Rc::new(o);
@@ -878,6 +880,16 @@ impl Engine<'_> {
         respond(stream, 200, &answer).map_err(|_| Fail::Gone)
     }
 
+    fn take(&mut self, conn: std::io::Result<TcpStream>) -> Result<(), String> {
+        match conn {
+            Ok(mut stream) => self.handle(&mut stream),
+            Err(e) => {
+                eprintln!("accept: {e}");
+                Ok(())
+            }
+        }
+    }
+
     /// Answers one connection. Err: the forward pass failed and could not be started over.
     fn handle(&mut self, stream: &mut TcpStream) -> Result<(), String> {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -1002,6 +1014,9 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
         Some(mib) => GpuForward::new_elastic(&m, o.n_ctx, mib.saturating_sub(VRAM_NOT_BUFFERS_MIB) << 20, o.pin)?,
         None => GpuForward::new(&m, o.n_ctx, o.n_slots, o.pin)?,
     };
+    if let Some(mib) = o.give_back {
+        fwd.share_card(mib << 20)?;
+    }
     if o.draft > 0 {
         fwd.enable_mtp(o.n_ctx)?;
         fwd.set_draft_vocab(o.draft_vocab);
@@ -1044,11 +1059,28 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
         ignored: String::new(),
         eye,
     };
-    for conn in listener.incoming() {
-        match conn {
-            Ok(mut stream) => engine.handle(&mut stream)?,
-            Err(e) => eprintln!("accept: {e}"),
+    if o.give_back.is_none() {
+        for conn in listener.incoming() {
+            engine.take(conn)?;
         }
+        return Ok(());
     }
-    Ok(())
+    // Between requests too the card is looked at, on this thread, as it owns the card; so another one waits for the
+    // clients. It holds one connection at most, the rest wait in the system's queue as without it.
+    let (send, conns) = std::sync::mpsc::sync_channel(0);
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            if send.send(conn).is_err() {
+                return;
+            }
+        }
+    });
+    loop {
+        match conns.recv_timeout(crate::give_back::LOOK_EVERY) {
+            Ok(conn) => engine.take(conn)?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the thread that waits for clients has ended".into()),
+        }
+        engine.fwd.give_back(true)?;
+    }
 }

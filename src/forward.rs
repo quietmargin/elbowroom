@@ -12,6 +12,7 @@ use crate::engram::{self, EngramState};
 use crate::ffn;
 use crate::gdn::{self, GdnState};
 use crate::gguf::Gguf;
+use crate::give_back::{GiveBack, Look, Rule, LOOK_EVERY};
 use crate::gpu_attn::{AttnKernels, AttnWide, GpuAttn};
 use crate::gpu_engram::{EngramKernels, GpuEngram};
 use crate::gpu_ffn::{FfnKernels, FfnWide, GpuFfn};
@@ -253,11 +254,76 @@ const CTX_STEP: usize = 4096;
 /// The attention caches start small and grow with the context; the expert bank takes the device memory they
 /// leave under `budget` and gives it back as they grow.
 struct Elastic {
-    /// bytes of device buffers, see `hip::allocated`
+    /// the most bytes of device buffers, see `hip::allocated`
+    limit: usize,
+    /// what the bank goes by: `limit`, or less while other programs need card memory, see `give_back`
     budget: usize,
+    sharing: Option<Sharing>,
     max_ctx: usize,
     /// bytes of device buffers when the bank last got the slots the budget allows; 0 for not yet
     settled: usize,
+}
+
+impl Elastic {
+    /// The bytes of device buffers to stay within when `need` more are wanted: the budget, or more if the bank
+    /// would be left with fewer than `LEAST_SLOTS`, but never more than the limit.
+    fn target(&self, banks: &Banks, need: usize) -> usize {
+        let fixed = crate::hip::allocated().saturating_sub(banks.bytes());
+        self.budget.max(fixed + need + LEAST_SLOTS * banks.chunk_bytes()).min(self.limit)
+    }
+
+    /// The bank gives up slots until `need` more bytes fit. False if they do not even then.
+    fn make_room(&self, banks: &Banks, gpu: &Gpu, need: usize) -> Result<bool, String> {
+        let target = self.target(banks, need);
+        while crate::hip::allocated() + need > target && banks.drop_chunk(gpu)? {}
+        Ok(crate::hip::allocated() + need <= self.limit)
+    }
+
+    /// Looks at what other programs need, if it is time to. True if the budget is another one now.
+    fn look(&mut self) -> bool {
+        let limit = self.limit;
+        let Some(budget) = self.sharing.as_mut().and_then(|s| s.look(limit)) else { return false };
+        std::mem::replace(&mut self.budget, budget) != budget
+    }
+
+    /// With ELBOW_MEM set: a line when the bank had `before` slots per layer and has `now`.
+    fn report(&self, before: usize, now: usize) {
+        if before != now && std::env::var_os("ELBOW_MEM").is_some() {
+            println!("card memory: {} MiB for buffers, {} in use; {before} -> {now} slots per layer", self.budget >> 20, crate::hip::allocated() >> 20);
+        }
+    }
+}
+
+/// Slots per layer the bank keeps when other programs need card memory.
+const LEAST_SLOTS: usize = 32;
+
+/// Card memory given back to other programs, see `GpuForward::share_card`.
+struct Sharing {
+    rule: GiveBack,
+    start: std::time::Instant,
+    /// when the card was last looked at
+    looked: Option<std::time::Instant>,
+    /// ELBOW_BUDGET_JUMPS=<seed>: another size at every chance to look, whatever the card holds, for a check:
+    /// where the experts are must not change a bit
+    jumps: Option<u64>,
+}
+
+impl Sharing {
+    /// The bytes the engine may take now, if it is time for another look.
+    fn look(&mut self, limit: usize) -> Option<usize> {
+        if let Some(x) = &mut self.jumps {
+            // xorshift
+            *x ^= *x << 13;
+            *x ^= *x >> 7;
+            *x ^= *x << 17;
+            return Some(limit - *x as usize % (limit / 2).max(1));
+        }
+        if self.looked.is_some_and(|t| t.elapsed() < LOOK_EVERY) {
+            return None;
+        }
+        self.looked = Some(std::time::Instant::now());
+        Some(self.rule.look(Look { at: self.start.elapsed(), card_used: crate::hip::card_used()?, engine: crate::hip::allocated() }))
+    }
 }
 
 /// What `GpuForward::keep` copies.
@@ -350,7 +416,7 @@ impl<'a> GpuForward<'a> {
             trace: false,
             trace_rows: Vec::new(),
             mtp: None,
-            elastic: budget.map(|budget| Elastic { budget, max_ctx: n_ctx, settled: 0 }),
+            elastic: budget.map(|budget| Elastic { limit: budget, budget, sharing: None, max_ctx: n_ctx, settled: 0 }),
             draft_vocab: 0,
             wide_cap: WIDE_MAX,
             wide_scratch: WIDE_SCRATCH,
@@ -426,10 +492,7 @@ impl<'a> GpuForward<'a> {
             return Err(format!("an image of {n} rows: a read takes at most {}", self.long_cap));
         }
         // the rows are on the card while they are read: the bank makes room for them
-        if let Some(el) = &self.elastic {
-            let gpu = self.hc.gpu();
-            while crate::hip::allocated() + 4 * rows.len() > el.budget && self.banks.drop_chunk(gpu)? {}
-        }
+        self.make_room(4 * rows.len())?;
         let dev = self.hc.gpu().upload(rows)?;
         self.hc.set_rows(Some(dev));
         (self.image_nx, self.image_p0) = (nx, (self.n - self.shift) as u32);
@@ -479,11 +542,54 @@ impl<'a> GpuForward<'a> {
         Ok(())
     }
 
+    /// With elastic memory: from now on the bank gives up slots while other programs need card memory, so that
+    /// `reserve` bytes stay free, and takes them back once the memory has stayed free for a while. What the
+    /// context or an image needs still goes by the limit alone.
+    pub fn share_card(&mut self, reserve: usize) -> Result<(), String> {
+        let chunk = self.banks.chunk_bytes();
+        let el = self.elastic.as_mut().ok_or("card memory can only be given back with --vram")?;
+        let (Some(total), Some(_)) = (crate::hip::card_total(), crate::hip::card_used()) else {
+            return Err("card memory cannot be given back: the driver's count of it cannot be read".into());
+        };
+        el.sharing = Some(Sharing {
+            rule: GiveBack::new(Rule { total, limit: el.limit, reserve, chunk, quiet: std::time::Duration::from_secs(30) }),
+            start: std::time::Instant::now(),
+            looked: None,
+            jumps: std::env::var("ELBOW_BUDGET_JUMPS").ok().and_then(|v| v.parse().ok()).map(|seed: u64| seed.max(1)),
+        });
+        self.give_back(false)
+    }
+
+    /// Looks at what other programs need, if it is time to, and gives the bank the slots that fits. `grow`: it may
+    /// get more slots too, not only fewer. Between two steps, or between two layers of a read.
+    pub fn give_back(&mut self, grow: bool) -> Result<(), String> {
+        let Some(el) = self.elastic.as_mut() else { return Ok(()) };
+        if !el.look() {
+            return Ok(());
+        }
+        let slots = self.slots();
+        // before the first step the bank waits for the buffers that step makes, see `fit`
+        if grow && self.elastic.as_ref().is_some_and(|el| el.settled > 0) {
+            self.settle()?;
+        } else {
+            self.make_room(0)?;
+        }
+        if let Some(el) = &self.elastic {
+            el.report(slots, self.slots());
+        }
+        Ok(())
+    }
+
+    /// With elastic memory: the bank gives up slots until `need` more bytes fit. False if they do not even then.
+    fn make_room(&self, need: usize) -> Result<bool, String> {
+        self.elastic.as_ref().map_or(Ok(true), |el| el.make_room(&self.banks, self.hc.gpu(), need))
+    }
+
     /// With elastic memory: the bank gets the slots the budget allows now.
     fn settle(&mut self) -> Result<(), String> {
-        let Some(budget) = self.elastic.as_ref().map(|el| el.budget) else { return Ok(()) };
+        let Some(budget) = self.elastic.as_ref().map(|el| el.target(&self.banks, 0)) else { return Ok(()) };
+        self.make_room(0)?;
         let gpu = self.hc.gpu();
-        while crate::hip::allocated() > budget && self.banks.drop_chunk(gpu)? {}
         while crate::hip::allocated() + self.banks.chunk_bytes() <= budget {
             self.banks.add_chunk(gpu)?;
         }
@@ -496,30 +602,38 @@ impl<'a> GpuForward<'a> {
     /// Runs `f` with the image encoder on the card and takes it off again: nothing of it stays.
     /// `work` is the device memory `f` takes at most besides the weights. With elastic memory the expert bank
     /// gives up slots first until both fit, and gets back what fits after; an expert that lost its slot is
-    /// fetched again when it is chosen. Returns also the seconds to make room, to load, in `f`, and to give back.
+    /// fetched again when it is chosen. `f` calls its last argument now and then: the bank then gives up slots if
+    /// other programs need card memory, see `share_card`. Returns also the seconds to make room, to load, in `f`, and to give back.
     pub fn with_vision<R>(
         &mut self,
         file: &Gguf,
         v: &Vision,
         work: usize,
-        f: impl FnOnce(&Gpu, &GpuVision) -> Result<R, String>,
+        f: impl FnOnce(&Gpu, &GpuVision, &mut dyn FnMut() -> Result<(), String>) -> Result<R, String>,
     ) -> Result<(R, [f64; 4]), String> {
         let need = GpuVision::weight_bytes(file, v)? + work;
         let mut at = [std::time::Instant::now(); 5];
         let gpu = self.hc.gpu();
         gpu.sync()?;
-        if let Some(el) = &self.elastic {
-            while crate::hip::allocated() + need > el.budget {
-                if !self.banks.drop_chunk(gpu)? {
-                    return Err(format!("no device memory left for the image encoder, {} MiB", need >> 20));
-                }
-            }
+        if !self.make_room(need)? {
+            return Err(format!("no device memory left for the image encoder, {} MiB", need >> 20));
         }
         at[1] = std::time::Instant::now();
         let vision = GpuVision::new(gpu, file, v)?;
         gpu.sync()?;
         at[2] = std::time::Instant::now();
-        let out = f(gpu, &vision);
+        let (el, banks, per_layer) = (&mut self.elastic, &self.banks, self.m.hp.n_layer);
+        let out = f(gpu, &vision, &mut || {
+            let Some(el) = el.as_mut().filter(|el| el.sharing.is_some()) else { return Ok(()) };
+            // launches do not wait: without this all looks would come before the work
+            gpu.sync()?;
+            if el.look() {
+                let slots = banks.n_slots() / per_layer;
+                el.make_room(banks, gpu, 0)?;
+                el.report(slots, banks.n_slots() / per_layer);
+            }
+            Ok(())
+        });
         // the scratch of the encoder's products is larger than the trunk needs
         gpu.trim_float_scratch()?;
         at[3] = std::time::Instant::now();
@@ -535,7 +649,7 @@ impl<'a> GpuForward<'a> {
     /// With elastic memory: room for `need` tokens in the attention caches, and the slots that then fit.
     fn fit(&mut self, need: usize) -> Result<(), String> {
         let Some(el) = &self.elastic else { return Ok(()) };
-        let (budget, max_ctx, settled) = (el.budget, el.max_ctx, el.settled);
+        let (max_ctx, settled) = (el.max_ctx, el.settled);
         let m = self.m;
         let attn: Vec<usize> = (0..m.hp.n_layer).filter(|&il| !m.hp.recurrent[il]).chain(self.mtp.as_ref().map(|_| m.hp.n_layer)).collect();
         let cap = self.mixers.iter().find_map(|l| if let GpuMixer::Attn(l) = l { Some(l.cap()) } else { None }).unwrap_or(max_ctx);
@@ -547,11 +661,8 @@ impl<'a> GpuForward<'a> {
             let grow: usize = attn.iter().map(|&il| GpuAttn::cap_bytes(m, il, new) - GpuAttn::cap_bytes(m, il, cap)).sum();
             // a cache is copied into its larger self, so the largest one is there twice for a moment
             let twice = 2 * new * m.hp.n_head_kv * m.hp.head_dim;
-            let gpu = self.hc.gpu();
-            while crate::hip::allocated() + grow + twice > budget {
-                if !self.banks.drop_chunk(gpu)? {
-                    return Err(format!("no device memory left for a context of {new} tokens"));
-                }
+            if !self.make_room(grow + twice)? {
+                return Err(format!("no device memory left for a context of {new} tokens"));
             }
             self.set_cap(new)?;
         } else if settled == crate::hip::allocated() || self.n == 0 {
@@ -575,6 +686,7 @@ impl<'a> GpuForward<'a> {
         if t == 0 || t > T_MAX {
             return Err(format!("a step takes 1 to {T_MAX} tokens"));
         }
+        self.give_back(true)?;
         // the draft block's cache holds the drafts after these tokens too
         self.fit(self.n + 2 * T_MAX)?;
         self.banks.begin_step()?;
@@ -658,11 +770,8 @@ impl<'a> GpuForward<'a> {
             if self.ffn_wide.is_none() && self.banks.can_fetch() {
                 // a long read failed and took them along
                 let (gpu, m) = (self.hc.gpu(), self.m);
-                if let Some(el) = &self.elastic {
-                    let slot_bytes = m.slot_bytes()?.into_iter().max().unwrap_or(0);
-                    let need = self.wide_cap * FfnWide::token_bytes(m) + self.wide_scratch * slot_bytes;
-                    while crate::hip::allocated() + need > el.budget && self.banks.drop_chunk(gpu)? {}
-                }
+                let slot_bytes = m.slot_bytes()?.into_iter().max().unwrap_or(0);
+                self.make_room(self.wide_cap * FfnWide::token_bytes(m) + self.wide_scratch * slot_bytes)?;
                 // without them a read is slow but right, so if there is no memory yet the next read tries again
                 self.ffn_wide = FfnWide::new(gpu, m, self.wide_cap, self.wide_scratch).ok();
             }
@@ -717,6 +826,7 @@ impl<'a> GpuForward<'a> {
             self.trace_rows.clear();
         }
         for il in 0..hp.n_layer {
+            self.give_back(false)?;
             self.layer_wide(il, tokens, &res, false)?;
             if self.trace {
                 self.hc.gpu().sync()?;
@@ -845,17 +955,14 @@ impl<'a> GpuForward<'a> {
         self.place(tokens, t)?;
         let (wide, nb) = (hp.hc * hp.n_embd, 1 - self.cur);
         // the streams of all tokens, for the time of the read; the bank makes room for them first
-        if let Some(el) = &self.elastic {
-            let gpu = self.hc.gpu();
-            while crate::hip::allocated() + 4 * t * wide > el.budget && self.banks.drop_chunk(gpu)? {}
-        }
+        self.make_room(4 * t * wide)?;
         let all = self.hc.gpu().alloc::<f32>(t * wide)?;
         // tokens a layer's experts take at a time; 0 for a wide step's worth, with the buffers as they are
         let mut ffn_step = 0;
         if let Some(el) = &self.elastic {
-            let budget = el.budget;
+            self.make_room(0)?;
+            let budget = el.target(&self.banks, 0);
             let gpu = self.hc.gpu();
-            while crate::hip::allocated() > budget && self.banks.drop_chunk(gpu)? {}
             // For the time of the read the expert buffers take more tokens, so an expert's weights are read once
             // for many of them, and the scratch area has a slot for each expert of a layer the bank has none for,
             // so each is fetched once. The bank gives up the room.
@@ -894,6 +1001,7 @@ impl<'a> GpuForward<'a> {
         for il in 0..hp.n_layer {
             if ffn_step == 0 || self.ffn[il].q8() {
                 for &(c, tc) in &chunks {
+                    self.give_back(false)?;
                     self.layer_wide(il, &tokens[c..c + tc], &all.slice(c * wide, tc * wide), false)?;
                 }
                 if self.trace {
@@ -904,6 +1012,7 @@ impl<'a> GpuForward<'a> {
             }
             // the mixer of each wide step's worth, then the experts over all of them
             for group in chunks.chunks(ffn_step / self.wide_cap) {
+                self.give_back(false)?;
                 let (g0, tg) = (group[0].0, group.iter().map(|g| g.1).sum::<usize>());
                 for &(c, tc) in group {
                     self.layer_wide(il, &tokens[c..c + tc], &all.slice(c * wide, tc * wide), true)?;

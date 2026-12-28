@@ -100,6 +100,11 @@ impl Banks {
         self.sum(|b| b.n_slots)
     }
 
+    /// Bytes of all slots.
+    pub fn bytes(&self) -> usize {
+        self.sum(|b| b.n_slots * b.slot_bytes)
+    }
+
     /// Experts copied into the banks so far, and into the page-locked memory.
     pub fn uploads(&self) -> usize {
         self.sum(|b| b.uploads)

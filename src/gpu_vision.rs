@@ -180,8 +180,17 @@ impl GpuVision {
 
     /// Normalized pixels (`w` by `h`, 3 values a pixel) to rows for the language model, as `Vision::encode`.
     /// `tap` gets the tensors `inp_pos_emb`, `layer_out-<l>` and `final`; without it nothing is read back but
-    /// the result.
-    pub fn encode(&self, gpu: &Gpu, v: &Vision, px: &[f32], w: usize, h: usize, mut tap: Option<&mut dyn FnMut(&str, &[f32])>) -> Result<Vec<f32>, String> {
+    /// the result. `between` is called before every block, with nothing awaited: it may give card memory back.
+    pub fn encode(
+        &self,
+        gpu: &Gpu,
+        v: &Vision,
+        px: &[f32],
+        w: usize,
+        h: usize,
+        between: &mut dyn FnMut() -> Result<(), String>,
+        mut tap: Option<&mut dyn FnMut(&str, &[f32])>,
+    ) -> Result<Vec<f32>, String> {
         let (p, e) = (v.patch, v.n_embd);
         if px.len() != w * h * 3 || w == 0 || h == 0 || !w.is_multiple_of(2 * p) || !h.is_multiple_of(2 * p) {
             return Err(format!("{w} x {h} pixels with {} values: both edges must be multiples of {}", px.len(), 2 * p));
@@ -227,6 +236,7 @@ impl GpuVision {
         gpu.v_add(&self.add, &x, &posb)?;
         read(gpu, "inp_pos_emb", &x)?;
         for (l, b) in self.blocks.iter().enumerate() {
+            between()?;
             gpu.v_norm(&self.norm, &x, &b.ln1.w, &b.ln1.b, v.eps, &t1)?;
             self.mv(gpu, &b.qkv, &t1, &t2)?;
             gpu.v_split(&self.split, &t2, &b.qkv.b, &cs, &q, &kh, &vt, n)?;

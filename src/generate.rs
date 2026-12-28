@@ -523,7 +523,7 @@ pub const VRAM_NOT_BUFFERS_MIB: usize = 950;
 /// `nothink` on its first line, then the user turns, separated by lines that hold only `<<<turn>>>`.
 /// `draft_vocab`: see `GpuForward::set_draft_vocab`.
 /// `vram`: MiB of device memory the engine may take; then the slots are what fits next to the context so far,
-/// and `n_slots` is not used.
+/// and `n_slots` is not used. `give_back`: see `ServeOpts::give_back`.
 pub fn converse(
     model_path: &str,
     files: &[&str],
@@ -533,6 +533,7 @@ pub fn converse(
     pin: bool,
     n_ctx: usize,
     vram: Option<usize>,
+    give_back: Option<usize>,
     draft_vocab: usize,
     sample: &SampleOpts,
 ) -> Result<(), String> {
@@ -549,6 +550,9 @@ pub fn converse(
         Some(mib) => GpuForward::new_elastic(&m, n_ctx, mib.saturating_sub(VRAM_NOT_BUFFERS_MIB) << 20, pin)?,
         None => GpuForward::new(&m, n_ctx, n_slots, pin)?,
     };
+    if let Some(mib) = give_back {
+        fwd.share_card(mib << 20)?;
+    }
     if draft > 0 {
         fwd.enable_mtp(n_ctx)?;
         fwd.set_draft_vocab(draft_vocab);

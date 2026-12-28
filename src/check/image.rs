@@ -111,14 +111,14 @@ pub fn check_vision_gpu(mmproj: &str, image: &str, dumps: &[String]) -> Result<(
         worst = if rel.is_nan() || rel > worst { rel } else { worst };
         println!("{name:18} {rel:12.3e} {largest:12.3e}");
     };
-    gv.encode(&g, &vis, &px, w, h, Some(&mut tap))?;
+    gv.encode(&g, &vis, &px, w, h, &mut || Ok(()), Some(&mut tap))?;
 
     // the time without reading tensors back: the best of three
     let mut best = f64::MAX;
     let mut first = Vec::new();
     for i in 0..3 {
         let start = std::time::Instant::now();
-        let rows = gv.encode(&g, &vis, &px, w, h, None)?;
+        let rows = gv.encode(&g, &vis, &px, w, h, &mut || Ok(()), None)?;
         best = best.min(start.elapsed().as_secs_f64());
         if i == 0 {
             first = rows;
@@ -152,7 +152,7 @@ pub fn encode_image(mmproj: &str, image: &str) -> Result<(Vec<f32>, usize, usize
     let img = image::decode(&std::fs::read(image).map_err(|e| format!("{image}: {e}"))?)?;
     let (w, h) = prep.target_size(img.w, img.h);
     let px = prep.normalize(&image::resize(&img, w, h));
-    let rows = GpuVision::new(&g, &file, &vis)?.encode(&g, &vis, &px, w, h, None)?;
+    let rows = GpuVision::new(&g, &file, &vis)?.encode(&g, &vis, &px, w, h, &mut || Ok(()), None)?;
     Ok((rows, w / (2 * vis.patch), h / (2 * vis.patch)))
 }
 

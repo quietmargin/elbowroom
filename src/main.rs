@@ -9,6 +9,8 @@ mod gate;
 mod gdn;
 mod generate;
 mod gguf;
+mod give_back;
+mod give_back_replay;
 mod gpu_attn;
 mod gpu_engram;
 mod gpu_ffn;
@@ -112,6 +114,9 @@ const USAGE: &str = "usage:
   elbowroom bench-free <the card's mem_info_vram_used file> [--mib=N] [--reps=N]
                                           how long the card still counts a freed buffer, and what it shows when one
                                           of the same size is made right after
+  elbowroom give-back-replay <log.jsonl> [--leave=MiB] [--reserve=MiB] [--quiet=seconds] [--every=N]
+                                          a log of tools/card-memory.py: when the engine would have given card memory
+                                          back and taken it again, looking at one sample in N; no card needed
   elbowroom bench-overlap [--mib=N] [--in=N] [--out=N] [--tokens=N]
                                           page-locked memory copied to the device beside a loop of Q8_0 products,
                                           on a second stream and with the copy call, against one after the other
@@ -126,7 +131,7 @@ const USAGE: &str = "usage:
                                           the experts in page-locked host memory, 25 GiB, and let the device fetch them
   elbowroom serve <model.gguf> [--port=N] [--name=S] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--draft-vocab=N] [--mmproj=<file>]
                          [--reasoning-budget-message=S] [--reasoning-effort=xhigh|high|low|off]
-                         [--copies=N] [--read=N] [--no-warm-up] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
+                         [--copies=N] [--read=N] [--give-back[=MiB]] [--no-warm-up] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
                                           the chat server on 127.0.0.1: /v1/chat/completions, /v1/models, /health.
                                           Port 9931 and name qwen4-a3b unless given. It samples with the model
                                           file's values unless given; --temp=0 for the largest logit. --copies: the
@@ -135,9 +140,11 @@ const USAGE: &str = "usage:
                                           --read: the most tokens of a prompt read at a time, 4096 to 16384, 16384
                                           unless given. More is faster (4096 takes about a sixth longer); a copy is
                                           kept and a closed connection is seen only between two reads.
+                                          --give-back: with --vram, experts leave the card while other programs need
+                                          its memory, so that 512 MiB (or as many as given) stay free
                                           --no-warm-up: do not write a short reply for nobody before the first
                                           request; the first reply is then about half a second slower
-  elbowroom converse <model.gguf> <conversation file>... [--n=N] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--draft-vocab=N]
+  elbowroom converse <model.gguf> <conversation file>... [--n=N] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--give-back[=MiB]] [--draft-vocab=N]
                                          [--sample] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
                                           chat requests turn by turn, as a server gets them, with tokens/s per request;
                                           tools/gdepth-convs.py writes the gdepth conversations
@@ -225,6 +232,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let real = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('=')?.parse::<f32>().ok());
+    let give_back = value("--give-back").or(flag("--give-back").then_some(give_back::RESERVE_MIB));
     let sample = sample::SampleOpts {
         on: flag("--sample"),
         temp: real("--temp"),
@@ -333,6 +341,7 @@ fn main() -> ExitCode {
                 pin: flag("--pin"),
                 n_ctx: value("--ctx").unwrap_or(16384),
                 vram: value("--vram"),
+                give_back,
                 draft_vocab: value("--draft-vocab").unwrap_or(0),
                 sample: sample.clone(),
                 mmproj: args.iter().find_map(|a| a.strip_prefix("--mmproj=")).map(str::to_string),
@@ -352,6 +361,7 @@ fn main() -> ExitCode {
             flag("--pin"),
             value("--ctx").unwrap_or(16384),
             value("--vram"),
+            give_back,
             value("--draft-vocab").unwrap_or(0),
             &sample,
         ),
@@ -381,6 +391,13 @@ fn main() -> ExitCode {
         }
         ["bench-q6"] => hip::bench_q6(value("--tokens").unwrap_or(256), value("--experts").unwrap_or(153)),
         ["bank-replay", log] => replay::run(log, value("--skip").unwrap_or(0)),
+        ["give-back-replay", log] => give_back_replay::run(
+            log,
+            value("--leave").unwrap_or(2048),
+            value("--reserve").unwrap_or(give_back::RESERVE_MIB),
+            value("--quiet").unwrap_or(30),
+            value("--every").unwrap_or(1),
+        ),
         ["bench-free", card] => hip::bench_free(card, value("--mib").unwrap_or(1024), value("--reps").unwrap_or(4)),
         ["bench-overlap"] => {
             hip::bench_overlap(value("--mib").unwrap_or(512), value("--in").unwrap_or(2048), value("--out").unwrap_or(2048), value("--tokens").unwrap_or(256))

@@ -22,8 +22,8 @@ pub fn take_peak() -> usize {
 const FREE_WAIT_MIN: usize = 4 << 20;
 
 /// Large buffers freed that the card may still hold: what the card held before the first of them, their bytes,
-/// and the bytes of buffers made since.
-static FREED: std::sync::Mutex<(Option<usize>, usize, usize)> = std::sync::Mutex::new((None, 0, 0));
+/// the bytes of buffers made since, and when the last of them was freed.
+static FREED: std::sync::Mutex<(Option<usize>, usize, usize, Option<std::time::Instant>)> = std::sync::Mutex::new((None, 0, 0, None));
 
 /// Waits of `wait_freed` so far and their microseconds.
 static FREE_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -32,9 +32,18 @@ static FREE_WAIT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 
 /// Bytes the card holds, by the kernel driver's own count (amdgpu's mem_info_vram_used of the device the runtime
 /// uses), if it can be read. The runtime's `hipMemGetInfo` does not do: it counts a buffer as gone at once.
-fn card_used() -> Option<usize> {
-    static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let file = FILE.get_or_init(|| {
+pub fn card_used() -> Option<usize> {
+    card_count("mem_info_vram_used")
+}
+
+/// Bytes of memory the card has, by the same count.
+pub fn card_total() -> Option<usize> {
+    card_count("mem_info_vram_total")
+}
+
+fn card_count(name: &str) -> Option<usize> {
+    static FOLDER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let folder = FOLDER.get_or_init(|| {
         // ELBOW_FREE_BLIND: as on a system without that count
         if std::env::var_os("ELBOW_FREE_BLIND").is_some() {
             return None;
@@ -45,10 +54,10 @@ fn card_used() -> Option<usize> {
             return None;
         }
         let id = CStr::from_bytes_until_nul(&id.map(|c| c as u8)).ok()?.to_str().ok()?.to_lowercase();
-        let file = format!("/sys/bus/pci/devices/{id}/mem_info_vram_used");
-        std::fs::read_to_string(&file).ok().map(|_| file)
+        let folder = format!("/sys/bus/pci/devices/{id}");
+        std::fs::read_to_string(format!("{folder}/mem_info_vram_used")).ok().map(|_| folder)
     });
-    std::fs::read_to_string(file.as_ref()?).ok()?.trim().parse().ok()
+    std::fs::read_to_string(format!("{}/{name}", folder.as_ref()?)).ok()?.trim().parse().ok()
 }
 
 /// Waits of `wait_freed` so far, and their seconds.
@@ -59,24 +68,26 @@ pub fn free_waits() -> (usize, f64) {
 /// The card goes on holding a freed buffer for a while after `hipFree` returns (about 20 ms a GiB measured), and
 /// a buffer made in that time stands beside it. This waits until the card has given up the large buffers freed
 /// so far: until its own count has fallen by their bytes, or, where that count cannot be read, for a time by
-/// their size. ELBOW_FREE_NOWAIT: no wait.
+/// their size. The time counts from the last of them on: long after it, a count that is still high is another
+/// program's. ELBOW_FREE_NOWAIT: no wait.
 fn wait_freed() {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let (base, freed, made) = std::mem::take(&mut *FREED.lock().unwrap());
+    let (base, freed, made, last) = std::mem::take(&mut *FREED.lock().unwrap());
     if freed == 0 || *OFF.get_or_init(|| std::env::var_os("ELBOW_FREE_NOWAIT").is_some()) {
         return;
     }
     let start = std::time::Instant::now();
+    let last = last.unwrap_or(start);
     match base {
         Some(base) => {
             // what the card should hold once they are gone, with some room for what else uses the card
             let want = (base + made).saturating_sub(freed) + (16 << 20);
             let most = std::time::Duration::from_micros(50_000 + 60 * (freed >> 20) as u64);
-            while card_used().is_some_and(|u| u > want) && start.elapsed() < most {
+            while card_used().is_some_and(|u| u > want) && last.elapsed() < most {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
-        None => std::thread::sleep(std::time::Duration::from_micros(25 * (freed >> 20) as u64)),
+        None => std::thread::sleep(std::time::Duration::from_micros(25 * (freed >> 20) as u64).saturating_sub(last.elapsed())),
     }
     FREE_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     FREE_WAIT_US.fetch_add(start.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);
@@ -291,6 +302,7 @@ impl<T: Plain> Drop for DevBuf<T> {
                     freed.0 = card_used();
                 }
                 freed.1 += bytes;
+                freed.3 = Some(std::time::Instant::now());
             }
             LIVE.lock().unwrap().remove(&(self.ptr as u64));
             // SAFETY: `alloc` got this memory and only its owner frees it. The runtime first waits for the device.

@@ -69,11 +69,13 @@ fn ondemand_session(
     f.finish()?;
     (s.slots[0], s.mem[0]) = (f.slots(), crate::hip::allocated());
     crate::hip::take_peak();
-    let encode = |gpu: &Gpu, gv: &GpuVision| images.iter().map(|(px, w, h)| gv.encode(gpu, &vis, px, *w, *h, None)).collect::<Result<Vec<_>, String>>();
+    let encode = |gpu: &Gpu, gv: &GpuVision, look: &mut dyn FnMut() -> Result<(), String>| {
+        images.iter().map(|(px, w, h)| gv.encode(gpu, &vis, px, *w, *h, look, None)).collect::<Result<Vec<_>, String>>()
+    };
     let start = std::time::Instant::now();
     let rows = match &held {
         Some(gv) => {
-            let r = encode(f.gpu(), gv)?;
+            let r = encode(f.gpu(), gv, &mut || Ok(()))?;
             s.secs[2] = start.elapsed().as_secs_f64();
             s.slots[1] = f.slots();
             r
@@ -154,8 +156,8 @@ pub fn check_repeat(
         let rows = if sized.is_empty() {
             Vec::new()
         } else {
-            fwd.with_vision(&file, &vis, work, |gpu, gv| {
-                sized.iter().map(|(px, w, h)| gv.encode(gpu, &vis, px, *w, *h, None)).collect::<Result<Vec<_>, String>>()
+            fwd.with_vision(&file, &vis, work, |gpu, gv, look| {
+                sized.iter().map(|(px, w, h)| gv.encode(gpu, &vis, px, *w, *h, look, None)).collect::<Result<Vec<_>, String>>()
             })?
             .0
         };
