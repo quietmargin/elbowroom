@@ -544,12 +544,14 @@ impl<'a> GpuForward<'a> {
 
     /// With elastic memory: from now on the bank gives up slots while other programs need card memory, so that
     /// `reserve` bytes stay free, and takes them back once the memory has stayed free for a while. What the
-    /// context or an image needs still goes by the limit alone.
-    pub fn share_card(&mut self, reserve: usize) -> Result<(), String> {
+    /// context or an image needs still goes by the limit alone. False, and nothing changes, if the driver's count
+    /// of the card's memory cannot be read.
+    pub fn share_card(&mut self, reserve: usize) -> Result<bool, String> {
         let chunk = self.banks.chunk_bytes();
         let el = self.elastic.as_mut().ok_or("card memory can only be given back with --vram")?;
         let (Some(total), Some(_)) = (crate::hip::card_total(), crate::hip::card_used()) else {
-            return Err("card memory cannot be given back: the driver's count of it cannot be read".into());
+            eprintln!("card memory is not given back to other programs: the driver's count of it cannot be read");
+            return Ok(false);
         };
         el.sharing = Some(Sharing {
             rule: GiveBack::new(Rule { total, limit: el.limit, reserve, chunk, quiet: std::time::Duration::from_secs(30) }),
@@ -557,7 +559,8 @@ impl<'a> GpuForward<'a> {
             looked: None,
             jumps: std::env::var("ELBOW_BUDGET_JUMPS").ok().and_then(|v| v.parse().ok()).map(|seed: u64| seed.max(1)),
         });
-        self.give_back(false)
+        self.give_back(false)?;
+        Ok(true)
     }
 
     /// Looks at what other programs need, if it is time to, and gives the bank the slots that fits. `grow`: it may

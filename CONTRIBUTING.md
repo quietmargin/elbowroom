@@ -106,6 +106,8 @@ tools/check.sh gate base.bin base-256.bin
 | `ELBOW_PROFILE=1` | time per kernel, with `bench`, `converse` or `check-wide` |
 | `ELBOW_MEM=1` | the server prints its memory peak and the experts copied, per request |
 | `ELBOW_SERVE_HASH=1` | the server prints a digest of its state per request: two builds, the same requests, the same digests |
+| `ELBOW_BUDGET_JUMPS=<seed>` | with `--give-back`: another size of the expert bank at every look, at random. With `ELBOW_SERVE_HASH=1` the digests must be those of a run without it |
+| `tools/card-memory.py`, then `give-back-replay <log>` | what other programs take of the card and how fast, and when the engine would have made room for them. Needs no model |
 | `ELBOW_ROUTE_LOG=<file>`, then `bank-replay <file>` | what another number of slots or another cache rule would copy, without running the model |
 | `check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram` | one kind of layer against a dump from llama.cpp (`tools/dump-ref.cpp`) |
 | `tools/compare-kernels.py <commit>` | which kernels compile to other machine code than at a commit; for moved code and ports. Needs no card |

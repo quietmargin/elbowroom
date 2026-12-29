@@ -213,6 +213,8 @@ if [ -z "$model" ]; then
 fi
 if [ -n "$model" ]; then
   keep MODEL "$model"
+  # so that a settings file from before shows it too
+  grep -qs '^GIVE_BACK=' elbowroom.conf || keep GIVE_BACK 512
   copies=''; [ ! -f elbowroom.conf ] || copies=$(. ./elbowroom.conf; echo "${COPIES:-16}")
   if [ -n "$new" ] && (( ram < 44 )) && [ "${copies:-16}" = 16 ]; then
     keep COPIES 4; note "COPIES is 4 in place of 16, to hold 750 MiB less RAM. Going back in a long conversation may read more of it again."

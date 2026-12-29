@@ -28,6 +28,8 @@ A slot has the size of an expert. In the Q5 file the last 8 layers have larger e
 
 **Memory is elastic.** `--vram` is the most the engine may use. The attention caches start small and grow with the conversation; the bank has what is left and gives slots back as they grow. The image encoder is on the card only while an image is encoded. Where an expert sits never changes a result, only the time.
 
+**The bank also makes room for other programs** (`--give-back`, which `run.sh` sets). The engine reads the driver's count of card memory every 0.1 s: before a step, between the layers of a read and the blocks of the image encoder, and while the server waits for a request. What the card holds beside the engine's own buffers belongs to others. If less than the reserve is free, the bank drops all the slots that are missing at once, down to 32 per layer. It grows by one slot per layer a second, and only into memory that stayed free for 30 seconds. The context and images still go by `--vram` alone, so a request does not fail because a browser is open.
+
 ## Reading a prompt
 
 A prompt is read up to 16,384 tokens at a time, layer by layer: all of them go through one layer before the next, so an expert is copied about once per read and its weights serve many tokens. Kernels for this path use the card's matrix instructions.
@@ -47,9 +49,10 @@ llama.cpp is the reference. Weights are used as the file has them, and speed is 
 | `kernels/` | the kernels, a file per kind of layer; `kernels.hip` includes them all, `common.hip` has what they share |
 | `src/forward.rs` | the forward pass: steps, reads, rollback, elastic memory |
 | `src/bank.rs` | the expert bank, one per size of expert |
+| `src/give_back.rs` | the rule for giving card memory to other programs: counts in, a size out |
 | `src/quant.rs` | the formats of the weights, unpacked on the host |
 | `src/gpu_*.rs` | the layers on the card |
 | `src/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels |
 | `src/exact.rs` | the forward pass in 64-bit arithmetic, for checks |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
-| `src/check/`, `gate.rs`, `replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |
+| `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

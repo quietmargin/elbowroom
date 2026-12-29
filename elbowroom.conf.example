@@ -8,6 +8,10 @@ MMPROJ=
 # card memory left for everything else, in MiB. The engine gets the rest; 0 gives it the whole card
 LEAVE_MIB=2048
 
+# when other programs need more than that, the engine gives them card memory so that this many MiB stay free, and
+# takes it back afterwards; it is slower meanwhile. 0 turns this off, for a card nothing else uses
+GIVE_BACK=512
+
 # how much memory the card has in total, in MiB; LEAVE_MIB is taken off it. Empty: the driver is asked, and the
 # card with the most counts. Only needed if that gives no size or that of another card
 VRAM_MIB=

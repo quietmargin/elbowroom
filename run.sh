@@ -5,14 +5,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 die() { echo "run.sh: $*" >&2; exit 1; }
 [ -f elbowroom.conf ] || die "no elbowroom.conf here. Run ./install.sh first, or copy elbowroom.conf.example and fill in MODEL."
-LEAVE_MIB=2048 VRAM_MIB='' CTX=131072 DRAFT=3 COPIES=16 PORT=9931 MODEL='' MMPROJ=''
+LEAVE_MIB=2048 GIVE_BACK=512 VRAM_MIB='' CTX=131072 DRAFT=3 COPIES=16 PORT=9931 MODEL='' MMPROJ=''
 . ./elbowroom.conf
 bin=target/release/elbowroom
 [ -x "$bin" ] || die "the engine is not built. Run ./install.sh, or cargo build --release."
 [ -n "$MODEL" ] || die "MODEL is empty in elbowroom.conf."
 [ -f "$MODEL" ] || die "no such model file: $MODEL"
 [ -z "$MMPROJ" ] || [ -f "$MMPROJ" ] || die "no such image encoder file: $MMPROJ"
-for v in ${VRAM_MIB:+VRAM_MIB} LEAVE_MIB CTX DRAFT COPIES PORT; do [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number, not '${!v}'."; done
+for v in ${VRAM_MIB:+VRAM_MIB} LEAVE_MIB GIVE_BACK CTX DRAFT COPIES PORT; do [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number, not '${!v}'."; done
 
 # the card with the most memory, as an integrated GPU has little of its own
 total=${VRAM_MIB:-0}
@@ -27,8 +27,10 @@ vram=$(( total - LEAVE_MIB ))
 
 # the engine takes the first of two equal flags, so the ones given here go before those of the file
 show=0; if [ "${1:-}" = --show ]; then show=1; shift; fi
-args=(serve "$MODEL" "$@" --port="$PORT" --ctx="$CTX" --vram="$vram" --pin --draft="$DRAFT" --draft-vocab=65536 --copies="$COPIES")
+args=(serve "$MODEL" "$@" --port="$PORT" --ctx="$CTX" --vram="$vram" --pin --draft="$DRAFT" --draft-vocab=65536 --copies="$COPIES" --give-back="$GIVE_BACK")
 [ -z "$MMPROJ" ] || args+=(--mmproj="$MMPROJ")
 if (( show )); then printf '%q ' "$bin" "${args[@]}"; echo; exit 0; fi
-echo "card: $total MiB, $vram for the engine, $LEAVE_MIB left for everything else"
+shared=", more when other programs need it"
+case " ${args[*]} " in *' --give-back=0 '*) shared='' ;; esac
+echo "card: $total MiB, $vram for the engine, $LEAVE_MIB left for everything else$shared"
 exec "$bin" "${args[@]}"

@@ -20,6 +20,8 @@ Elbowroom is under the [MIT licence](LICENSE). It stands on the work of others.
 
 **[Strata](https://github.com/Niko1221/Strata)**: the first idea for an engine of this kind. No code of it is used.
 
+**[SmallTide](https://github.com/raspy135/SmallTide)** (MIT, Copyright (c) 2026 Ryan Kojima): the idea of giving card memory back to other programs while the engine runs. No code of it is used.
+
 **Radiance** by StillDeadcode (Apache 2.0; its page is no longer online): its published R9700 results were a reason to believe this could work. No code of it is used.
 
 The MIT licence's text, which covers the parts that follow llama.cpp, is the one in [LICENSE](LICENSE), with the copyright line given above.

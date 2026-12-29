@@ -4,6 +4,8 @@ A local inference engine for one model, **Qwen4-35B-A3B**, on one AMD RDNA 4 car
 
 The Q6 files are 49 GiB, the Q5 files 40, and a 16 GB card cannot hold either. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
 
+**It makes room while it runs.** Open a browser or start a video, and the engine hands card memory over, even in the middle of a reply. Once the memory is free again, it takes it back. No restart, and the reply keeps its words; it only comes a little slower meanwhile. [How it shares the card](#sharing-the-card)
+
 It is a chat server with an OpenAI-style API, so editors and agents that talk to a local llama.cpp server can talk to it. It takes tool calls and images.
 
 Built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM and PCIe 5 x16, on Fedora and in an Ubuntu container. Reports from other setups are welcome.
@@ -15,8 +17,9 @@ Built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM and PCIe 5 
 | Model | Qwen4-35B-A3B, Unsloth's UD-Q6_K_XL or UD-Q5_K_XL, [as published](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF). [Which one?](#q6-or-q5) |
 | Replies | about 120 tokens/s with Q6 and 125 with Q5 over a mix of code, prose and reasoning (roughly 100 to 160 by kind of text) |
 | Reading a prompt | about 3,000 tokens/s for prompts of 7,000 to 15,000 tokens |
+| Sharing the card | gives memory to other programs within a fraction of a second, and takes it back after 30 quiet seconds. On by default |
 | Context | up to 131,072 tokens |
-| Card memory | 14,256 MiB of 16,304 by default |
+| Card memory | at most 14,256 MiB of 16,304 by default, less while other programs need it |
 | RAM | held in place while it runs: 24.6 GiB for the experts of Q6, 22.5 for those of Q5. The server needs up to 1.6 GiB more |
 | Accuracy | close to llama.cpp on the same files: with Q6 the same top token on 95.0% of 24,564 positions, where two batch sizes of llama.cpp agree on 95.1%; with Q5 94.9 and 95.2% |
 
@@ -81,6 +84,7 @@ The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b`. 
 | setting | default | what it does |
 |---|---|---|
 | `LEAVE_MIB` | 2048 | card memory left for everything else, in MiB. The engine gets the rest; 0 gives it the whole card |
+| `GIVE_BACK` | 512 | when other programs need more than that, the engine gives them card memory so that this many MiB stay free. 0 turns it off. See [below](#sharing-the-card) |
 | `CTX` | 131072 | the longest context, in tokens. Memory for it is taken as it grows |
 | `DRAFT` | 3 | tokens guessed ahead per step, 0 to 3. They change the speed, not the reply |
 | `COPIES` | 16 | states kept in RAM to go back in a conversation without reading it all again, 63 MiB each. The installer sets 4 on a 32 GB machine |
@@ -90,13 +94,22 @@ The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b`. 
 
 A lower `LEAVE_MIB` gains perhaps 3 to 5% on a 16 GB card, and risks stutter when another program needs the memory. By our sums a 32 GB card holds every Q6 expert at once.
 
+### Sharing the card
+
+You can open a browser or play a video while the server runs. The engine looks at the card ten times a second, also in the middle of a reply. When less than `GIVE_BACK` MiB are free, it drops some experts from the card at once. It takes the room back once the memory has stayed free for 30 seconds, about 100 MiB a second.
+
+- **The words of a reply do not change, only its speed.** In a conversation of 60 turns, replies were 4% slower on average while another program kept taking and freeing 2 to 2.8 GB. With nothing else asking for memory the speed is the same.
+- **Not for games.** Even a light one took 1.4 GB within a second, faster than the engine can follow. Stop the server first.
+- **It has a floor.** The engine keeps 32 experts per layer, and what a long conversation or an image needs, up to the limit that `LEAVE_MIB` sets.
+- **On a card nothing else uses,** set `LEAVE_MIB=0` and `GIVE_BACK=0`. Otherwise the engine keeps 512 MiB free for nobody.
+
 ## Small enough to audit
 
 You should be able to trust what you run. Elbowroom is kept small on purpose, so that one person can audit it, with or without an LLM's help.
 
 | what | what you will find |
 |---|---|
-| Size | 18,600 lines of Rust (2,900 are checks and measurements), 3,500 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
+| Size | 19,200 lines of Rust (3,000 are checks and measurements), 3,500 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
 | Dependencies | 13 small image reading packages |
 | Network | No outgoing connections. The server listens on `127.0.0.1` only |
 | Files | The server writes none by default. Two debug variables can save conversations: `ELBOW_PROMPT_IDS` and `ELBOW_DRAFT_PROBE_OUT` |

@@ -141,7 +141,7 @@ const USAGE: &str = "usage:
                                           unless given. More is faster (4096 takes about a sixth longer); a copy is
                                           kept and a closed connection is seen only between two reads.
                                           --give-back: with --vram, experts leave the card while other programs need
-                                          its memory, so that 512 MiB (or as many as given) stay free
+                                          its memory, so that 512 MiB (or as many as given) stay free; 0: they do not
                                           --no-warm-up: do not write a short reply for nobody before the first
                                           request; the first reply is then about half a second slower
   elbowroom converse <model.gguf> <conversation file>... [--n=N] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--give-back[=MiB]] [--draft-vocab=N]
@@ -232,7 +232,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let real = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('=')?.parse::<f32>().ok());
-    let give_back = value("--give-back").or(flag("--give-back").then_some(give_back::RESERVE_MIB));
+    let give_back = value("--give-back").or(flag("--give-back").then_some(give_back::RESERVE_MIB)).filter(|&mib| mib > 0);
     let sample = sample::SampleOpts {
         on: flag("--sample"),
         temp: real("--temp"),

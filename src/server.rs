@@ -1014,9 +1014,10 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
         Some(mib) => GpuForward::new_elastic(&m, o.n_ctx, mib.saturating_sub(VRAM_NOT_BUFFERS_MIB) << 20, o.pin)?,
         None => GpuForward::new(&m, o.n_ctx, o.n_slots, o.pin)?,
     };
-    if let Some(mib) = o.give_back {
-        fwd.share_card(mib << 20)?;
-    }
+    let shares = match o.give_back {
+        Some(mib) => fwd.share_card(mib << 20)?,
+        None => false,
+    };
     if o.draft > 0 {
         fwd.enable_mtp(o.n_ctx)?;
         fwd.set_draft_vocab(o.draft_vocab);
@@ -1059,7 +1060,7 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
         ignored: String::new(),
         eye,
     };
-    if o.give_back.is_none() {
+    if !shares {
         for conn in listener.incoming() {
             engine.take(conn)?;
         }

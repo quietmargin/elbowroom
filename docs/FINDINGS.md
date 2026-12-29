@@ -106,6 +106,9 @@ With all of them, prompts of 7,000 to 15,000 tokens are read at 3,038 to 3,149 t
 - **Selecting attention blocks by comparing each with every other** cost 14 ms a round at 53,000 tokens. A histogram over the key's bytes made it flat.
 - **Page-locked experts were in RAM twice,** once in the page cache. Giving the file's pages back freed over 20 GB and shortened the pauses seen when a desktop program wants memory.
 - **The driver pauses the queue now and then** when the machine is short of memory. That shows as a slow moment in a reply.
+- **The driver evicts before the card is full.** With some 190 MiB still free it began to move other programs' memory to RAM. That is why the engine keeps 512 MiB free when it shares the card.
+- **How fast programs take memory.** A browser and videos: at most 241 MiB in 0.1 s and 553 in a second. A light game: 1,388 in a second. One desktop, two runs.
+- **The image encoder needs looks of its own.** It takes about a second for a large image. Without a look in that time, another program growing by 900 MiB left 181 to 208 MiB free, and up to 121 MiB of other programs were evicted. With one before each block, 266 to 391 MiB and nothing evicted. The waits this needs cost no time that could be measured.
 
 ## What the checks can see
 
@@ -135,7 +138,7 @@ Faults put into the kernels on purpose, and which check noticed. `check-exact` c
 
 In the order we would try it:
 
-1. Run it as it is with `LEAVE_MIB=2048`. By our sums about 30 GB holds every Q6 expert at a short context.
+1. Run it as it is with `LEAVE_MIB=2048`, and `GIVE_BACK=0` for steady figures. By our sums about 30 GB holds every Q6 expert at a short context.
 2. See where the time goes with `ELBOW_PROFILE=1`. The estimate of 190 tokens/s says memory bandwidth, then launches.
 3. Try more drafted tokens, and DFlash2. Both lost here mainly for want of memory.
 
