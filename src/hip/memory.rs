@@ -1,13 +1,13 @@
 //! Memory: buffers on the card, page-locked and shared memory on the host, and how much of the card is in use.
 
 use super::args::{Arg, Plain};
-use super::driver::{card_used, release_time, release_usual};
 use super::ffi::{
-    hipFree, hipHostFree, hipHostGetDevicePointer, hipHostMalloc, hipMalloc, hipMemGetInfo, hipMemcpy, hipMemset, HIP_MEMCPY_DEVICE_TO_DEVICE,
-    HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
+    hipDeviceGetPCIBusId, hipFree, hipHostFree, hipHostGetDevicePointer, hipHostMalloc, hipMalloc, hipMemGetInfo, hipMemcpy, hipMemset,
+    HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
 };
 use super::{check, need, Gpu};
-use std::ffi::c_void;
+use crate::system::card::{release_time, release_usual, used};
+use std::ffi::{c_char, c_void, CStr};
 use std::ptr;
 
 static ALLOCATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -30,6 +30,16 @@ static FREED: std::sync::Mutex<(Option<usize>, usize, usize, Option<std::time::I
 static FREE_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static FREE_WAIT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Where the card the runtime uses sits on the PCI bus, as the system writes it: `0000:03:00.0`.
+pub fn pci_address() -> Option<String> {
+    let mut id = [0 as c_char; 32];
+    // SAFETY: the runtime writes at most the length given.
+    if unsafe { hipDeviceGetPCIBusId(id.as_mut_ptr(), id.len() as i32, 0) } != 0 {
+        return None;
+    }
+    Some(CStr::from_bytes_until_nul(&id.map(|c| c as u8)).ok()?.to_str().ok()?.to_lowercase())
+}
 
 /// Waits of `wait_freed` so far, and their seconds.
 pub fn free_waits() -> (usize, f64) {
@@ -54,7 +64,7 @@ fn wait_freed() {
             // what the card should hold once they are gone, with some room for what else uses the card
             let want = (base + made).saturating_sub(freed) + (16 << 20);
             let most = release_time(freed);
-            while card_used().is_some_and(|u| u > want) && last.elapsed() < most {
+            while used().is_some_and(|u| u > want) && last.elapsed() < most {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
@@ -270,7 +280,7 @@ impl<T: Plain> Drop for DevBuf<T> {
             if bytes >= FREE_WAIT_MIN {
                 let mut freed = FREED.lock().unwrap();
                 if freed.1 == 0 {
-                    freed.0 = card_used();
+                    freed.0 = used();
                 }
                 freed.1 += bytes;
                 freed.3 = Some(std::time::Instant::now());

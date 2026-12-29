@@ -1,5 +1,9 @@
-//! Read-only mapping of a file, and the hints to the system that go with it.
+//! Read-only mapping of a file, and the hints to the system that go with it. For Linux.
 //! With `hip/` the only module that may use `unsafe`.
+//!
+//! The model is larger than some machines' RAM and its experts are copied to page-locked memory, so what the engine
+//! needs beside the mapping itself is `release`: without it the experts are in RAM twice. The two hints may do nothing
+//! on another system, but the bytes must be right whatever was released.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
@@ -108,5 +112,15 @@ mod tests {
         will_need(&map.bytes()[PAGE + 5..2 * PAGE]);
         will_need(&[]);
         assert!(map.bytes() == data);
+    }
+
+    #[test]
+    fn a_file_that_is_missing_or_empty_is_an_error() {
+        let path = std::env::temp_dir().join(format!("elbowroom-empty-{}", std::process::id()));
+        assert!(Mmap::open(&path).is_err());
+        std::fs::write(&path, b"").unwrap();
+        let empty = Mmap::open(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(empty.is_err());
     }
 }

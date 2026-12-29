@@ -15,7 +15,7 @@ zune-jpeg = "0.5.17"
 name = "elbowroom"
 path = "src/main.rs"
 
-# `unsafe` stays in src/hip/ and src/mmap.rs, which allow it at their top.
+# `unsafe` stays in src/hip/ and src/system/file.rs, which allow it at their top.
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"

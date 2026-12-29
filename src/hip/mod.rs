@@ -4,7 +4,7 @@
 //!
 //! Here are the card, its kernels and `launch`. The wrappers are in files named as those of `kernels/`.
 //!
-//! This folder is the only place besides `mmap.rs` that may use `unsafe`. The wrappers check the sizes of the buffers
+//! This folder is the only place besides `system/file.rs` that may use `unsafe`. The wrappers check the sizes of the buffers
 //! they are given. What they cannot check, and their callers answer for:
 //! - a `Kernel` is the one the wrapper names: one with other parameters is refused, one with the same is not;
 //! - a view (`DevBuf::slice`, `Shared::dev`) is not used after the buffer it looks into is gone (*);
@@ -18,7 +18,6 @@
 mod args;
 mod attention;
 mod bench;
-mod driver;
 mod engram;
 mod expert_products;
 mod experts;
@@ -30,10 +29,9 @@ mod products;
 mod vision;
 
 pub use bench::{bench_free, bench_launch, bench_merge, bench_mv, bench_overlap, bench_q6, selftest};
-pub use driver::{card_total, card_used, release_time, RESERVE_MIB};
 pub use expert_products::{mvw_q6_name, MVS_MIN};
 pub use hc::LayerOut;
-pub use memory::{allocated, free_waits, take_peak, DevBuf, Pinned, Ring, Shared, RING};
+pub use memory::{allocated, free_waits, pci_address, take_peak, DevBuf, Pinned, Ring, Shared, RING};
 pub use products::{regroup, regroup_glu};
 
 use args::{Arg, Param, MAX_ARGS, SIGNATURES};

@@ -1,5 +1,5 @@
-//! How much card memory the engine may take while other programs want some too. Counts go in, a size comes out:
-//! nothing here reads the card, the clock or a setting.
+//! How much card memory the engine may take while other programs want some too. The room on the card goes
+//! in, a size comes out: nothing here reads the card, the clock or a setting. `system::card` finds the room.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -10,8 +10,6 @@ pub const LOOK_EVERY: Duration = Duration::from_millis(100);
 /// What the rule goes by. Sizes in bytes.
 #[derive(Clone, Copy)]
 pub struct Rule {
-    /// memory of the card
-    pub total: usize,
     /// the engine never takes more than this
     pub limit: usize,
     /// what stays free for the next thing another program asks for
@@ -20,23 +18,13 @@ pub struct Rule {
     pub chunk: usize,
     /// the engine grows into what was free for this long without a break
     pub quiet: Duration,
-    /// the longest the card may go on counting so many bytes after they were given back, see `hip::release_time`
-    pub release: fn(usize) -> Duration,
-}
-
-/// The counts at one moment. Sizes in bytes.
-#[derive(Clone, Copy)]
-pub struct Look {
-    /// time since any fixed start
-    pub at: Duration,
-    /// what the card holds, by the driver's count
-    pub card_used: usize,
-    /// the engine's own buffers, see `hip::allocated`. What the runtime takes besides counts as another program's
-    pub engine: usize,
 }
 
 /// At least this long between two chunks, so that growing never holds up a reply for long.
 const GROW_EVERY: Duration = Duration::from_secs(1);
+
+/// After so long without a look nobody knows what stayed free, and the quiet time starts again.
+const UNSEEN: Duration = Duration::from_secs(5);
 
 /// Shrinks at once by all that is missing; grows slowly, and only into memory that has stayed free.
 pub struct GiveBack {
@@ -44,40 +32,33 @@ pub struct GiveBack {
     budget: usize,
     /// what the engine could have had at each look, back to the last one `quiet` ago or more
     rooms: VecDeque<(Duration, usize)>,
-    /// the engine's size at each look, as long as the card may still count it; the last is the size now
-    sizes: VecDeque<(Duration, usize)>,
     grown: Duration,
 }
 
 impl GiveBack {
     pub fn new(rule: Rule) -> GiveBack {
-        GiveBack { rule, budget: rule.limit, rooms: VecDeque::new(), sizes: VecDeque::new(), grown: Duration::ZERO }
+        GiveBack { rule, budget: rule.limit, rooms: VecDeque::new(), grown: Duration::ZERO }
     }
 
-    /// The bytes the engine may take from now on; what it cannot do without is the caller's part. Looks come in the order of their times.
-    pub fn look(&mut self, l: Look) -> usize {
-        let Rule { total, limit, reserve, chunk, quiet, release } = self.rule;
-        // The card counts a freed buffer for a while longer. Taken for another program's, it would make the engine
-        // shrink a second time for the same need.
-        self.sizes.push_back((l.at, l.engine));
-        while self.sizes.len() > 1 && l.at >= self.sizes[1].0 + release(self.sizes[0].1.saturating_sub(self.sizes[1].1)) && l.at > self.sizes[1].0 {
-            self.sizes.pop_front();
+    /// The bytes the engine may take from now on; what it cannot do without is the caller's part. `room`: see
+    /// `system::card::Room`. Looks come in the order of their times `at`.
+    pub fn look(&mut self, at: Duration, room: usize) -> usize {
+        let Rule { limit, reserve, chunk, quiet } = self.rule;
+        let room = room.saturating_sub(reserve);
+        if self.rooms.back().is_some_and(|last| at.saturating_sub(last.0) >= UNSEEN) {
+            self.rooms.clear();
         }
-        let engine = self.sizes.iter().map(|s| s.1).max().unwrap_or(l.engine);
-        let others = l.card_used.saturating_sub(engine);
-        let room = total.saturating_sub(others + reserve);
-
-        self.rooms.push_back((l.at, room));
-        while self.rooms.len() > 1 && l.at.saturating_sub(self.rooms[1].0) >= quiet {
+        self.rooms.push_back((at, room));
+        while self.rooms.len() > 1 && at.saturating_sub(self.rooms[1].0) >= quiet {
             self.rooms.pop_front();
         }
         if room < self.budget {
             self.budget = room;
-        } else if l.at.saturating_sub(self.rooms[0].0) >= quiet && l.at.saturating_sub(self.grown) >= GROW_EVERY {
+        } else if at.saturating_sub(self.rooms[0].0) >= quiet && at.saturating_sub(self.grown) >= GROW_EVERY {
             let stayed = self.rooms.iter().map(|r| r.1).min().unwrap_or(0).min(limit);
             if stayed >= self.budget + chunk {
                 self.budget += chunk;
-                self.grown = l.at;
+                self.grown = at;
             } else if stayed == limit {
                 // the last step up to the limit is smaller than a chunk
                 self.budget = limit;
@@ -90,20 +71,19 @@ impl GiveBack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::system::card::Counted;
 
     const MIB: usize = 1 << 20;
-    const RULE: Rule = Rule {
-        total: 16000 * MIB,
-        limit: 14000 * MIB,
-        reserve: 500 * MIB,
-        chunk: 100 * MIB,
-        quiet: Duration::from_secs(30),
-        release: |freed| Duration::from_micros(50_000 + 60 * (freed / MIB) as u64),
-    };
+    const RULE: Rule = Rule { limit: 14000 * MIB, reserve: 500 * MIB, chunk: 100 * MIB, quiet: Duration::from_secs(30) };
+
+    fn card() -> Counted {
+        Counted::new(16000 * MIB, |freed| Duration::from_micros(50_000 + 60 * (freed / MIB) as u64))
+    }
 
     /// The rule with an engine that follows it at once and a card whose count follows the engine a look later.
     struct Bench {
         rule: GiveBack,
+        card: Counted,
         ms: u64,
         engine: usize,
         /// what the card still counts for the engine
@@ -112,15 +92,16 @@ mod tests {
 
     impl Bench {
         fn new() -> Bench {
-            Bench { rule: GiveBack::new(RULE), ms: 0, engine: 14000, held: 14000 }
+            Bench { rule: GiveBack::new(RULE), card: card(), ms: 0, engine: 14000, held: 14000 }
         }
 
         /// One look with other programs at `others`; the budget in MiB.
         fn look(&mut self, others: usize) -> usize {
-            let l = Look { at: Duration::from_millis(self.ms), card_used: (others + self.held) * MIB, engine: self.engine * MIB };
+            let at = Duration::from_millis(self.ms);
+            let room = self.card.room(at, (others + self.held) * MIB, self.engine * MIB);
             self.ms += 100;
             self.held = self.engine;
-            self.engine = self.rule.look(l) / MIB;
+            self.engine = self.rule.look(at, room) / MIB;
             self.engine
         }
 
@@ -152,11 +133,14 @@ mod tests {
 
     #[test]
     fn waits_for_a_size_that_changed_since_a_look_long_ago() {
-        let mut rule = GiveBack::new(RULE);
-        let look = |at, engine: usize, held: usize| Look { at: Duration::from_millis(at), card_used: (1500 + held) * MIB, engine: engine * MIB };
-        rule.look(look(0, 14000, 14000));
+        let (mut rule, mut card) = (GiveBack::new(RULE), card());
+        let mut look = |ms, engine: usize, held: usize| {
+            let at = Duration::from_millis(ms);
+            rule.look(at, card.room(at, (1500 + held) * MIB, engine * MIB)) / MIB
+        };
+        look(0, 14000, 14000);
         // the engine gave 2000 MiB back itself, for a longer context, just before a look that came late
-        assert_eq!(rule.look(look(5000, 12000, 14000)) / MIB, 14000);
+        assert_eq!(look(5000, 12000, 14000), 14000);
     }
 
     #[test]
@@ -210,8 +194,8 @@ mod tests {
 
     #[test]
     fn counts_that_do_not_fit_together_do_no_harm() {
-        let mut rule = GiveBack::new(RULE);
-        assert_eq!(rule.look(Look { at: Duration::ZERO, card_used: 0, engine: 14000 * MIB }), RULE.limit);
-        assert_eq!(rule.look(Look { at: Duration::from_millis(100), card_used: 99000 * MIB, engine: 0 }), 0);
+        let (mut rule, mut card, later) = (GiveBack::new(RULE), card(), Duration::from_millis(100));
+        assert_eq!(rule.look(Duration::ZERO, card.room(Duration::ZERO, 0, 14000 * MIB)), RULE.limit);
+        assert_eq!(rule.look(later, card.room(later, 99000 * MIB, 0)), 0);
     }
 }

@@ -22,13 +22,23 @@ Set the target with `ELBOW_GPU_ARCH=gfx1100 cargo build --release`.
 
 **The dot product.** Everything goes through one helper, `dp4a` in `kernels/common.hip`. RDNA 2 has `sdot4` and `udot4` but not the mixed form; the usual trick is to shift the unsigned side and correct the sum.
 
-## The graphics driver
+## The operating system and the graphics driver
 
-What the engine knows of the driver is in **`src/hip/driver.rs`**: two counts and three numbers. The rule that gives card memory to other programs (`src/give_back.rs`) gets them handed in and reads nothing itself, so its tests and `give-back-replay` run without a card.
+Apart from the runtime, everything the engine asks of a system is in **`src/system/`**, three small files. Each says what its functions promise.
 
-| what | now, for amdgpu on Linux | how to find it elsewhere |
+| file | what it promises | without it |
 |---|---|---|
-| `card_total`, `card_used` | the card's memory and what all programs hold of it, from `/sys` | another source per driver. Not the runtime's own count: it takes a freed buffer off at once |
+| `card.rs`, `room` | the bytes the engine could have on the card now, while other programs use it too | the engine says so and does not share the card |
+| `card.rs`, `used` | what all programs hold of the card together. Not the runtime's own count, which takes a freed buffer off at once | the engine waits a fixed time for memory it has freed |
+| `file.rs` | the model file as bytes, read when touched, and parts of it dropped from RAM again | needed. The two hints in it may do nothing, but without the dropping the experts are in RAM twice |
+| `process.rs` | a figure that is printed | 0 |
+
+**To add a driver,** write a `Room` for it. One that counts for all programs together can use `Counted`, as amdgpu does; one that gives each program a budget returns that budget. Then put its readings through `shares_well` in `src/system/simulated.rs`. The simulated drivers there test the engine's side. They cannot show that a real driver behaves as we think, so a port stays experimental until it has run on one.
+
+**The numbers in `card.rs` are measured,** on an RX 9070 XT with amdgpu:
+
+| what | now | how to find it elsewhere |
+|---|---|---|
 | `release_time` | a freed buffer is gone from the count after 50 ms + 60 µs a MiB at the latest | `bench-free`, idle and with the card busy |
 | `release_usual` | 25 µs a MiB, for when there is no count | `bench-free` |
 | `RESERVE_MIB` | 512 stay free; the driver evicted other programs' memory with about 190 left | `tools/card-memory.py` while you open what you usually have open; it reads amdgpu's files, so another driver needs its own reader there too |
@@ -41,9 +51,9 @@ Unattempted so far. The kernels should not need a change, since AMD's HIP exists
 
 | part | now | on Windows |
 |---|---|---|
-| `src/mmap.rs` | `mmap`, `madvise`, `posix_fadvise` for the model file | `CreateFileMapping`, `PrefetchVirtualMemory`, and a way to give the file's pages back |
-| `src/hip/driver.rs` | the card's memory in use, from the Linux driver, and [how that driver behaves](#the-graphics-driver) | without the count the engine waits a fixed time for freed memory and does not share the card with other programs. That is enough to start; a real count needs DXGI |
-| `src/generate.rs` | page faults from `/proc` | only a printed figure, 0 without it |
+| `src/system/file.rs` | `mmap`, `madvise`, `posix_fadvise` for the model file | `CreateFileMapping`, `PrefetchVirtualMemory`, and a way to give the file's pages back |
+| `src/system/card.rs` | the card's memory in use, from the Linux driver, and [how that driver behaves](#the-operating-system-and-the-graphics-driver) | it can be left out to start. Later DXGI, which gives each program a budget; the simulated `Budget` is our guess at it |
+| `src/system/process.rs` | page faults from `/proc` | only a printed figure, 0 without it |
 | `build.rs` | the kit's Linux layout and library name | AMD publishes the same kit, same versions, as Windows wheels; their layout is unchecked |
 | `install.sh`, `run.sh`, `tools/*.sh` | bash, `/sys`, `/proc` | PowerShell, with `VRAM_MIB` set |
 

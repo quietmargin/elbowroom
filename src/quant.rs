@@ -239,7 +239,7 @@ impl<'a> Matrix<'a> {
     /// Asks the system to start reading the rows from disk, if they are in a mapped file and not in memory.
     /// It does not wait: reads of many rows overlap, and a later `row` waits only for what is still on its way.
     pub fn will_need(&self, rows: impl Iterator<Item = usize>) {
-        rows.for_each(|r| crate::mmap::will_need(self.row(r)));
+        rows.for_each(|r| crate::system::file::will_need(self.row(r)));
     }
 
     /// The values of a row.

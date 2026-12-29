@@ -12,7 +12,7 @@ use crate::engram::{self, EngramState};
 use crate::ffn;
 use crate::gdn::{self, GdnState};
 use crate::gguf::Gguf;
-use crate::give_back::{GiveBack, Look, Rule, LOOK_EVERY};
+use crate::give_back::{GiveBack, Rule, LOOK_EVERY};
 use crate::gpu_attn::{AttnKernels, AttnWide, GpuAttn};
 use crate::gpu_engram::{EngramKernels, GpuEngram};
 use crate::gpu_ffn::{FfnKernels, FfnWide, GpuFfn};
@@ -300,6 +300,7 @@ const LEAST_SLOTS: usize = 32;
 /// Card memory given back to other programs, see `GpuForward::share_card`.
 struct Sharing {
     rule: GiveBack,
+    card: Box<dyn crate::system::card::Room>,
     start: std::time::Instant,
     /// when the card was last looked at
     looked: Option<std::time::Instant>,
@@ -322,7 +323,9 @@ impl Sharing {
             return None;
         }
         self.looked = Some(std::time::Instant::now());
-        Some(self.rule.look(Look { at: self.start.elapsed(), card_used: crate::hip::card_used()?, engine: crate::hip::allocated() }))
+        let at = self.start.elapsed();
+        let room = self.card.room(at, crate::hip::allocated())?;
+        Some(self.rule.look(at, room))
     }
 }
 
@@ -549,12 +552,13 @@ impl<'a> GpuForward<'a> {
     pub fn share_card(&mut self, reserve: usize) -> Result<bool, String> {
         let chunk = self.banks.chunk_bytes();
         let el = self.elastic.as_mut().ok_or("card memory can only be given back with --vram")?;
-        let (Some(total), Some(_)) = (crate::hip::card_total(), crate::hip::card_used()) else {
+        let Some(card) = crate::system::card::room() else {
             eprintln!("card memory is not given back to other programs: the driver's count of it cannot be read");
             return Ok(false);
         };
         el.sharing = Some(Sharing {
-            rule: GiveBack::new(Rule { total, limit: el.limit, reserve, chunk, quiet: std::time::Duration::from_secs(30), release: crate::hip::release_time }),
+            rule: GiveBack::new(Rule { limit: el.limit, reserve, chunk, quiet: std::time::Duration::from_secs(30) }),
+            card,
             start: std::time::Instant::now(),
             looked: None,
             jumps: std::env::var("ELBOW_BUDGET_JUMPS").ok().and_then(|v| v.parse().ok()).map(|seed: u64| seed.max(1)),

@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::mmap::Mmap;
+use crate::system::file::Mmap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {

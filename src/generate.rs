@@ -259,13 +259,6 @@ pub fn same_text(model_path: &str, trace_path: &str, other_path: &str) -> Result
     Ok(())
 }
 
-/// Page faults of this process so far that had to read from disk (majflt of /proc/self/stat), 0 if unknown.
-fn major_faults() -> u64 {
-    let stat = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
-    // the fields after the process name, which may hold spaces: state is the first, majflt the tenth
-    stat.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(9)?.parse().ok()).unwrap_or(0)
-}
-
 /// One request of a conversation: what was generated and how.
 pub struct Reply {
     /// every token chosen, the end token included if one came
@@ -586,7 +579,7 @@ pub fn converse(
             let t_prompt = start.elapsed().as_secs_f64();
 
             fwd.take_profile(1.0);
-            let faults = major_faults();
+            let faults = crate::system::process::disk_faults();
             let r = reply(&mut fwd, logits, n_predict, draft, &end, &mut ctx, &mut sampler, None, &mut |_| true)?;
             // what a client gets: the text after the reasoning, without the end token
             let shown = &r.tokens[..r.tokens.len() - r.ended as usize];
@@ -629,7 +622,7 @@ pub fn converse(
                     .collect::<Vec<_>>()
                     .join(", "),
                 1e3 * (r.seconds - spent.iter().map(|s| s.0).sum::<f64>()) / per,
-                (major_faults() - faults) as f64 / per
+                (crate::system::process::disk_faults() - faults) as f64 / per
             );
             fwd.take_profile(steps.max(1) as f64);
             conv_tokens += r.tokens.len();

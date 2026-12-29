@@ -2,8 +2,9 @@
 //! programs asking for what they asked for then. Needs neither the card nor a model.
 
 use crate::generate::VRAM_NOT_BUFFERS_MIB;
-use crate::give_back::{GiveBack, Look, Rule};
+use crate::give_back::{GiveBack, Rule};
 use crate::json::Json;
+use crate::system::card::{release_time, Counted};
 use std::time::Duration;
 
 const MIB: usize = 1 << 20;
@@ -50,14 +51,8 @@ pub fn run(path: &str, leave: usize, reserve: usize, quiet: usize, every: usize)
     let log = read_log(&text).map_err(|e| format!("{path}: {e}"))?;
     let limit = log.total.checked_sub((leave + VRAM_NOT_BUFFERS_MIB) * MIB).ok_or("--leave is more than the card has")?;
     let floor = limit.saturating_sub(MOST_CHUNKS * CHUNK);
-    let mut rule = GiveBack::new(Rule {
-        total: log.total,
-        limit,
-        reserve: reserve * MIB,
-        chunk: CHUNK,
-        quiet: Duration::from_secs(quiet as u64),
-        release: crate::hip::release_time,
-    });
+    let mut rule = GiveBack::new(Rule { limit, reserve: reserve * MIB, chunk: CHUNK, quiet: Duration::from_secs(quiet as u64) });
+    let mut card = Counted::new(log.total, release_time);
 
     println!(
         "{path}: {} samples; the engine's buffers at most {} MiB, {reserve} kept free, a look every {:.1} s",
@@ -84,7 +79,8 @@ pub fn run(path: &str, leave: usize, reserve: usize, quiet: usize, every: usize)
         if i % every.max(1) == 0 {
             // never more than the card has: what does not fit there is not in its count
             let card_used = (wanted + RUNTIME + limit - held * CHUNK).min(log.total);
-            let budget = rule.look(Look { at: Duration::from_secs_f64(t), card_used, engine }).max(floor);
+            let at = Duration::from_secs_f64(t);
+            let budget = rule.look(at, card.room(at, card_used, engine)).max(floor);
             let next = (limit - budget).div_ceil(CHUNK);
             if next != chunks {
                 println!("  {t:6.1} s  others {:5}  the engine {:5} -> {:5} MiB", wanted / MIB, engine / MIB, (limit - next * CHUNK) / MIB);
