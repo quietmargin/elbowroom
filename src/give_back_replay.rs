@@ -50,7 +50,14 @@ pub fn run(path: &str, leave: usize, reserve: usize, quiet: usize, every: usize)
     let log = read_log(&text).map_err(|e| format!("{path}: {e}"))?;
     let limit = log.total.checked_sub((leave + VRAM_NOT_BUFFERS_MIB) * MIB).ok_or("--leave is more than the card has")?;
     let floor = limit.saturating_sub(MOST_CHUNKS * CHUNK);
-    let mut rule = GiveBack::new(Rule { total: log.total, limit, reserve: reserve * MIB, chunk: CHUNK, quiet: Duration::from_secs(quiet as u64) });
+    let mut rule = GiveBack::new(Rule {
+        total: log.total,
+        limit,
+        reserve: reserve * MIB,
+        chunk: CHUNK,
+        quiet: Duration::from_secs(quiet as u64),
+        release: crate::hip::release_time,
+    });
 
     println!(
         "{path}: {} samples; the engine's buffers at most {} MiB, {reserve} kept free, a look every {:.1} s",

@@ -4,9 +4,6 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-/// MiB kept free unless a setting says otherwise.
-pub const RESERVE_MIB: usize = 512;
-
 /// The time between two looks at the card.
 pub const LOOK_EVERY: Duration = Duration::from_millis(100);
 
@@ -23,6 +20,8 @@ pub struct Rule {
     pub chunk: usize,
     /// the engine grows into what was free for this long without a break
     pub quiet: Duration,
+    /// the longest the card may go on counting so many bytes after they were given back, see `hip::release_time`
+    pub release: fn(usize) -> Duration,
 }
 
 /// The counts at one moment. Sizes in bytes.
@@ -38,11 +37,6 @@ pub struct Look {
 
 /// At least this long between two chunks, so that growing never holds up a reply for long.
 const GROW_EVERY: Duration = Duration::from_secs(1);
-
-/// The longest the card may go on counting `freed` bytes after they were given back, as in `hip::memory`.
-fn release_time(freed: usize) -> Duration {
-    Duration::from_micros(50_000 + 60 * (freed >> 20) as u64)
-}
 
 /// Shrinks at once by all that is missing; grows slowly, and only into memory that has stayed free.
 pub struct GiveBack {
@@ -62,11 +56,11 @@ impl GiveBack {
 
     /// The bytes the engine may take from now on; what it cannot do without is the caller's part. Looks come in the order of their times.
     pub fn look(&mut self, l: Look) -> usize {
-        let Rule { total, limit, reserve, chunk, quiet } = self.rule;
+        let Rule { total, limit, reserve, chunk, quiet, release } = self.rule;
         // The card counts a freed buffer for a while longer. Taken for another program's, it would make the engine
         // shrink a second time for the same need.
         self.sizes.push_back((l.at, l.engine));
-        while self.sizes.len() > 1 && l.at >= self.sizes[1].0 + release_time(self.sizes[0].1.saturating_sub(self.sizes[1].1)) && l.at > self.sizes[1].0 {
+        while self.sizes.len() > 1 && l.at >= self.sizes[1].0 + release(self.sizes[0].1.saturating_sub(self.sizes[1].1)) && l.at > self.sizes[1].0 {
             self.sizes.pop_front();
         }
         let engine = self.sizes.iter().map(|s| s.1).max().unwrap_or(l.engine);
@@ -98,7 +92,14 @@ mod tests {
     use super::*;
 
     const MIB: usize = 1 << 20;
-    const RULE: Rule = Rule { total: 16000 * MIB, limit: 14000 * MIB, reserve: 500 * MIB, chunk: 100 * MIB, quiet: Duration::from_secs(30) };
+    const RULE: Rule = Rule {
+        total: 16000 * MIB,
+        limit: 14000 * MIB,
+        reserve: 500 * MIB,
+        chunk: 100 * MIB,
+        quiet: Duration::from_secs(30),
+        release: |freed| Duration::from_micros(50_000 + 60 * (freed / MIB) as u64),
+    };
 
     /// The rule with an engine that follows it at once and a card whose count follows the engine a look later.
     struct Bench {

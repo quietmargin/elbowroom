@@ -554,7 +554,7 @@ impl<'a> GpuForward<'a> {
             return Ok(false);
         };
         el.sharing = Some(Sharing {
-            rule: GiveBack::new(Rule { total, limit: el.limit, reserve, chunk, quiet: std::time::Duration::from_secs(30) }),
+            rule: GiveBack::new(Rule { total, limit: el.limit, reserve, chunk, quiet: std::time::Duration::from_secs(30), release: crate::hip::release_time }),
             start: std::time::Instant::now(),
             looked: None,
             jumps: std::env::var("ELBOW_BUDGET_JUMPS").ok().and_then(|v| v.parse().ok()).map(|seed: u64| seed.max(1)),

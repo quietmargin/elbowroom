@@ -1,12 +1,13 @@
 //! Memory: buffers on the card, page-locked and shared memory on the host, and how much of the card is in use.
 
 use super::args::{Arg, Plain};
+use super::driver::{card_used, release_time, release_usual};
 use super::ffi::{
-    hipDeviceGetPCIBusId, hipFree, hipHostFree, hipHostGetDevicePointer, hipHostMalloc, hipMalloc, hipMemGetInfo, hipMemcpy, hipMemset,
-    HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
+    hipFree, hipHostFree, hipHostGetDevicePointer, hipHostMalloc, hipMalloc, hipMemGetInfo, hipMemcpy, hipMemset, HIP_MEMCPY_DEVICE_TO_DEVICE,
+    HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
 };
 use super::{check, need, Gpu};
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::c_void;
 use std::ptr;
 
 static ALLOCATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -30,42 +31,12 @@ static FREE_WAITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 
 static FREE_WAIT_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Bytes the card holds, by the kernel driver's own count (amdgpu's mem_info_vram_used of the device the runtime
-/// uses), if it can be read. The runtime's `hipMemGetInfo` does not do: it counts a buffer as gone at once.
-pub fn card_used() -> Option<usize> {
-    card_count("mem_info_vram_used")
-}
-
-/// Bytes of memory the card has, by the same count.
-pub fn card_total() -> Option<usize> {
-    card_count("mem_info_vram_total")
-}
-
-fn card_count(name: &str) -> Option<usize> {
-    static FOLDER: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let folder = FOLDER.get_or_init(|| {
-        // ELBOW_FREE_BLIND: as on a system without that count
-        if std::env::var_os("ELBOW_FREE_BLIND").is_some() {
-            return None;
-        }
-        let mut id = [0 as c_char; 32];
-        // SAFETY: the runtime writes at most the length given.
-        if unsafe { hipDeviceGetPCIBusId(id.as_mut_ptr(), id.len() as i32, 0) } != 0 {
-            return None;
-        }
-        let id = CStr::from_bytes_until_nul(&id.map(|c| c as u8)).ok()?.to_str().ok()?.to_lowercase();
-        let folder = format!("/sys/bus/pci/devices/{id}");
-        std::fs::read_to_string(format!("{folder}/mem_info_vram_used")).ok().map(|_| folder)
-    });
-    std::fs::read_to_string(format!("{}/{name}", folder.as_ref()?)).ok()?.trim().parse().ok()
-}
-
 /// Waits of `wait_freed` so far, and their seconds.
 pub fn free_waits() -> (usize, f64) {
     (FREE_WAITS.load(std::sync::atomic::Ordering::Relaxed), 1e-6 * FREE_WAIT_US.load(std::sync::atomic::Ordering::Relaxed) as f64)
 }
 
-/// The card goes on holding a freed buffer for a while after `hipFree` returns (about 20 ms a GiB measured), and
+/// The card goes on holding a freed buffer for a while after `hipFree` returns, and
 /// a buffer made in that time stands beside it. This waits until the card has given up the large buffers freed
 /// so far: until its own count has fallen by their bytes, or, where that count cannot be read, for a time by
 /// their size. The time counts from the last of them on: long after it, a count that is still high is another
@@ -82,12 +53,12 @@ fn wait_freed() {
         Some(base) => {
             // what the card should hold once they are gone, with some room for what else uses the card
             let want = (base + made).saturating_sub(freed) + (16 << 20);
-            let most = std::time::Duration::from_micros(50_000 + 60 * (freed >> 20) as u64);
+            let most = release_time(freed);
             while card_used().is_some_and(|u| u > want) && last.elapsed() < most {
                 std::thread::sleep(std::time::Duration::from_micros(200));
             }
         }
-        None => std::thread::sleep(std::time::Duration::from_micros(25 * (freed >> 20) as u64).saturating_sub(last.elapsed())),
+        None => std::thread::sleep(release_usual(freed).saturating_sub(last.elapsed())),
     }
     FREE_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     FREE_WAIT_US.fetch_add(start.elapsed().as_micros() as usize, std::sync::atomic::Ordering::Relaxed);

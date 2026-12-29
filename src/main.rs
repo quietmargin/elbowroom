@@ -232,7 +232,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let real = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('=')?.parse::<f32>().ok());
-    let give_back = value("--give-back").or(flag("--give-back").then_some(give_back::RESERVE_MIB)).filter(|&mib| mib > 0);
+    let give_back = value("--give-back").or(flag("--give-back").then_some(hip::RESERVE_MIB)).filter(|&mib| mib > 0);
     let sample = sample::SampleOpts {
         on: flag("--sample"),
         temp: real("--temp"),
@@ -394,7 +394,7 @@ fn main() -> ExitCode {
         ["give-back-replay", log] => give_back_replay::run(
             log,
             value("--leave").unwrap_or(2048),
-            value("--reserve").unwrap_or(give_back::RESERVE_MIB),
+            value("--reserve").unwrap_or(hip::RESERVE_MIB),
             value("--quiet").unwrap_or(30),
             value("--every").unwrap_or(1),
         ),

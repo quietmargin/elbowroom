@@ -18,6 +18,7 @@
 mod args;
 mod attention;
 mod bench;
+mod driver;
 mod engram;
 mod expert_products;
 mod experts;
@@ -29,9 +30,10 @@ mod products;
 mod vision;
 
 pub use bench::{bench_free, bench_launch, bench_merge, bench_mv, bench_overlap, bench_q6, selftest};
+pub use driver::{card_total, card_used, release_time, RESERVE_MIB};
 pub use expert_products::{mvw_q6_name, MVS_MIN};
 pub use hc::LayerOut;
-pub use memory::{allocated, card_total, card_used, free_waits, take_peak, DevBuf, Pinned, Ring, Shared, RING};
+pub use memory::{allocated, free_waits, take_peak, DevBuf, Pinned, Ring, Shared, RING};
 pub use products::{regroup, regroup_glu};
 
 use args::{Arg, Param, MAX_ARGS, SIGNATURES};
