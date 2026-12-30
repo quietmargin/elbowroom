@@ -125,6 +125,25 @@ Faults put into the kernels on purpose, and which check noticed. `check-exact` c
 | attention scores 5% off | unchanged | not seen | `check-attn` |
 | rotation of attention's positions 1% off | unchanged | not seen | `check-attn` |
 
+`check-parts` gives every part of every layer the exact input and compares what comes out, so nothing piles up. On Q4, the median distance over the tokens of the part named:
+
+| fault | unbroken | with the fault |
+|---|--:|--:|
+| delta-net decay 0.1% off; 0.001% | 1.7e-7 | 4.7e-3; 4.8e-5 |
+| attention scores 5% off; 0.01% | 1.1e-6 | 2.0e-2; 4.2e-5 |
+| gate of attention 0.1% off (seen in the output) | 1.7e-7 | 1.2e-3 |
+| one stream's gate in the mix 0.1% off | 7.6e-8 | 3.1e-4 |
+| a layer's output added to the streams 0.1% off | 1.4e-8 | 1.7e-4 |
+| engram gate 0.1% off | 7.9e-7 | 2.4e-3 |
+| shared expert 0.1% off | 2.1e-7 | 3.5e-4 |
+| one expert left out | 2.1e-7 | 1.4e-1 |
+| rotation of attention's positions 1% off; 0.01% | | other blocks chosen |
+| a block's key rotated to its second cell; the indexer's scores without their floor at 0 | | other blocks chosen |
+
+All of them fail. The limit is 5e-6 for the median over all layers; unbroken builds of Q6, Q5 and Q4 stay below 1.5e-6.
+
+- **One token proves nothing.** Where a value lies next to an 8-bit step, card and host may round it to different sides, and that token is off by up to 6e-3 in an unbroken build. So medians are held tightly, single tokens only to 2e-2. A fault that touches few tokens, or one layer by less than 2e-4 before its last product, can still pass.
+- **`check-parts` runs the kernels of single tokens**, and those of reads for the long attention run only. `check-wide` ties the others to them, bit for bit.
 - **Whole passes hide small faults** in all but the first layers: the rounding of the layers before is larger.
 - **The same top token as llama.cpp is no test on a short prompt.** On 122 tokens the pass in 64-bit arithmetic agreed with llama.cpp on 112, with the engine on 114.
 - **Few tokens mislead.** 20 tokens of text around an image gave a mean ratio of 1.33 over the layers, 68 and 92 around the same image 1.01.

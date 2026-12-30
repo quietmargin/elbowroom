@@ -1,4 +1,4 @@
-//! The whole forward pass in f64 on the host, as a referee for checks: slow, one token at a time, no batching.
+//! The whole forward pass in f64 on the host, as a referee for checks: slow, no batching.
 //! The weights are the stored ones, exactly. `Rounding::None` leaves out what llama.cpp rounds on the way
 //! (the input of a quantized product to 8 bits, the input of a BF16 product to BF16, kept keys and values to f16);
 //! `Rounding::Llama` rounds those as llama.cpp does and sums in f64.
@@ -22,10 +22,72 @@ pub struct ExactStep {
     pub logits: Option<Vec<f64>>,
 }
 
-/// y[r] = f(r), on all cores when there are many rows.
-fn par(n: usize, f: impl Fn(usize) -> f64 + Sync) -> Vec<f64> {
+/// What went into one part of a layer and what came out, for a check of that part alone. The f64 pass itself goes on
+/// from these f32 values, so that the engine can be given exactly the same input.
+pub struct PartIo {
+    /// the streams before the mix, the mix, and the scatter weights before the sigmoid
+    pub res: Vec<f32>,
+    pub mixed: Vec<f32>,
+    pub inject: Vec<f32>,
+    /// the input of the last product: the gated values of attention and delta-net, the hidden values of the chosen experts
+    pub inner: Vec<f32>,
+    /// the chosen experts, most probable first; empty for attention and delta-net
+    pub experts: Vec<u32>,
+    pub out: Vec<f32>,
+    /// the streams with `out` added
+    pub sum: Vec<f32>,
+}
+
+/// One token through one layer: attention or delta-net, then the experts.
+pub struct LayerIo {
+    /// at the engram's layer: the streams before it, and what it adds to them
+    pub engram: Option<(Vec<f32>, Vec<f32>)>,
+    pub parts: [PartIo; 2],
+}
+
+/// A token that read many others in `long_attention`.
+pub struct LongRead {
+    pub scores: Vec<f32>,
+    pub cells: Vec<u32>,
+    pub inner: Vec<f32>,
+    pub out: Vec<f32>,
+}
+
+fn to_f32(v: &[f64]) -> Vec<f32> {
+    v.iter().map(|x| *x as f32).collect()
+}
+
+/// `v` as f32, and `v` itself rounded to that.
+fn round_f32(v: &mut [f64]) -> Vec<f32> {
+    v.iter_mut().for_each(|x| *x = *x as f32 as f64);
+    to_f32(v)
+}
+
+/// f(i) for i below n, on all cores.
+fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new(Vec::with_capacity(n));
+    std::thread::scope(|s| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, |t| t.get()).min(n) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let v = f(i);
+                done.lock().unwrap().push((i, v));
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// y[r] = f(r), on all cores when there are many rows and `spread` is set.
+fn par(n: usize, spread: bool, f: impl Fn(usize) -> f64 + Sync) -> Vec<f64> {
     let mut y = vec![0f64; n];
-    if n < 256 {
+    if n < 256 || !spread {
         y.iter_mut().enumerate().for_each(|(r, v)| *v = f(r));
         return y;
     }
@@ -74,12 +136,16 @@ fn stream_norm(x: &[f64], gain: &[f32], n: usize, eps: f64) -> Vec<f64> {
 }
 
 #[derive(Clone, Copy)]
-struct Math(Rounding);
+struct Math {
+    rounding: Rounding,
+    /// a product on all cores; off where the callers already run side by side
+    spread: bool,
+}
 
 impl Math {
     /// The input of a product with a Q8_0 matrix (blocks of 32) or a Q6_K, Q5_K or Q4_K one (blocks of 256).
     fn act(&self, x: &[f64], block: usize) -> Vec<f64> {
-        if self.0 == Rounding::None {
+        if self.rounding == Rounding::None {
             return x.to_vec();
         }
         let mut out = Vec::with_capacity(x.len());
@@ -100,7 +166,7 @@ impl Math {
 
     /// A value llama.cpp keeps as f16 from one token to the next.
     fn kept(&self, x: f64) -> f64 {
-        match self.0 {
+        match self.rounding {
             Rounding::None => x,
             Rounding::Llama => f16_to_f32(f32_to_f16(x as f32)) as f64,
         }
@@ -109,7 +175,7 @@ impl Math {
     fn mv_q8(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
         assert!(x.len() == w.n_in && w.fmt == Format::Q8_0);
         let x = self.act(x, Q8_BLOCK);
-        par(w.n_out, |r| {
+        par(w.n_out, self.spread, |r| {
             let mut sum = 0f64;
             for (block, xb) in w.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().zip(x.as_chunks::<Q8_BLOCK>().0) {
                 let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]])) as f64;
@@ -122,7 +188,7 @@ impl Math {
     fn mv_k(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
         assert!(x.len() == w.n_in);
         let x = self.act(x, K_BLOCK);
-        par(w.n_out, |r| {
+        par(w.n_out, self.spread, |r| {
             let mut sum = 0f64;
             for (block, xb) in w.k_blocks(r).zip(x.as_chunks::<K_BLOCK>().0) {
                 sum += block.d as f64 * block.ints.iter().zip(xb).map(|(a, b)| *a as f64 * b).sum::<f64>();
@@ -135,8 +201,9 @@ impl Math {
     /// A product with a matrix of floats; llama.cpp rounds the input of a BF16 matrix to BF16.
     fn mv_f(&self, w: &[f32], x: &[f64], bf16: bool) -> Vec<f64> {
         let n = x.len();
-        let x: Vec<f64> = if bf16 && self.0 == Rounding::Llama { x.iter().map(|v| crate::attn::to_bf16(*v as f32) as f64).collect() } else { x.to_vec() };
-        par(w.len() / n, |r| w[r * n..(r + 1) * n].iter().zip(&x).map(|(a, b)| *a as f64 * b).sum())
+        let x: Vec<f64> =
+            if bf16 && self.rounding == Rounding::Llama { x.iter().map(|v| crate::attn::to_bf16(*v as f32) as f64).collect() } else { x.to_vec() };
+        par(w.len() / n, self.spread, |r| w[r * n..(r + 1) * n].iter().zip(&x).map(|(a, b)| *a as f64 * b).sum())
     }
 }
 
@@ -149,6 +216,13 @@ struct AttnState {
     pos: Vec<[u32; 3]>,
 }
 
+struct AttnRead {
+    scores: Vec<f32>,
+    cells: Vec<u32>,
+    gated: Vec<f64>,
+    out: Vec<f64>,
+}
+
 struct GdnState {
     conv: Vec<f64>,
     s: Vec<f64>,
@@ -157,6 +231,12 @@ struct GdnState {
 enum Mixer<'a> {
     Gdn(GdnWeights<'a>, GdnState),
     Attn(AttnWeights<'a>, AttnState),
+}
+
+struct Engram<'a> {
+    w: EngramWeights<'a>,
+    prev: Vec<u32>,
+    hist: Vec<f64>,
 }
 
 struct Layer<'a> {
@@ -170,9 +250,7 @@ pub struct Exact<'a> {
     m: &'a Model<'a>,
     math: Math,
     layers: Vec<Layer<'a>>,
-    engram: EngramWeights<'a>,
-    prev: Vec<u32>,
-    hist: Vec<f64>,
+    engram: Engram<'a>,
     head: HcWeights<'a>,
     pos: u32,
 }
@@ -203,14 +281,25 @@ fn combine(hp: &Hparams, res: &mut [f64], out: &[f64], inject: &[f64]) {
     }
 }
 
-fn attn(hp: &Hparams, math: Math, w: &AttnWeights, st: &mut AttnState, x: &[f64], at: [u32; 3]) -> Vec<f64> {
-    let (d, nh, nkv, di) = (hp.head_dim, hp.n_head, hp.n_head_kv, hp.idx_dim);
-    let (eps, base) = (hp.rms_eps as f64, hp.rope_base as f64);
+/// What a token leaves in the caches: key, value and raw indexer key.
+fn attn_row(hp: &Hparams, math: Math, w: &AttnWeights, x: &[f64], at: [u32; 3]) -> [Vec<f64>; 3] {
+    let d = hp.head_dim;
+    let raw = math.mv_f(&w.idx_k, x, true);
+    let mut k = math.mv_q8(&w.k, x);
+    let v = math.mv_q8(&w.v, x);
+    rms_norm(&mut k, &w.k_norm, hp.rms_eps as f64);
+    k.chunks_exact_mut(d).for_each(|h| rope(h, at, hp.rope_dims, hp.rope_base as f64));
+    [k, v, raw].map(|r| r.iter().map(|x| math.kept(*x)).collect())
+}
+
+/// Takes the row of the next token in, and pools the block it completes.
+fn attn_keep(hp: &Hparams, math: Math, w: &AttnWeights, st: &mut AttnState, [k, v, raw]: [Vec<f64>; 3], at: [u32; 3]) {
+    let di = hp.idx_dim;
     let pos = st.pos.len();
     st.pos.push(at);
-
-    let raw = math.mv_f(&w.idx_k, x, true);
-    st.idx_raw.extend(raw.iter().map(|v| math.kept(*v)));
+    st.k.extend(k);
+    st.v.extend(v);
+    st.idx_raw.extend(raw);
     if (pos + 1).is_multiple_of(st.ratio) {
         let first = pos + 1 - st.ratio;
         let mut pooled = vec![0f64; di];
@@ -218,27 +307,32 @@ fn attn(hp: &Hparams, math: Math, w: &AttnWeights, st: &mut AttnState, x: &[f64]
             pooled.iter_mut().zip(&st.idx_raw[cell * di..(cell + 1) * di]).for_each(|(p, v)| *p += v);
         }
         pooled.iter_mut().for_each(|p| *p /= st.ratio as f64);
-        rms_norm(&mut pooled, &w.idx_k_norm, eps);
-        rope(&mut pooled, st.pos[first], hp.rope_dims, base);
+        rms_norm(&mut pooled, &w.idx_k_norm, hp.rms_eps as f64);
+        rope(&mut pooled, st.pos[first], hp.rope_dims, hp.rope_base as f64);
         st.pooled.extend(pooled.iter().map(|v| math.kept(*v)));
     }
+}
+
+/// The output of the token at `pos`, whose row is in the caches; later ones may be there too.
+fn attn_read(hp: &Hparams, math: Math, w: &AttnWeights, st: &AttnState, x: &[f64], pos: usize) -> AttnRead {
+    let (d, nh, nkv, di) = (hp.head_dim, hp.n_head, hp.n_head_kv, hp.idx_dim);
+    let (eps, base) = (hp.rms_eps as f64, hp.rope_base as f64);
+    let at = st.pos[pos];
     let mut idx_q = math.mv_f(&w.idx_q, x, true);
     rms_norm(&mut idx_q, &w.idx_q_norm, eps);
     idx_q.chunks_exact_mut(di).for_each(|h| rope(h, at, hp.rope_dims, base));
-    let scores: Vec<f32> =
-        st.pooled.chunks_exact(di).map(|key| (idx_q.chunks_exact(di).map(|q| dot(q, key).max(0.0)).sum::<f64>() / (di as f64).sqrt()) as f32).collect();
+    let scores: Vec<f32> = st
+        .pooled
+        .chunks_exact(di)
+        .take((pos + 1) / st.ratio)
+        .map(|key| (idx_q.chunks_exact(di).map(|q| dot(q, key).max(0.0)).sum::<f64>() / (di as f64).sqrt()) as f32)
+        .collect();
     let cells = crate::attn::select(&scores, pos, st.ratio, hp.idx_top_k);
 
     let q_full = math.mv_q8(&w.q, x);
-    let mut k = math.mv_q8(&w.k, x);
-    let v = math.mv_q8(&w.v, x);
     let mut q: Vec<f64> = q_full.chunks_exact(2 * d).flat_map(|h| h[..d].iter().copied()).collect();
     rms_norm(&mut q, &w.q_norm, eps);
     q.chunks_exact_mut(d).for_each(|h| rope(h, at, hp.rope_dims, base));
-    rms_norm(&mut k, &w.k_norm, eps);
-    k.chunks_exact_mut(d).for_each(|h| rope(h, at, hp.rope_dims, base));
-    st.k.extend(k.iter().map(|x| math.kept(*x)));
-    st.v.extend(v.iter().map(|x| math.kept(*x)));
 
     let mut pregate = vec![0f64; nh * d];
     for h in 0..nh {
@@ -256,10 +350,19 @@ fn attn(hp: &Hparams, math: Math, w: &AttnWeights, st: &mut AttnState, x: &[f64]
         acc.iter_mut().for_each(|a| *a /= sum);
     }
     let gated: Vec<f64> = pregate.iter().enumerate().map(|(i, a)| a * sigmoid(q_full[(i / d) * 2 * d + d + i % d])).collect();
-    math.mv_q8(&w.out, &gated)
+    AttnRead { out: math.mv_q8(&w.out, &gated), gated, scores, cells }
 }
 
-fn gdn(hp: &Hparams, math: Math, w: &GdnWeights, st: &mut GdnState, x: &[f64]) -> Vec<f64> {
+/// The output of one token, and the input of the last product.
+fn attn(hp: &Hparams, math: Math, w: &AttnWeights, st: &mut AttnState, x: &[f64], at: [u32; 3]) -> (Vec<f64>, Vec<f64>) {
+    let row = attn_row(hp, math, w, x, at);
+    attn_keep(hp, math, w, st, row, at);
+    let r = attn_read(hp, math, w, st, x, st.pos.len() - 1);
+    (r.out, r.gated)
+}
+
+/// The output of one token, and the input of the last product.
+fn gdn(hp: &Hparams, math: Math, w: &GdnWeights, st: &mut GdnState, x: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let (d, kh, vh, taps) = (hp.gdn_head, hp.gdn_k_heads, hp.gdn_v_heads, hp.gdn_conv);
     let channels = hp.gdn_channels();
     let eps = hp.rms_eps as f64;
@@ -308,10 +411,11 @@ fn gdn(hp: &Hparams, math: Math, w: &GdnWeights, st: &mut GdnState, x: &[f64]) -
             gated[h * d + j] = a[j] * scale * w.norm[j] as f64 * sigmoid(z[h * d + j]);
         }
     }
-    math.mv_q8(&w.out, &gated)
+    (math.mv_q8(&w.out, &gated), gated)
 }
 
-fn ffn(hp: &Hparams, math: Math, w: &FfnWeights, x: &[f64]) -> Vec<f64> {
+/// The output of one token, the hidden values of its experts, and the experts, most probable first.
+fn ffn(hp: &Hparams, math: Math, w: &FfnWeights, x: &[f64]) -> (Vec<f64>, Vec<f64>, Vec<u32>) {
     assert!(!w.q8_experts(), "the host path does not read Q8_0 experts");
     let (n, ff, k) = (hp.n_embd, hp.n_ff, hp.n_expert_used);
     let logits = math.mv_f(&w.router, x, false);
@@ -325,47 +429,25 @@ fn ffn(hp: &Hparams, math: Math, w: &FfnWeights, x: &[f64]) -> Vec<f64> {
 
     let silu_pair = |g: Vec<f64>, u: Vec<f64>| -> Vec<f64> { g.iter().zip(&u).map(|(g, u)| g * sigmoid(*g) * u).collect() };
     let mut out = vec![0f64; n];
+    let mut hidden = Vec::with_capacity(k * ff);
     for &e in &order {
         let h = silu_pair(math.mv_k(&Matrix::of_stack(w.gate_exps, w.fmt.0, e, n, ff), x), math.mv_k(&Matrix::of_stack(w.up_exps, w.fmt.0, e, n, ff), x));
         let down = math.mv_k(&Matrix::of_stack(w.down_exps, w.fmt.1, e, ff, n), &h);
         let weight = exp[e] / sum / chosen.max(6.103515625e-5);
         out.iter_mut().zip(&down).for_each(|(o, v)| *o += v * weight);
+        hidden.extend(h);
     }
     let h = silu_pair(math.mv_q8(&w.gate_sh, x), math.mv_q8(&w.up_sh, x));
     let shared = math.mv_q8(&w.down_sh, &h);
     let gate = sigmoid(w.gate_inp_sh.iter().zip(x).map(|(a, b)| *a as f64 * b).sum());
     out.iter_mut().zip(&shared).for_each(|(o, s)| *o += s * gate);
-    out
+    (out, hidden, order.iter().map(|e| *e as u32).collect())
 }
 
-impl<'a> Exact<'a> {
-    pub fn new(m: &'a Model<'a>, rounding: Rounding) -> Result<Exact<'a>, String> {
-        let hp = &m.hp;
-        let mut layers = Vec::with_capacity(hp.n_layer);
-        for il in 0..hp.n_layer {
-            layers.push(Layer {
-                hc_attn: m.hc(&format!("blk.{il}.hc_attn"))?,
-                hc_ffn: m.hc(&format!("blk.{il}.hc_ffn"))?,
-                mixer: if hp.recurrent[il] {
-                    Mixer::Gdn(
-                        m.gdn(il)?,
-                        GdnState { conv: vec![0.0; (hp.gdn_conv - 1) * hp.gdn_channels()], s: vec![0.0; hp.gdn_v_heads * hp.gdn_head * hp.gdn_head] },
-                    )
-                } else {
-                    Mixer::Attn(
-                        m.attn(il)?,
-                        AttnState { ratio: hp.compress[il], k: Vec::new(), v: Vec::new(), idx_raw: Vec::new(), pooled: Vec::new(), pos: Vec::new() },
-                    )
-                },
-                ffn: m.ffn(il)?,
-            });
-        }
-        let hist = vec![0.0; engram::EngramState::hist_len(hp) * hp.hc * hp.n_embd];
-        Ok(Exact { m, math: Math(rounding), layers, engram: m.engram()?, prev: Vec::new(), hist, head: m.hc("output_hc")?, pos: 0 })
-    }
-
-    fn engram(&mut self, token: u32, res: &[f64]) -> Vec<f64> {
-        let (hp, w, math) = (&self.m.hp, &self.engram, self.math);
+impl Engram<'_> {
+    /// What a token's lookup adds to the streams.
+    fn step(&mut self, hp: &Hparams, math: Math, token: u32, res: &[f64]) -> Vec<f64> {
+        let w = &self.w;
         let (n, hc, eps) = (hp.n_embd, hp.hc, hp.rms_eps as f64);
         let rows = engram::rows(hp, token, &self.prev);
         self.prev.push(token);
@@ -406,9 +488,70 @@ impl<'a> Exact<'a> {
             let sum = normalized[c] * k[taps - 1] as f64 + (0..taps - 1).map(|t| hist[t * dil] * k[t] as f64).sum::<f64>();
             hist.rotate_left(1);
             hist[keep - 1] = normalized[c];
-            out.push(res[c] + (gated[c] + sum * sigmoid(sum)));
+            out.push(gated[c] + sum * sigmoid(sum));
         }
         out
+    }
+}
+
+impl Layer<'_> {
+    /// One token through the layer; `res` are its streams. With `trace` every part starts from f32 values, which are returned.
+    fn step(&mut self, hp: &Hparams, math: Math, engram: Option<&mut Engram>, res: &mut [f64], token: u32, at: [u32; 3], trace: bool) -> Option<LayerIo> {
+        let round = |v: &mut [f64]| if trace { round_f32(v) } else { Vec::new() };
+        let before = round(res);
+        let added = engram.map(|e| {
+            let mut add = e.step(hp, math, token, res);
+            let io = (before, round(&mut add));
+            res.iter_mut().zip(&add).for_each(|(r, a)| *r += a);
+            io
+        });
+        let mut part = |w: &HcWeights, run: &mut dyn FnMut(&[f64]) -> (Vec<f64>, Vec<f64>, Vec<u32>)| {
+            let start = round(res);
+            let (mut mixed, inject) = mix(hp, math, w, res);
+            let x = round(&mut mixed);
+            let (mut out, inner, experts) = run(&mixed);
+            let y = round(&mut out);
+            combine(hp, res, &out, &inject);
+            trace.then(|| PartIo { res: start, mixed: x, inject: to_f32(&inject), inner: to_f32(&inner), experts, out: y, sum: to_f32(res) })
+        };
+        let mixer = &mut self.mixer;
+        let first = part(&self.hc_attn, &mut |x| {
+            let (out, inner) = match mixer {
+                Mixer::Gdn(w, st) => gdn(hp, math, w, st, x),
+                Mixer::Attn(w, st) => attn(hp, math, w, st, x, at),
+            };
+            (out, inner, Vec::new())
+        });
+        let second = part(&self.hc_ffn, &mut |x| ffn(hp, math, &self.ffn, x));
+        Some(LayerIo { engram: added, parts: [first?, second?] })
+    }
+}
+
+impl<'a> Exact<'a> {
+    pub fn new(m: &'a Model<'a>, rounding: Rounding) -> Result<Exact<'a>, String> {
+        let hp = &m.hp;
+        let mut layers = Vec::with_capacity(hp.n_layer);
+        for il in 0..hp.n_layer {
+            layers.push(Layer {
+                hc_attn: m.hc(&format!("blk.{il}.hc_attn"))?,
+                hc_ffn: m.hc(&format!("blk.{il}.hc_ffn"))?,
+                mixer: if hp.recurrent[il] {
+                    Mixer::Gdn(
+                        m.gdn(il)?,
+                        GdnState { conv: vec![0.0; (hp.gdn_conv - 1) * hp.gdn_channels()], s: vec![0.0; hp.gdn_v_heads * hp.gdn_head * hp.gdn_head] },
+                    )
+                } else {
+                    Mixer::Attn(
+                        m.attn(il)?,
+                        AttnState { ratio: hp.compress[il], k: Vec::new(), v: Vec::new(), idx_raw: Vec::new(), pooled: Vec::new(), pos: Vec::new() },
+                    )
+                },
+                ffn: m.ffn(il)?,
+            });
+        }
+        let hist = vec![0.0; engram::EngramState::hist_len(hp) * hp.hc * hp.n_embd];
+        let engram = Engram { w: m.engram()?, prev: Vec::new(), hist };
+        Ok(Exact { m, math: Math { rounding, spread: true }, layers, engram, head: m.hc("output_hc")?, pos: 0 })
     }
 
     /// One row of n_embd values through the layers; `token` is what the engram takes it for.
@@ -417,20 +560,9 @@ impl<'a> Exact<'a> {
         let (hp, math) = (&m.hp, self.math);
         let mut res: Vec<f64> = row.iter().map(|v| *v as f64).collect::<Vec<_>>().repeat(hp.hc);
         let mut trace = Vec::with_capacity(hp.n_layer);
-        for il in 0..hp.n_layer {
-            if il == hp.ple_layer {
-                res = self.engram(token, &res);
-            }
-            let layer = &mut self.layers[il];
-            let (mixed, inject) = mix(hp, math, &layer.hc_attn, &res);
-            let out = match &mut layer.mixer {
-                Mixer::Gdn(w, st) => gdn(hp, math, w, st, &mixed),
-                Mixer::Attn(w, st) => attn(hp, math, w, st, &mixed, at),
-            };
-            combine(hp, &mut res, &out, &inject);
-            let (mixed, inject) = mix(hp, math, &layer.hc_ffn, &res);
-            let out = ffn(hp, math, &layer.ffn, &mixed);
-            combine(hp, &mut res, &out, &inject);
+        for (il, layer) in self.layers.iter_mut().enumerate() {
+            let engram = (il == hp.ple_layer).then_some(&mut self.engram);
+            layer.step(hp, math, engram, &mut res, token, at, false);
             trace.push(res.clone());
         }
         let head = mix(hp, math, &self.head, &res).0;
@@ -443,6 +575,70 @@ impl<'a> Exact<'a> {
         self.m.tok_embd()?.dequant_row(token as usize, &mut row);
         self.pos += 1;
         self.row(&row, token, [self.pos - 1; 3], want_logits)
+    }
+
+    /// Tokens of text from the start of a sequence, with what went into and came out of every part: [layer][token].
+    /// Each layer runs on a thread of its own and hands its streams to the next, which keeps all cores busy.
+    pub fn trace(m: &'a Model<'a>, rounding: Rounding, tokens: &[u32]) -> Result<Vec<Vec<LayerIo>>, String> {
+        let mut all = Exact::new(m, rounding)?;
+        let (hp, math) = (&m.hp, Math { rounding, spread: false });
+        let table = m.tok_embd()?;
+        let mut engram = Some(&mut all.engram);
+        Ok(std::thread::scope(|s| {
+            let (first, mut streams) = std::sync::mpsc::sync_channel::<Vec<f64>>(2);
+            s.spawn(move || {
+                for t in tokens {
+                    let mut row = vec![0f32; hp.n_embd];
+                    table.dequant_row(*t as usize, &mut row);
+                    // it fails only if a layer's thread has panicked, which the join below reports
+                    let _ = first.send(row.iter().map(|v| *v as f64).collect::<Vec<_>>().repeat(hp.hc));
+                }
+            });
+            let mut running = Vec::with_capacity(hp.n_layer);
+            for (il, layer) in all.layers.iter_mut().enumerate() {
+                let (send, next) = std::sync::mpsc::sync_channel(2);
+                let from = std::mem::replace(&mut streams, next);
+                let mut engram = if il == hp.ple_layer { engram.take() } else { None };
+                let last = il + 1 == hp.n_layer;
+                running.push(s.spawn(move || {
+                    let step = |(i, mut res): (usize, Vec<f64>)| {
+                        let io = layer.step(hp, math, engram.as_deref_mut(), &mut res, tokens[i], [i as u32; 3], true);
+                        if !last {
+                            let _ = send.send(res);
+                        }
+                        io.expect("traced")
+                    };
+                    from.into_iter().enumerate().map(step).collect::<Vec<_>>()
+                }));
+            }
+            running.into_iter().map(|r| r.join().expect("a layer of the exact pass")).collect()
+        }))
+    }
+
+    /// The input of the output head and the logits, from the streams after the last layer.
+    pub fn head(m: &Model, rounding: Rounding, streams: &[Vec<f32>]) -> Result<Vec<(Vec<f32>, Vec<f32>)>, String> {
+        let (w, output, math) = (m.hc("output_hc")?, m.output()?, Math { rounding, spread: false });
+        Ok(par_map(streams.len(), |i| {
+            let res: Vec<f64> = streams[i].iter().map(|v| *v as f64).collect();
+            let mut mixed = mix(&m.hp, math, &w, &res).0;
+            let x = round_f32(&mut mixed);
+            (x, to_f32(&math.mv_q8(&output, &mixed)))
+        }))
+    }
+
+    /// The attention of layer `il` alone, over inputs of the caller's: what the last `reads` tokens read and put out.
+    pub fn long_attention(m: &Model, rounding: Rounding, il: usize, xs: &[f32], at: &[[u32; 3]], reads: usize) -> Result<Vec<LongRead>, String> {
+        let (hp, w, math) = (&m.hp, m.attn(il)?, Math { rounding, spread: false });
+        let x = |i: usize| -> Vec<f64> { xs[i * hp.n_embd..(i + 1) * hp.n_embd].iter().map(|v| *v as f64).collect() };
+        let mut st = AttnState { ratio: hp.compress[il], k: Vec::new(), v: Vec::new(), idx_raw: Vec::new(), pooled: Vec::new(), pos: Vec::new() };
+        for (row, at) in par_map(at.len(), |i| attn_row(hp, math, &w, &x(i), at[i])).into_iter().zip(at) {
+            attn_keep(hp, math, &w, &mut st, row, *at);
+        }
+        Ok(par_map(reads, |i| {
+            let pos = at.len() - reads + i;
+            let r = attn_read(hp, math, &w, &st, &x(pos), pos);
+            LongRead { scores: r.scores, cells: r.cells, inner: to_f32(&r.gated), out: to_f32(&r.out) }
+        }))
     }
 
     /// The rows of an image of `nx` by `ny` rows in place of token embeddings.

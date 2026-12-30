@@ -54,6 +54,6 @@ llama.cpp is the reference. Weights are used as the file has them, and speed is 
 | `src/quant.rs` | the formats of the weights, unpacked on the host |
 | `src/gpu_*.rs` | the layers on the card |
 | `src/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels |
-| `src/exact.rs` | the forward pass in 64-bit arithmetic, for checks |
+| `src/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
 | `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

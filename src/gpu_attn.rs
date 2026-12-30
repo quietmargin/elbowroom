@@ -564,6 +564,18 @@ impl GpuAttn {
         Ok(Some(w.out.slice(0, t * n)))
     }
 
+    /// `run_wide` from host values, for a check: the output of every token.
+    pub fn read(&mut self, gpu: &Gpu, k: &AttnKernels, m: &Model, x: &[f32], w: &AttnWide) -> Result<Vec<f32>, String> {
+        let (n, t) = (m.hp.n_embd, x.len() / m.hp.n_embd);
+        let x = gpu.upload(x)?;
+        // attention takes no Q6_K products, so those two stay empty
+        let pre = MixedQ { q0: gpu.alloc(t * n)?, d0: gpu.alloc(t * n / 32)?, qk: gpu.alloc(1)?, dk: gpu.alloc(1)? };
+        gpu.quant_q8_0(&k.quant, &x, t * n, &pre.q0, &pre.d0)?;
+        let out = self.run_wide(gpu, k, m, &x, &pre, t, w, false)?.expect("an output was asked for");
+        gpu.sync()?;
+        gpu.download(&out)
+    }
+
     /// The rows the caches hold, each value's bits as a number, for a check.
     pub fn caches(&self, gpu: &Gpu, m: &Model) -> Result<Vec<f32>, String> {
         let (kw, di) = (m.hp.n_head_kv * m.hp.head_dim, m.hp.idx_dim);

@@ -21,7 +21,7 @@ A change made for speed comes with figures from before and after, taken within t
 ```sh
 tools/check.sh code                      # seconds, without the card or the model: format, lints, unit tests; lists changed kernels
 tools/check.sh quick                     # about two minutes: unit tests, the card, reads against single steps, launches held to their bounds, an image, two known texts
-tools/check.sh exact                     # about two minutes: is the engine as near to the exact result as llama.cpp? Needs no llama.cpp
+tools/check.sh exact                     # about two minutes: is every part of every layer right, and the engine as near to the exact result as llama.cpp? Needs no llama.cpp
 tools/check.sh speed [llama.cpp folder]  # gdepth: tokens/s over code, prose and reasoning
 tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
 tools/check.sh gate <base file>          # accuracy against llama.cpp, see below
@@ -35,7 +35,7 @@ There are two known texts for each quant in `tests/traces/`; `quick` takes those
 
 ### Comparing with llama.cpp
 
-`code`, `quick`, `exact` and `soak` need no llama.cpp. `speed` takes its texts from llama.cpp's source, the gate needs a file that llama.cpp writes, and the checks of single layers need a dump. To set it up for those:
+`code`, `quick`, `exact` and `soak` need no llama.cpp. `speed` takes its texts from llama.cpp's source, the gate needs a file that llama.cpp writes, and the checks of single layers against llama.cpp need a dump. To set it up for those:
 
 ```sh
 tools/setup-llama.sh
@@ -54,7 +54,7 @@ target/dump-ref "$MODEL" ref/prompt.txt ref/batch --names all
 target/release/elbowroom check-hc "$MODEL" ref/batch --gpu
 ```
 
-`exact` does without all this because `tests/exact/` keeps how far llama.cpp was from the exact result on one prompt. If `src/exact.rs` changes its results or a quant is added, write the file anew, from a dump with less in it:
+`exact` checks single layers without a dump, against our own exact pass (`check-parts`). The checks above remain as the comparison with code that is not ours, for a port to another model. For whole passes `exact` does without llama.cpp because `tests/exact/` keeps how far llama.cpp was from the exact result on one prompt. If `src/exact.rs` changes its results or a quant is added, write the file anew, from a dump with less in it:
 
 ```sh
 target/dump-ref "$MODEL" tests/exact/prompt.txt ref/exact --steps --names l_last,result_norm
@@ -113,7 +113,8 @@ tools/check.sh gate base.bin base-256.bin
 | `ELBOW_ROUTE_LOG=<file>`, then `bank-replay <file>` | what another number of slots or another cache rule would copy, without running the model |
 | `check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram` | one kind of layer against a dump from llama.cpp (`tools/dump-ref.cpp`) |
 | `tools/compare-kernels.py <commit>` | which kernels compile to other machine code than at a commit; for moved code and ports. Needs no card |
-| `check-exact` | what `tools/check.sh exact` runs: the engine and llama.cpp against a pass in 64-bit arithmetic, on a file of `tests/exact/` or on a dump of a prompt with 30 tokens of text or more; fewer give no verdict. Fails if the engine is clearly further from it than llama.cpp. A small fault in a later layer, such as attention, does not show here: use the check of that layer |
+| `check-parts` | the first half of `tools/check.sh exact`: every part of every layer alone, card against 64-bit arithmetic, each given the exact input, so that a small fault in any layer shows. With attention past 2,048 tokens, where the card chooses what to read. Not the image encoder, not the draft block |
+| `check-exact` | the second half of `tools/check.sh exact`: the engine and llama.cpp against a pass in 64-bit arithmetic, on a file of `tests/exact/` or on a dump of a prompt with 30 tokens of text or more; fewer give no verdict. Fails if the engine is clearly further from it than llama.cpp. A small fault in a later layer, such as attention, does not show here: `check-parts` is for those |
 | `check-forward`, `check-image` | the whole pass, or a prompt with an image, beside llama.cpp's. They only report the distance, but `check-image --gpu` fails if an image read at once and in steps leaves different bits |
 | `bench-launch`, `bench-merge`, `bench-overlap`, `bench-free` | what the card itself costs: a launch, a merge, a copy beside a product, a freed buffer. No model needed |
 

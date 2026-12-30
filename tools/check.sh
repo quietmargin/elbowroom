@@ -3,7 +3,7 @@
 #   tools/check.sh code                       format, lints and unit tests; seconds, without the card or the model; the commit hook.
 #                                             If kernels/ changed, also which kernels compile to other code than before
 #   tools/check.sh quick                      unit tests, the card, reads against single steps, launches held to their bounds, images, two known texts; about two minutes
-#   tools/check.sh exact                      the engine and llama.cpp against a pass in 64-bit arithmetic; needs no llama.cpp; about two minutes
+#   tools/check.sh exact                      every part of every layer, then the engine and llama.cpp, against a pass in 64-bit arithmetic; needs no llama.cpp; about two minutes
 #   tools/check.sh speed [llama.cpp folder]   gdepth: tokens/s over code, prose and reasoning, twice; the folder is that of tools/setup-llama.sh
 #   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn (60 turns)
 #   tools/check.sh gate <base file> [<other>]  accuracy against llama.cpp, see CONTRIBUTING.md
@@ -84,10 +84,14 @@ case "$what" in
   exact)
     mkdir -p ref/check
     cargo build --release --locked 2>&1 | tail -1
+    "$E" tokenize "$MODEL" tests/exact/prompt.txt > ref/check/exact.ids
+    r=0; "$E" check-parts "$MODEL" ref/check/exact.ids > ref/check/parts.log 2>&1 || r=1
+    sed -n '/^relative RMS/,$p' ref/check/parts.log
+    result $r "every part of every layer against the exact result, $quant"
     r=0; "$E" check-exact "$MODEL" "tests/exact/$quant.txt" --gpu > ref/check/exact.log 2>&1 || r=1
     sed -n '/^the engine.s distance/,$p' ref/check/exact.log
     result $r "no further from the exact result than llama.cpp, $quant"
-    [ $failed = 0 ] || die "the log is ref/check/exact.log"
+    [ $failed = 0 ] || die "the logs are ref/check/parts.log and ref/check/exact.log"
     ;;
   speed)
     llama=${2:-$LLAMA_DIR}

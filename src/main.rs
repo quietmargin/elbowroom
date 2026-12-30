@@ -66,6 +66,7 @@ const USAGE: &str = "usage:
                                           every sparse attention layer with its indexer, same kind of dump
   elbowroom check-engram <model.gguf> <steps dump dir> [--gpu]
                                           the engram lookup, token by token, same kind of dump
+  elbowroom check-parts <model.gguf> <token ids>   every part of every layer alone against a pass in 64-bit arithmetic
   elbowroom check-pick                    the block selection on the GPU against the host's, no model needed
   elbowroom check-image <model.gguf> <dump dir> [--gpu]
                                           a prompt with an image through the trunk against a dump from
@@ -264,6 +265,7 @@ fn main() -> ExitCode {
             };
             check::check_vision(mmproj, image, dump, rounding, flag("--from-dump"))
         }
+        ["check-parts", model, ids] => check::check_parts(model, ids),
         ["check-pick"] => check::check_pick(),
         ["check-template", cases, dir] => template::check(cases, dir, None),
         ["check-template", cases, dir, model] => {
