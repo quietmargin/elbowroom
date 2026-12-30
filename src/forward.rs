@@ -8,6 +8,7 @@
 
 use crate::attn::{self, AttnState};
 use crate::bank::Banks;
+use crate::draft_list::{self, DraftList};
 use crate::engram::{self, EngramState};
 use crate::ffn;
 use crate::gdn::{self, GdnState};
@@ -223,17 +224,13 @@ pub struct GpuForward<'a> {
     pub trace_rows: Vec<Vec<f32>>,
     mtp: Option<GpuMtp<'a>>,
     elastic: Option<Elastic>,
-    /// a draft picks among the first tokens of the vocabulary, this many, and the tokens seen so far; 0 for all
-    draft_vocab: usize,
+    /// what a draft picks among
+    draft_list: DraftList,
     /// the most tokens of a wide step, and the experts such a step holds outside the bank at a time
     wide_cap: usize,
     wide_scratch: usize,
     /// the most tokens of a read that goes layer by layer
     long_cap: usize,
-    /// the tokens seen so far that are past the first `draft_vocab`, in order of first sight
-    seen_more: Vec<u32>,
-    seen: std::collections::HashSet<u32>,
-    seen_changed: bool,
 }
 
 /// Experts a wide step can hold outside the bank at a time, see `GpuFfn::run_wide`.
@@ -337,7 +334,7 @@ pub struct Kept {
     /// whether cells had positions of their own
     placed: bool,
     engram: usize,
-    seen_more: usize,
+    drafts: draft_list::Mark,
     /// the delta-net layers' carried state and the lookup's, buffer by buffer
     state: Vec<Vec<f32>>,
     /// the streams of the last token
@@ -420,22 +417,19 @@ impl<'a> GpuForward<'a> {
             trace_rows: Vec::new(),
             mtp: None,
             elastic: budget.map(|budget| Elastic { limit: budget, budget, sharing: None, max_ctx: n_ctx, settled: 0 }),
-            draft_vocab: 0,
+            draft_list: DraftList::whole(),
             wide_cap: WIDE_MAX,
             wide_scratch: WIDE_SCRATCH,
             long_cap: LONG_MAX,
-            seen_more: Vec::new(),
-            seen: Default::default(),
-            seen_changed: true,
             hc,
         })
     }
 
-    /// Drafts pick among the first `n` tokens of the vocabulary and the tokens seen since the last `reset`,
-    /// and do not read the rest of the output matrix; 0 for the whole vocabulary. Set it before the first token.
-    /// The trunk checks every draft with the whole vocabulary, so this changes how many drafts hold, not the text.
-    pub fn set_draft_vocab(&mut self, n: usize) {
-        self.draft_vocab = n;
+    /// Drafts pick among the first `n` tokens of the vocabulary and what the text since the last `reset` adds, see
+    /// `DraftList`; 0 for the whole vocabulary. Set it before the first token.
+    pub fn set_draft_vocab(&mut self, n: usize) -> Result<(), String> {
+        self.draft_list = DraftList::new(self.m, n)?;
+        Ok(())
     }
 
     /// Gives the next `t` cells their positions, if a cell's position is no longer its index: the cells of
@@ -511,15 +505,7 @@ impl<'a> GpuForward<'a> {
     }
 
     fn see(&mut self, tokens: &[u32]) {
-        for &t in tokens {
-            if t & ROW != 0 {
-                continue;
-            }
-            if self.draft_vocab > 0 && t as usize >= self.draft_vocab && self.seen.insert(t) {
-                self.seen_more.push(t);
-                self.seen_changed = true;
-            }
-        }
+        tokens.iter().filter(|&t| t & ROW == 0).for_each(|&t| self.draft_list.see(t));
     }
 
     pub fn gpu(&self) -> &Gpu {
@@ -1113,9 +1099,7 @@ impl<'a> GpuForward<'a> {
             attn.chain(self.mtp.as_mut().map(|b| &mut b.attn)).for_each(|l| l.set_pos(None));
             (self.pos, self.shift) = (None, 0);
         }
-        self.seen.clear();
-        self.seen_more.clear();
-        self.seen_changed = true;
+        self.draft_list.reset();
         // a new pass starts with small caches again, and the bank gets their room at the next step
         if let Some(el) = self.elastic.as_mut() {
             el.settled = 0;
@@ -1188,10 +1172,10 @@ impl<'a> GpuForward<'a> {
         let mut t = token;
         for _ in 0..depth {
             mtp.block(&mut self.hc, &self.k_attn, &self.k_ffn, m, &[t], &h, true)?;
-            t = if self.draft_vocab > 0 {
-                let t = self.hc.pick_among(self.draft_vocab, &self.seen_more, self.seen_changed)?;
-                self.seen_changed = false;
-                t
+            t = if self.draft_list.first() > 0 {
+                let first = self.draft_list.first();
+                let (more, changed) = self.draft_list.more();
+                self.hc.pick_among(first, more, changed)?
             } else {
                 crate::generate::top2(&self.hc.logits_dev(1)?[0]).0 .0
             };
@@ -1268,7 +1252,7 @@ impl<'a> GpuForward<'a> {
             shift: self.shift,
             placed: self.pos.is_some(),
             engram: self.engram.len(),
-            seen_more: self.seen_more.len(),
+            drafts: self.draft_list.mark(),
             state: self.carried().into_iter().map(|b| gpu.download(b)).collect::<Result<_, _>>()?,
             h_last: gpu.download(&self.h_last())?,
         })
@@ -1276,7 +1260,7 @@ impl<'a> GpuForward<'a> {
 
     /// Back to the place of `k`: the tokens after it are forgotten, none can be taken back.
     pub fn restore(&mut self, k: &Kept) -> Result<(), String> {
-        if k.n > self.n || k.engram > self.engram.len() || k.seen_more > self.seen_more.len() || (k.placed && self.pos.is_none()) {
+        if k.n > self.n || k.engram > self.engram.len() || !self.draft_list.holds(&k.drafts) || (k.placed && self.pos.is_none()) {
             return Err("a kept copy is not of this pass".into());
         }
         let gpu = self.hc.gpu();
@@ -1303,10 +1287,7 @@ impl<'a> GpuForward<'a> {
             attn.chain(self.mtp.as_mut().map(|b| &mut b.attn)).for_each(|l| l.set_pos(None));
             self.pos = None;
         }
-        for t in self.seen_more.drain(k.seen_more..) {
-            self.seen.remove(&t);
-        }
-        self.seen_changed = true;
+        self.draft_list.back(&k.drafts);
         Ok(())
     }
 

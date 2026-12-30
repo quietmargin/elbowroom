@@ -145,7 +145,7 @@ pub fn check_repeat(
     let mut fwd = GpuForward::new_elastic(&m, n_ctx.max(tokens.len() + rows_all + n_reply + 64), budget, pin)?;
     if draft > 0 {
         fwd.enable_mtp(n_ctx.max(tokens.len() + rows_all + n_reply + 64))?;
-        fwd.set_draft_vocab(draft_vocab);
+        fwd.set_draft_vocab(draft_vocab)?;
     }
     let per = tokens.len() / (sized.len() + 1);
     let mut first: Option<(Vec<Vec<f32>>, Vec<(String, Vec<f32>)>)> = None;

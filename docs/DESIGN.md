@@ -16,7 +16,7 @@ A 16 GB card with a desktop on it has room for about a third of the experts.
 
 ## A step
 
-1. **Draft.** The model's own draft block (MTP) guesses up to 3 tokens.
+1. **Draft.** The model's own draft block (MTP) guesses up to 3 tokens. It does not pick from the whole vocabulary, which would take longer than it gains, but from the first 65,536 tokens, those seen in the conversation, and all tokens of a script the text is using, such as Chinese or Cyrillic.
 2. **Verify.** The trunk takes the last token and the guesses in one pass. A guess holds only if the trunk picks the same token, so drafting changes the speed and not the text. Wrong guesses are taken back: the state that carries over from token to token lives in rings of buffers.
 3. **In each layer** the router's choice stays on the card. A small kernel finds which chosen experts are already there, gives the missing ones a slot, and launches their copy out of page-locked memory. Experts already on the card are computed while the copies run.
 
@@ -48,6 +48,7 @@ llama.cpp is the reference. Weights are used as the file has them, and speed is 
 | `src/system/` | what the engine asks of the operating system and the graphics driver: the room on the card in `card.rs`, the mapping of the model file in `file.rs` (with `hip/` the only place with `unsafe` code), printed figures in `process.rs`. `simulated.rs` has drivers that are not there, for tests |
 | `kernels/` | the kernels, a file per kind of layer; `kernels.hip` includes them all, `common.hip` has what they share |
 | `src/forward.rs` | the forward pass: steps, reads, rollback, elastic memory |
+| `src/draft_list.rs` | which tokens a draft may pick from |
 | `src/bank.rs` | the expert bank, one per size of expert |
 | `src/give_back.rs` | the rule for giving card memory to other programs: the room on the card in, a size out |
 | `src/quant.rs` | the formats of the weights, unpacked on the host |

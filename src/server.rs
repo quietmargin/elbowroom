@@ -1020,7 +1020,7 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     };
     if o.draft > 0 {
         fwd.enable_mtp(o.n_ctx)?;
-        fwd.set_draft_vocab(o.draft_vocab);
+        fwd.set_draft_vocab(o.draft_vocab)?;
     }
     if !(READ_LEAST..=crate::forward::LONG_MAX).contains(&o.read) {
         return Err(format!("--read must be {READ_LEAST} to {}", crate::forward::LONG_MAX));

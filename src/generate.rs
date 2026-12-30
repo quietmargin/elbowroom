@@ -75,7 +75,7 @@ pub fn generate(
     let mut fwd = GpuForward::new(&m, prompt.len() + n_predict, n_slots, pin)?;
     if draft > 0 {
         fwd.enable_mtp(prompt.len() + n_predict + draft)?;
-        fwd.set_draft_vocab(draft_vocab);
+        fwd.set_draft_vocab(draft_vocab)?;
     }
 
     let start = Instant::now();
@@ -548,7 +548,7 @@ pub fn converse(
     }
     if draft > 0 {
         fwd.enable_mtp(n_ctx)?;
-        fwd.set_draft_vocab(draft_vocab);
+        fwd.set_draft_vocab(draft_vocab)?;
     }
     let mut ctx: Vec<u32> = Vec::new();
     let mut request = 0;

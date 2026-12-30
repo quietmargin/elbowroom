@@ -39,9 +39,6 @@ struct DevHc {
     up: DevBuf<u8>,
 }
 
-/// The most tokens past the first ones that a draft may pick from, see `GpuHc::pick_among`.
-const MORE_ROWS: usize = 16384;
-
 /// The results of `mix_dev` for the tokens of a long read, kept until the experts ran over all of them.
 struct Kept {
     mixed: DevBuf<f32>,
@@ -126,7 +123,7 @@ impl<'a> GpuHc<'a> {
             rows: None,
             cap: T_MAX,
             tok_ids: gpu.alloc(T_MAX)?,
-            more_rows: gpu.shared(MORE_ROWS)?,
+            more_rows: gpu.shared(hp.n_vocab)?,
             conf: None,
             k_mixed: gpu.kernel("elb_hc_mixed")?,
             k_combine: gpu.kernel("elb_hc_combine")?,
@@ -477,7 +474,7 @@ impl<'a> GpuHc<'a> {
         }
         let (n, v) = (hp.n_embd, hp.n_vocab);
         let n_first = n_first.min(v);
-        let n_more = more.len().min(MORE_ROWS).min(v - n_first);
+        let n_more = more.len().min(v - n_first);
         let w = self.output.as_ref().unwrap();
         self.gpu.mv_q8_0_n(&self.k_mv, &w.slice(0, n_first * (n / 32 * 34)), n, n_first, &self.mq, &self.md, &self.logits, 1.0, 0, 1, n, n_first)?;
         if n_more > 0 {

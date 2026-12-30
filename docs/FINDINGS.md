@@ -43,12 +43,14 @@ In the order they were made. Each gain is over the build just before it.
 | Q8_0 products in segments, weights regrouped at load | +8% | any |
 | Independent products that share an input in one launch | +3% | any |
 | Copies of missing experts run beside the products of those present | +5% | memory, link |
+| Drafts may also pick any token of a script the text uses (the first 65,536 have next to no Chinese or Cyrillic) | Russian and Chinese +23%, Japanese +13%, others the same | any |
 
 With every expert on the card there is nothing left to copy, so the changes to copying, slots, cache planning and overlap no longer matter. The time then goes to memory bandwidth and launches.
 
 ## Replies: what did not help
 
 - **A draft window deeper than 3 [memory].** Only text that repeats its input gains. Each further token costs about 63 MiB of kept state. With all experts resident a drafted token is cheaper, so this is worth another look on a 32 GB card.
+- **More of the vocabulary for every draft.** All of it in place of the first 65,536 tokens: 1% more drafts accepted on English and code, and 7 to 8% slower. German and French are 6 to 7% slower too: their drafts are weaker for another reason than the list.
 - **A window that adapts to how sure the draft is.** About 2%; not built.
 - **Copying drafts from the context (prompt lookup).** Good on whole files returned unchanged, nothing elsewhere. In real agent sessions about 7% of the output was long copies.
 - **DFlash2, a separate drafter [memory].** Measured in llama.cpp, not here. Over nine kinds of text it gave 95 tokens/s with 4 drafted and 87 with 7, against 82 for MTP: far better on maths, code and JSON, worse on prose with 7 drafted. MTP drafts are much cheaper in this engine, and by our estimate DFlash2 would come out 4 to 8% slower overall. On a card with memory to spare it deserves a real test.

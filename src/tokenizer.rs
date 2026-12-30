@@ -111,6 +111,11 @@ impl Tokenizer {
         }
     }
 
+    /// The text of a token; None if it is a control token or holds a part of a character.
+    pub fn text(&self, id: u32) -> Option<String> {
+        String::from_utf8(self.piece(id)).ok().filter(|t| !t.is_empty())
+    }
+
     /// `add_special` adds BOS if the model asks for it. `parse_special` turns the text of control tokens into those tokens.
     pub fn tokenize(&self, text: &[u8], add_special: bool, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
