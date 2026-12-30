@@ -1,17 +1,22 @@
-//! The accuracy gate: the engine's next-token distributions against llama.cpp's, over chunks of a text.
-//! The reference is the file `llama-perplexity --kl-divergence-base` writes, and the numbers are computed
-//! the way `llama-perplexity --kl-divergence` computes them, so they compare with that tool's.
+//! The accuracy gate: the engine's next-token distributions against a reference, over chunks of a text. The reference
+//! is llama.cpp's, the file `llama-perplexity --kl-divergence-base` writes, or that of the exact pass in the same form
+//! (`write-exact`). The numbers are computed the way `llama-perplexity --kl-divergence` computes them, so they compare
+//! with that tool's.
 //!
 //! File: "_logits_", n_ctx, n_vocab, n_chunk (i32 each), n_chunk * n_ctx tokens (i32), then per chunk one
 //! record for each position n_ctx/2 .. n_ctx-2: scale and lowest log-probability (f32 each), then one u16
 //! per vocabulary entry (padded to an even count); log p = scale * u16 + lowest.
 //! Every chunk starts from an empty context.
 
+use crate::exact::{Exact, Rounding};
 use crate::forward::{Forward, GpuForward, HostForward};
 use crate::gguf::Gguf;
 use crate::model::Model;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 
 const MAGIC: &[u8; 8] = b"_logits_";
@@ -19,6 +24,8 @@ const MAGIC: &[u8; 8] = b"_logits_";
 // and a point of same top tokens. Q5 in place of Q6 is well outside
 const KL_ROOM: f64 = 1.17;
 const TOP_ROOM: f64 = 1.0;
+/// The chunk length of the gate's reference files.
+const EXACT_CTX: i32 = 4096;
 
 fn record_len(n_vocab: usize) -> usize {
     2 * n_vocab.div_ceil(2) + 4
@@ -84,17 +91,18 @@ fn forward<'a>(m: &'a Model<'a>, n_ctx: usize, on_gpu: bool, n_slots: usize) -> 
     Ok(if on_gpu { Box::new(GpuForward::new(m, n_ctx, n_slots, false)?) } else { Box::new(HostForward::new(m)?) })
 }
 
+/// Token ids separated by anything that is no digit, as `elbowroom tokenize` prints them.
+fn read_ids(path: &str) -> Result<Vec<i32>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    text.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).map(|t| t.parse().map_err(|_| format!("bad token {t}"))).collect()
+}
+
 /// Writes a reference file from the engine itself, for comparing its host and GPU versions.
 /// `tokens_path`: token ids separated by white space, as `elbowroom tokenize` prints them.
 pub fn write_base(model_path: &str, tokens_path: &str, out_path: &str, n_ctx: usize, on_gpu: bool) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
-    let text = std::fs::read_to_string(tokens_path).map_err(|e| format!("{tokens_path}: {e}"))?;
-    let tokens: Vec<i32> = text
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|t| !t.is_empty())
-        .map(|t| t.parse().map_err(|_| format!("bad token {t}")))
-        .collect::<Result<_, _>>()?;
+    let tokens = read_ids(tokens_path)?;
     let n_chunk = tokens.len() / n_ctx.max(1);
     if n_ctx < 4 || n_chunk == 0 {
         return Err(format!("{} tokens do not fill one chunk of {n_ctx}", tokens.len()));
@@ -122,6 +130,72 @@ pub fn write_base(model_path: &str, tokens_path: &str, out_path: &str, n_ctx: us
             }
         }
     }
+    println!("wrote {n_chunk} chunks of {n_ctx} tokens to {out_path}");
+    Ok(())
+}
+
+/// Writes a reference file from the pass in 64-bit arithmetic, `at_once` chunks side by side. `like` has the tokens: a
+/// reference file, or token ids as `elbowroom tokenize` prints them, which are cut into chunks of `EXACT_CTX`.
+pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Rounding, at_once: usize, max_chunks: Option<usize>) -> Result<(), String> {
+    let g = Gguf::open(Path::new(model_path))?;
+    let m = Model::new(&g)?;
+    let mut start = [0u8; 8];
+    let is_base = std::fs::File::open(like).and_then(|mut f| f.read_exact(&mut start)).is_ok() && start == *MAGIC;
+    let ([n_ctx, n_vocab, n_chunk], tokens) = if is_base {
+        let (_, sizes, tokens) = open_base(like)?;
+        (sizes, tokens)
+    } else {
+        let tokens = read_ids(like)?;
+        let n_chunk = tokens.len() as i32 / EXACT_CTX;
+        if n_chunk == 0 {
+            return Err(format!("{like}: {} tokens do not fill one chunk of {EXACT_CTX}", tokens.len()));
+        }
+        ([EXACT_CTX, m.hp.n_vocab as i32, n_chunk], tokens)
+    };
+    if n_ctx < 4 || n_vocab as usize != m.hp.n_vocab || tokens.iter().any(|t| *t < 0 || *t >= n_vocab) {
+        return Err(format!("{like} does not fit this model"));
+    }
+    let (n_ctx, n_chunk) = (n_ctx as usize, max_chunks.map_or(n_chunk as usize, |c| c.clamp(1, n_chunk as usize)));
+    let tokens: Vec<u32> = tokens[..n_chunk * n_ctx].iter().map(|t| *t as u32).collect();
+    // under another name until it is whole
+    let part = format!("{out_path}.part");
+    let bad = |e: std::io::Error| format!("{part}: {e}");
+    let file = std::fs::File::create(&part).map_err(bad)?;
+    let mut head = MAGIC.to_vec();
+    for v in [n_ctx as u32, n_vocab as u32, n_chunk as u32].iter().chain(&tokens) {
+        head.extend(v.to_le_bytes());
+    }
+    file.write_all_at(&head, 0).map_err(bad)?;
+    let (first, bytes) = (n_ctx / 2, 2 * record_len(m.hp.n_vocab));
+    let scored = n_ctx - 1 - first;
+    let (next, failed, start) = (AtomicUsize::new(0), Mutex::new(None), Instant::now());
+    std::thread::scope(|s| {
+        for _ in 0..at_once.clamp(1, n_chunk) {
+            s.spawn(|| loop {
+                let c = next.fetch_add(1, Ordering::Relaxed);
+                if c >= n_chunk || failed.lock().unwrap().is_some() {
+                    break;
+                }
+                let keep = |pos: usize, logits: &[f64]| {
+                    let mut rec = Vec::new();
+                    encode(&logits.iter().map(|v| *v as f32).collect::<Vec<_>>(), &mut rec);
+                    let rec: Vec<u8> = rec.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    if let Err(e) = file.write_all_at(&rec, (head.len() + (c * scored + pos - first) * bytes) as u64) {
+                        *failed.lock().unwrap() = Some(bad(e));
+                    }
+                };
+                match Exact::logits(&m, rounding, &tokens[c * n_ctx..(c + 1) * n_ctx - 1], first, keep) {
+                    Ok(()) => println!("chunk {} of {n_chunk} done after {:.0} s", c + 1, start.elapsed().as_secs_f64()),
+                    Err(e) => *failed.lock().unwrap() = Some(e),
+                }
+            });
+        }
+    });
+    if let Some(e) = failed.into_inner().unwrap() {
+        return Err(e);
+    }
+    file.sync_all().map_err(bad)?;
+    std::fs::rename(&part, out_path).map_err(bad)?;
     println!("wrote {n_chunk} chunks of {n_ctx} tokens to {out_path}");
     Ok(())
 }
@@ -199,10 +273,10 @@ pub fn gate(model_path: &str, base_path: &str, other: Option<&str>, on_gpu: bool
     let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
     let top = 100.0 * same as f64 / n;
     println!("positions compared: {}", kls.len());
-    println!("mean KL(llama.cpp || engine): {mean:.4} +- {:.4}", (var / n).sqrt());
+    println!("mean KL(reference || engine): {mean:.4} +- {:.4}", (var / n).sqrt());
     println!("KL median {:.4}, 99% {:.4}, largest {:.4}", pct(0.5), pct(0.99), pct(1.0));
     println!("same top token: {top:.1}%");
-    println!("perplexity: engine {:.4}, llama.cpp {:.4}", (nll / n).exp(), (nll_base / n).exp());
+    println!("perplexity: engine {:.4}, reference {:.4}", (nll / n).exp(), (nll_base / n).exp());
     let limits = format!("mean KL at most {max_kl:.4} and same top token at least {min_top:.1}%");
     if mean > max_kl || top < min_top {
         return Err(format!("gate NOT passed: it takes {limits}"));
@@ -435,29 +509,34 @@ pub fn check_wide(
     Ok(())
 }
 
+/// A reference file, read up to its first record: n_ctx, n_vocab, n_chunk, and the tokens.
+fn open_base(p: &str) -> Result<(BufReader<std::fs::File>, [i32; 3], Vec<i32>), String> {
+    let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?);
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).map_err(|e| format!("{p}: {e}"))?;
+    if &magic != MAGIC {
+        return Err(format!("{p} is not a file from llama-perplexity --kl-divergence-base"));
+    }
+    let head = [read_i32(&mut r)?, read_i32(&mut r)?, read_i32(&mut r)?];
+    if head.iter().any(|v| *v < 1) {
+        return Err(format!("{p}: bad header"));
+    }
+    let tokens = (0..head[0] as usize * head[2] as usize).map(|_| read_i32(&mut r)).collect::<Result<_, _>>()?;
+    Ok((r, head, tokens))
+}
+
 /// KL and top-token agreement between two reference files of the same text: `base` as the reference,
 /// `other` in the place of the engine. Shows how far two runs of llama.cpp itself are apart.
 pub fn base_kl(base_path: &str, other_path: &str) -> Result<(f64, f64), String> {
-    let open = |p: &str| -> Result<(BufReader<std::fs::File>, [i32; 3], Vec<i32>), String> {
-        let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?);
-        let mut magic = [0u8; 8];
-        r.read_exact(&mut magic).map_err(|e| format!("{p}: {e}"))?;
-        if &magic != MAGIC {
-            return Err(format!("{p} is not a file from llama-perplexity --kl-divergence-base"));
-        }
-        let head = [read_i32(&mut r)?, read_i32(&mut r)?, read_i32(&mut r)?];
-        if head.iter().any(|v| *v < 1) {
-            return Err(format!("{p}: bad header"));
-        }
-        let tokens = (0..head[0] as usize * head[2] as usize).map(|_| read_i32(&mut r)).collect::<Result<_, _>>()?;
-        Ok((r, head, tokens))
-    };
-    let (mut a, head, tokens) = open(base_path)?;
-    let (mut b, head_b, tokens_b) = open(other_path)?;
-    if head != head_b || tokens != tokens_b {
+    let (mut a, head, tokens) = open_base(base_path)?;
+    let (mut b, head_b, tokens_b) = open_base(other_path)?;
+    // one of them may hold fewer chunks
+    let n_chunk = head[2].min(head_b[2]) as usize;
+    let n_tok = n_chunk * head[0] as usize;
+    if head[..2] != head_b[..2] || tokens[..n_tok] != tokens_b[..n_tok] {
         return Err("the two files are not of the same text and settings".into());
     }
-    let (n_ctx, n_vocab, n_chunk) = (head[0] as usize, head[1] as usize, head[2] as usize);
+    let (n_ctx, n_vocab) = (head[0] as usize, head[1] as usize);
     let len = record_len(n_vocab);
     let (mut bytes, mut rec, mut logits) = (vec![0u8; 2 * len], vec![0u16; len], vec![0f32; n_vocab]);
     let mut read = |r: &mut BufReader<std::fs::File>, rec: &mut [u16]| -> Result<(), String> {

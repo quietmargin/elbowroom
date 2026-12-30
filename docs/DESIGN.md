@@ -38,7 +38,7 @@ A prompt is read up to 16,384 tokens at a time, layer by layer: all of them go t
 
 ## Accuracy
 
-llama.cpp is the reference. Weights are used as the file has them, and speed is not bought with accuracy. Adding the same numbers in another order already moves this model's output a little, so two batch sizes of llama.cpp differ too, and Elbowroom differs from llama.cpp by slightly more than that. A pass in 64-bit arithmetic (`check-exact`) found neither of the two nearer to the exact result. The figures and limits are in [CONTRIBUTING.md](../CONTRIBUTING.md#the-accuracy-gate).
+llama.cpp is the reference. Weights are used as the file has them, and speed is not bought with accuracy. Adding the same numbers in another order already moves this model's output a little, so two batch sizes of llama.cpp differ too, and Elbowroom differs from llama.cpp by slightly more than that. On short prompts a pass in 64-bit arithmetic (`check-exact`) found neither of the two nearer to the exact result; over the 24,564 positions of the gate, Elbowroom is 3 to 5% further from it than llama.cpp, by KL divergence. The figures and limits are in [CONTRIBUTING.md](../CONTRIBUTING.md#the-accuracy-gate).
 
 ## The source
 

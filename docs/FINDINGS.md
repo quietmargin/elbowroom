@@ -146,6 +146,7 @@ All of them fail. The limit is 5e-6 for the median over all layers; unbroken bui
 - **`check-parts` runs the kernels of single tokens**, and those of reads for the long attention run only. `check-wide` ties the others to them, bit for bit.
 - **Whole passes hide small faults** in all but the first layers: the rounding of the layers before is larger.
 - **The same top token as llama.cpp is no test on a short prompt.** On 122 tokens the pass in 64-bit arithmetic agreed with llama.cpp on 112, with the engine on 114.
+- **An exact reference does not make the gate sharper.** Q4, two chunks of the gate's text, KL from llama.cpp's file and from the exact result: unbroken 0.031 and 0.035, decay 0.1% off 0.450 and 0.446, attention scores 5% off 0.037 and 0.038. The last passes either way. What it gives is a yardstick that is not another program's rounding.
 - **Few tokens mislead.** 20 tokens of text around an image gave a mean ratio of 1.33 over the layers, 68 and 92 around the same image 1.01.
 
 ## Traps in measuring

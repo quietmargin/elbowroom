@@ -101,8 +101,20 @@ fn par(n: usize, spread: bool, f: impl Fn(usize) -> f64 + Sync) -> Vec<f64> {
     y
 }
 
+/// The sum of f(a) * b, in eight sums side by side so that the compiler can use wide instructions.
+fn sum_of<A: Copy>(a: &[A], b: &[f64], f: impl Fn(A) -> f64) -> f64 {
+    let ((a8, a_rest), (b8, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let mut acc = [0f64; 8];
+    for (x, y) in a8.iter().zip(b8) {
+        for i in 0..8 {
+            acc[i] += f(x[i]) * y[i];
+        }
+    }
+    acc.iter().sum::<f64>() + a_rest.iter().zip(b_rest).map(|(x, y)| f(*x) * y).sum::<f64>()
+}
+
 fn dot(a: &[f64], b: &[f64]) -> f64 {
-    a.iter().zip(b).map(|(x, y)| x * y).sum()
+    sum_of(a, b, |v| v)
 }
 
 fn sigmoid(x: f64) -> f64 {
@@ -179,7 +191,7 @@ impl Math {
             let mut sum = 0f64;
             for (block, xb) in w.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().zip(x.as_chunks::<Q8_BLOCK>().0) {
                 let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]])) as f64;
-                sum += d * block[2..].iter().zip(xb).map(|(a, b)| (*a as i8) as f64 * b).sum::<f64>();
+                sum += d * sum_of(&block[2..], xb, |v| (v as i8) as f64);
             }
             sum
         })
@@ -188,11 +200,13 @@ impl Math {
     fn mv_k(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
         assert!(x.len() == w.n_in);
         let x = self.act(x, K_BLOCK);
+        // for the minimums, one per 32 values
+        let sums: Vec<f64> = x.as_chunks::<32>().0.iter().map(|b| b.iter().sum()).collect();
         par(w.n_out, self.spread, |r| {
             let mut sum = 0f64;
-            for (block, xb) in w.k_blocks(r).zip(x.as_chunks::<K_BLOCK>().0) {
-                sum += block.d as f64 * block.ints.iter().zip(xb).map(|(a, b)| *a as f64 * b).sum::<f64>();
-                sum -= block.dmin as f64 * block.mins.iter().zip(xb.as_chunks::<32>().0).map(|(m, b)| *m as f64 * b.iter().sum::<f64>()).sum::<f64>();
+            for ((block, xb), sums) in w.k_blocks(r).zip(x.as_chunks::<K_BLOCK>().0).zip(sums.as_chunks::<8>().0) {
+                sum += block.d as f64 * sum_of(&block.ints, xb, |v| v as f64);
+                sum -= block.dmin as f64 * sum_of(&block.mins, sums, |v| v as f64);
             }
             sum
         })
@@ -203,7 +217,7 @@ impl Math {
         let n = x.len();
         let x: Vec<f64> =
             if bf16 && self.rounding == Rounding::Llama { x.iter().map(|v| crate::attn::to_bf16(*v as f32) as f64).collect() } else { x.to_vec() };
-        par(w.len() / n, self.spread, |r| w[r * n..(r + 1) * n].iter().zip(&x).map(|(a, b)| *a as f64 * b).sum())
+        par(w.len() / n, self.spread, |r| sum_of(&w[r * n..(r + 1) * n], &x, |v| v as f64))
     }
 }
 
@@ -577,42 +591,66 @@ impl<'a> Exact<'a> {
         self.row(&row, token, [self.pos - 1; 3], want_logits)
     }
 
-    /// Tokens of text from the start of a sequence, with what went into and came out of every part: [layer][token].
-    /// Each layer runs on a thread of its own and hands its streams to the next, which keeps all cores busy.
-    pub fn trace(m: &'a Model<'a>, rounding: Rounding, tokens: &[u32]) -> Result<Vec<Vec<LayerIo>>, String> {
-        let mut all = Exact::new(m, rounding)?;
-        let (hp, math) = (&m.hp, Math { rounding, spread: false });
-        let table = m.tok_embd()?;
-        let mut engram = Some(&mut all.engram);
+    /// Tokens of text from the start of a sequence. Each layer runs on a thread of its own and hands its streams to the
+    /// next, which keeps all cores busy; `ends` threads give those after the last layer to `end`, in any order.
+    /// With `trace`, what went into and came out of every part: [layer][token].
+    fn pipeline(mut self, tokens: &[u32], trace: bool, ends: usize, end: impl Fn(usize, Vec<f64>) + Sync) -> Result<Vec<Vec<LayerIo>>, String> {
+        let (hp, math) = (&self.m.hp, Math { spread: false, ..self.math });
+        let table = self.m.tok_embd()?;
+        let mut engram = Some(&mut self.engram);
         Ok(std::thread::scope(|s| {
-            let (first, mut streams) = std::sync::mpsc::sync_channel::<Vec<f64>>(2);
+            let (first, mut streams) = std::sync::mpsc::sync_channel::<(usize, Vec<f64>)>(2);
             s.spawn(move || {
-                for t in tokens {
+                for (i, t) in tokens.iter().enumerate() {
                     let mut row = vec![0f32; hp.n_embd];
                     table.dequant_row(*t as usize, &mut row);
                     // it fails only if a layer's thread has panicked, which the join below reports
-                    let _ = first.send(row.iter().map(|v| *v as f64).collect::<Vec<_>>().repeat(hp.hc));
+                    let _ = first.send((i, row.iter().map(|v| *v as f64).collect::<Vec<_>>().repeat(hp.hc)));
                 }
             });
             let mut running = Vec::with_capacity(hp.n_layer);
-            for (il, layer) in all.layers.iter_mut().enumerate() {
+            for (il, layer) in self.layers.iter_mut().enumerate() {
                 let (send, next) = std::sync::mpsc::sync_channel(2);
                 let from = std::mem::replace(&mut streams, next);
                 let mut engram = if il == hp.ple_layer { engram.take() } else { None };
-                let last = il + 1 == hp.n_layer;
                 running.push(s.spawn(move || {
-                    let step = |(i, mut res): (usize, Vec<f64>)| {
-                        let io = layer.step(hp, math, engram.as_deref_mut(), &mut res, tokens[i], [i as u32; 3], true);
-                        if !last {
-                            let _ = send.send(res);
-                        }
-                        io.expect("traced")
-                    };
-                    from.into_iter().enumerate().map(step).collect::<Vec<_>>()
+                    let mut io = Vec::new();
+                    for (i, mut res) in from {
+                        io.extend(layer.step(hp, math, engram.as_deref_mut(), &mut res, tokens[i], [i as u32; 3], trace));
+                        let _ = send.send((i, res));
+                    }
+                    io
                 }));
             }
+            let streams = std::sync::Mutex::new(streams);
+            let take = || streams.lock().unwrap().recv();
+            std::thread::scope(|s| {
+                for _ in 0..ends {
+                    s.spawn(|| {
+                        while let Ok((i, res)) = take() {
+                            end(i, res);
+                        }
+                    });
+                }
+            });
             running.into_iter().map(|r| r.join().expect("a layer of the exact pass")).collect()
         }))
+    }
+
+    /// What went into and came out of every part for tokens of text from the start of a sequence: [layer][token].
+    pub fn trace(m: &'a Model<'a>, rounding: Rounding, tokens: &[u32]) -> Result<Vec<Vec<LayerIo>>, String> {
+        Exact::new(m, rounding)?.pipeline(tokens, true, 1, |_, _| {})
+    }
+
+    /// Gives the logits of the tokens from `first` on to `keep`, in any order and from several threads.
+    pub fn logits(m: &'a Model<'a>, rounding: Rounding, tokens: &[u32], first: usize, keep: impl Fn(usize, &[f64]) + Sync) -> Result<(), String> {
+        let (w, output, math) = (m.hc("output_hc")?, m.output()?, Math { rounding, spread: false });
+        Exact::new(m, rounding)?.pipeline(tokens, false, 16, |i, res| {
+            if i >= first {
+                keep(i, &math.mv_q8(&output, &mix(&m.hp, math, &w, &res).0));
+            }
+        })?;
+        Ok(())
     }
 
     /// The input of the output head and the logits, from the streams after the last layer.
@@ -651,5 +689,21 @@ impl<'a> Exact<'a> {
         let steps = rows.chunks_exact(hp.n_embd).enumerate().map(|(i, row)| self.row(row, hp.ple_image, crate::forward::row_pos(p0, nx, i), false)).collect();
         self.pos = p0 + nx.max(ny) as u32;
         steps
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_by_side_sums_take_every_value_once() {
+        for n in 0..40 {
+            let a: Vec<i32> = (0..n).map(|i| i * 3 - 20).collect();
+            let b: Vec<f64> = (0..n).map(|i| f64::from(i * i % 17 - 5)).collect();
+            // whole numbers this small add up exactly in any order
+            let plain: f64 = a.iter().zip(&b).map(|(x, y)| f64::from(*x) * y).sum();
+            assert_eq!(sum_of(&a, &b, f64::from), plain, "{n} values");
+        }
     }
 }

@@ -35,7 +35,7 @@ There are two known texts for each quant in `tests/traces/`; `quick` takes those
 
 ### Comparing with llama.cpp
 
-`code`, `quick`, `exact` and `soak` need no llama.cpp. `speed` takes its texts from llama.cpp's source, the gate needs a file that llama.cpp writes, and the checks of single layers against llama.cpp need a dump. To set it up for those:
+`code`, `quick`, `exact` and `soak` need no llama.cpp. `speed` takes its texts from llama.cpp's source, the gate needs a file that llama.cpp writes (for its limits, even when it measures from the exact result), and the checks of single layers against llama.cpp need a dump. To set it up for those:
 
 ```sh
 tools/setup-llama.sh
@@ -99,6 +99,25 @@ Harmless changes, such as another order of sums, have moved the engine's figure 
 ```sh
 tools/check.sh gate base.bin base-256.bin
 ```
+
+**Against the exact result.** `write-exact` makes a file of the same kind from the pass in 64-bit arithmetic, where nothing is rounded but the stored weights. The gate then says how wrong the engine is, not how far from another program that rounds too, and a file from llama.cpp gives the limits: 1.17 times its own distance from the exact result, and one point less than its share of same top tokens.
+
+```sh
+. ./elbowroom.conf
+target/release/elbowroom tokenize "$MODEL" tests/gate-text.txt --no-bos --no-parse-special > gate.ids
+target/release/elbowroom write-exact "$MODEL" gate.ids exact.bin --chunks=12
+tools/check.sh gate exact.bin base.bin
+```
+
+It needs no card and no llama.cpp, once per model file: about 50 minutes on a 16-core processor, 12 GB of disk. **Run nothing else that reads a model meanwhile, the gate least of all.** With 60 GB of RAM the two files pushed each other out of memory, and the card stood still for 28 minutes until the writer was done.
+
+| distance from the exact result | llama.cpp, `-ub 1024` | llama.cpp, `-ub 256` | Elbowroom | limits |
+|---|--:|--:|--:|--:|
+| Q6 | 0.0431, 95.0% | 0.0421, 94.9% | 0.0442, 94.9% | 0.0504, 94.0% |
+| Q5 | 0.0422, 94.9% | 0.0429, 94.8% | 0.0441, 94.6% | 0.0493, 93.9% |
+| Q4 | 0.0430, 94.9% | 0.0431, 94.9% | 0.0453, 94.8% | 0.0503, 93.9% |
+
+The standard error of the engine's KL is 0.001. This gate is no sharper than the one above: a small fault in one kind of layer passes both, and `check-parts` is for those.
 
 ### Other tools
 

@@ -157,6 +157,8 @@ const USAGE: &str = "usage:
                                           them through the trunk and takes back the rejected ones
   elbowroom same-text <model.gguf> <trace file> <text file>
                                           compare a trace with the continuation another engine wrote
+  elbowroom write-exact <model.gguf> <token ids file, or base file for its tokens> <out file> [--at-once=N] [--chunks=N] [--llama-rounding]
+                                          a base file for `gate` from the pass in 64-bit arithmetic, in chunks of 4096
   elbowroom write-base <model.gguf> <token ids file> <out file> --ctx=N [--gpu]
                                           the same kind of file from the engine itself
   elbowroom selftest                            run one kernel on the GPU and check its output";
@@ -384,6 +386,10 @@ fn main() -> ExitCode {
         }
         ["same-text", model, trace, other] => generate::same_text(model, trace, other),
         ["base-kl", a, b] => gate::base_kl(a, b).map(|_| ()),
+        ["write-exact", model, like, out] => {
+            let rounding = if flag("--llama-rounding") { exact::Rounding::Llama } else { exact::Rounding::None };
+            gate::write_exact(model, like, out, rounding, value("--at-once").unwrap_or(2), value("--chunks"))
+        }
         ["write-base", model, tokens, out] => match value("--ctx") {
             Some(n_ctx) => gate::write_base(model, tokens, out, n_ctx, flag("--gpu")),
             None => Err(USAGE.to_string()),
