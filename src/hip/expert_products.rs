@@ -101,7 +101,7 @@ impl Gpu {
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(32)) as u32;
         self.check_uniq("mv2_k", bank, uniq, n_sel, slot_bytes)?;
-        // SAFETY: the parameters of elb_mv2_q6_k, elb_mvqs2_q6_k and elb_mvqs2_q5_k in order, sizes checked above; what `uniq` lists is the caller's part.
+        // SAFETY: the parameters of elb_mv2_q6_k and elb_mvqs2_*_k in order, sizes checked above; what `uniq` lists is the caller's part.
         unsafe { self.launch(k, grid, 1024, &args![bank.0.arg(), per, uniq.arg(), slot_bytes, mat_bytes, xq.arg(), xd.arg(), ps, ni, no, ya.arg(), yb.arg()]) }
     }
 
@@ -148,7 +148,7 @@ impl Gpu {
 
     /// True when the Q6_K expert products run in tiles (elb_mvq_q6_k_b3, _b1, elb_mvqs2_q6_k, elb_mvqs_q6_k):
     /// another order of sums than the kernels of before, the same for a step and a read. ELBOW_Q6_OLD keeps those,
-    /// but a layer with Q5_K matrices always runs in tiles.
+    /// but a layer with Q5_K or Q4_K matrices always runs in tiles.
     pub fn q6_tiles(&self, n_embd: usize, n_ff: usize) -> bool {
         !self.q6_old && n_embd == 2048 && n_ff == 512
     }
@@ -166,7 +166,7 @@ impl Gpu {
         work
     }
 
-    /// elb_mvq_q6_k_b3 (rows of 2,048 values), _b1 (rows of 512) or elb_mvq_q5_k_b3: one matrix in `fmt` `mat_off` bytes into each
+    /// elb_mvq_*_b3 (rows of 2,048 values) or _b1 (rows of 512; not for Q4_K): one matrix in `fmt` `mat_off` bytes into each
     /// expert at `addr` times the x of its selections, lists as in `mvw_q6_k`, `work` from `mvq_work`.
     pub fn mvq_k(
         &self,
@@ -186,7 +186,7 @@ impl Gpu {
     ) -> Result<(), String> {
         let x_div = if xq.len > 0 && (n_sel * n_in).is_multiple_of(xq.len) { n_sel * n_in / xq.len } else { 0 };
         need(
-            (n_in == 2048 || n_in == 512 && fmt == Format::Q6K)
+            (n_in == 2048 || n_in == 512 && fmt != Format::Q4K)
                 && n_out.is_multiple_of(512)
                 && work.len >= 3
                 && work.len.is_multiple_of(3)
@@ -199,13 +199,13 @@ impl Gpu {
             let experts = Experts { addr, span, sels, n_sel, end: mat_off + n_out * fmt.bytes(n_in) };
             self.check_work("mvq_k", experts, &self.list(work, work.len)?, 3, 2)?;
         }
-        // SAFETY: the parameters of elb_mvq_q6_k_* and elb_mvq_q5_k_b3 in order, sizes checked above; addresses, spans, selections and `work` are the caller's part.
+        // SAFETY: the parameters of elb_mvq_*_k_b* in order, sizes checked above; addresses, spans, selections and `work` are the caller's part.
         unsafe {
             self.launch(k, grid, 1024, &args![addr.arg(), span.arg(), sels.arg(), work.arg(), mat_off, xq.arg(), xd.arg(), x_div as i32, n_out as i32, y.arg()])
         }
     }
 
-    /// elb_mvqs2_q6_k or elb_mvqs2_q5_k: `mv2_q6_k` for matrices in `fmt`, in the order of sums of the tiles, for rows of 2,048 values.
+    /// elb_mvqs2_*_k: `mv2_q6_k` for matrices in `fmt`, in the order of sums of the tiles, for rows of 2,048 values.
     pub fn mvqs2_k(
         &self,
         k: &Kernel,
@@ -226,10 +226,11 @@ impl Gpu {
         self.mv2_k(k, fmt, bank, uniq, n_sel, slot_bytes, mat_bytes, xq, xd, n_in, n_out, ya, yb)
     }
 
-    /// elb_mvqs_q6_k: `mv_q6_k` in the order of sums of the tiles, for rows of 512 values, 4 rows a wave.
-    pub fn mvqs_q6_k(
+    /// elb_mvqs_*_k: `mv_q6_k` for a matrix in `fmt`, in the order of sums of the tiles, for rows of 512 values, 4 rows a wave.
+    pub fn mvqs_k(
         &self,
         k: &Kernel,
+        fmt: Format,
         bank: (&DevBuf<u64>, usize),
         uniq: &DevBuf<i32>,
         n_sel: usize,
@@ -243,16 +244,13 @@ impl Gpu {
     ) -> Result<(), String> {
         let n_uniq = uniq.len / 5;
         let x_div = if xq.len > 0 && (n_sel * n_in).is_multiple_of(xq.len) { n_sel * n_in / xq.len } else { 0 };
-        need(
-            n_in == 512 && n_out.is_multiple_of(4) && mat_off + n_out * (n_in / 256 * 210) <= slot_bytes && bank.1 > 0,
-            "mvqs_q6_k: matrix does not fit the slot",
-        )?;
-        need(uniq.len.is_multiple_of(5) && n_uniq >= 1 && n_uniq <= n_sel, "mvqs_q6_k: bad list of experts")?;
-        need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvqs_q6_k: vector size mismatch")?;
+        need(n_in == 512 && n_out.is_multiple_of(4) && mat_off + n_out * fmt.bytes(n_in) <= slot_bytes && bank.1 > 0, "mvqs_k: matrix does not fit the slot")?;
+        need(uniq.len.is_multiple_of(5) && n_uniq >= 1 && n_uniq <= n_sel, "mvqs_k: bad list of experts")?;
+        need(x_div >= 1 && xq.len.is_multiple_of(n_in) && xd.len == xq.len / 256 && y.len == n_sel * n_out, "mvqs_k: vector size mismatch")?;
         let (ps, ni, no, per) = (x_div as i32, n_in as i32, n_out as i32, bank.1 as i32);
         let grid = (n_uniq * n_out.div_ceil(128)) as u32;
-        self.check_uniq("mvqs_q6_k", bank, uniq, n_sel, slot_bytes)?;
-        // SAFETY: the parameters of elb_mvqs_q6_k in order, sizes checked above; what `uniq` lists is the caller's part.
+        self.check_uniq("mvqs_k", bank, uniq, n_sel, slot_bytes)?;
+        // SAFETY: the parameters of elb_mvqs_*_k in order, sizes checked above; what `uniq` lists is the caller's part.
         unsafe { self.launch(k, grid, 1024, &args![bank.0.arg(), per, uniq.arg(), slot_bytes, mat_off, xq.arg(), xd.arg(), ps, ni, no, y.arg()]) }
     }
 

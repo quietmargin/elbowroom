@@ -1,4 +1,4 @@
-// Products over the experts of a step or a read, Q6_K, Q5_K and Q8_0, and the activations they take.
+// Products over the experts of a step or a read, Q6_K, Q5_K, Q4_K and Q8_0, and the activations they take.
 #pragma once
 #include "common.hip"
 
@@ -556,8 +556,7 @@ extern "C" __global__ void elb_mvqs_q6_k(const uint8_t * const * chunks, int per
     mvqs_q6_k<1, 8>(chunks, per_chunk, uniq, slot_bytes, mat_off, 0, xq, xd, x_div, n_in, n_out, y, nullptr);
 }
 
-// ---- Q5_K expert products in tiles, for the gate and up matrices. A weight is scale * q - minimum with q of 5 bits,
-// and a scale and a minimum for 32 weights. The order of sums is that of the Q6_K tiles, but a quarter of a block (64
+// ---- Q5_K and Q4_K expert products in tiles. A weight is scale * q - minimum with q of 5 or 4 bits, and a scale and a minimum for 32 weights. The order of sums is that of the Q6_K tiles, but a quarter of a block (64
 // weights) is its two scaled sums of integers, then less its minimums times the sums of the activations they face.
 // The minimums' part of a quarter is one integer until it is scaled.
 
@@ -573,25 +572,33 @@ __device__ __attribute__((always_inline)) inline void q5k_scale_min(const uint8_
     }
 }
 
-// The N * 4 weights from weight 16 * p + at on as bytes from 0 to 31; within sub-block p of 16
-template <int N>
+// The N * 4 weights from weight 16 * p + at on as bytes from 0 to 31, or to 15 with Q4; within sub-block p of 16
+template <bool Q4, int N>
 __device__ __attribute__((always_inline)) inline void q5k_load(const uint8_t * blk, int p, int at, int (&w)[N]) {
     const int quarter = p >> 2, high = (p >> 1) & 1, l = (p & 1) * 16 + at;
-    int lo[N], hi[N];
-    __builtin_memcpy(lo, blk + 48 + quarter * 32 + l, 4 * N);
-    __builtin_memcpy(hi, blk + 16 + l, 4 * N);
+    int lo[N];
+    __builtin_memcpy(lo, blk + (Q4 ? 16 : 48) + quarter * 32 + l, 4 * N);
+    if constexpr (Q4) {
 #pragma unroll
-    for (int j = 0; j < N; ++j) {
-        w[j] = ((high ? lo[j] >> 4 : lo[j]) & 0x0F0F0F0F) | (((hi[j] >> (2 * quarter + high)) & 0x01010101) << 4);
+        for (int j = 0; j < N; ++j) {
+            w[j] = (high ? lo[j] >> 4 : lo[j]) & 0x0F0F0F0F;
+        }
+    } else {
+        int hi[N];
+        __builtin_memcpy(hi, blk + 16 + l, 4 * N);
+#pragma unroll
+        for (int j = 0; j < N; ++j) {
+            w[j] = ((high ? lo[j] >> 4 : lo[j]) & 0x0F0F0F0F) | (((hi[j] >> (2 * quarter + high)) & 0x01010101) << 4);
+        }
     }
 }
 
 // Read form: the lists, the work and the grid of mvq_q6_k.
-template <int G, int LB>
+template <bool Q4, int G, int LB>
 __device__ inline void mvq_q5_k(const uint64_t * __restrict__ addr, const int * __restrict__ span, const int * __restrict__ sels,
                                 const int * __restrict__ work, size_t mat_off, const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                 int x_div, int n_out, float * __restrict__ y) {
-    constexpr int n_blk = 1 << LB, n_in = 256 << LB;
+    constexpr int n_blk = 1 << LB, n_in = 256 << LB, BLK = Q4 ? Q4K_BLK : Q5K_BLK;
     __shared__ float s_ud[G * n_blk * 16];
     // the sum of each 32 activations as [group][block][32 of the block][selection]
     __shared__ int s_sum[G * n_blk * 8 * 16];
@@ -618,7 +625,7 @@ __device__ inline void mvq_q5_k(const uint64_t * __restrict__ addr, const int * 
         s_sum[i] = sum;
     }
     __syncthreads();
-    const uint8_t * wr = (const uint8_t *) addr[wk[0]] + mat_off + (size_t) row * n_blk * Q5K_BLK;
+    const uint8_t * wr = (const uint8_t *) addr[wk[0]] + mat_off + (size_t) row * n_blk * BLK;
     const int8_t * xb[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) {
@@ -626,7 +633,7 @@ __device__ inline void mvq_q5_k(const uint64_t * __restrict__ addr, const int * 
         xb[g] = xq + (size_t) (sels[first + (tc < count ? tc : count - 1)] / x_div) * n_in + half * 8;
     }
     auto leaf = [&](int b, float (&out)[G][8]) __attribute__((always_inline)) {
-        const uint8_t * blk = wr + (size_t) b * Q5K_BLK;
+        const uint8_t * blk = wr + (size_t) b * BLK;
         const float d = ld_f16(blk), dmin = ld_f16(blk + 2);
         elb_v2i w[16];
         float dsc[8];
@@ -634,7 +641,7 @@ __device__ inline void mvq_q5_k(const uint64_t * __restrict__ addr, const int * 
 #pragma unroll
         for (int p = 0; p < 16; ++p) {
             int v[2];
-            q5k_load<2>(blk, p, half * 8, v);
+            q5k_load<Q4, 2>(blk, p, half * 8, v);
             w[p][0] = v[0];
             w[p][1] = v[1];
         }
@@ -697,18 +704,26 @@ __device__ inline void mvq_q5_k(const uint64_t * __restrict__ addr, const int * 
 
 extern "C" __global__ void elb_mvq_q5_k_b3(const uint64_t * addr, const int * span, const int * sels, const int * work, size_t mat_off, const int8_t * xq,
                                            const float * xd, int x_div, int n_out, float * y) {
-    mvq_q5_k<2, 3>(addr, span, sels, work, mat_off, xq, xd, x_div, n_out, y);
+    mvq_q5_k<false, 2, 3>(addr, span, sels, work, mat_off, xq, xd, x_div, n_out, y);
+}
+extern "C" __global__ void elb_mvq_q5_k_b1(const uint64_t * addr, const int * span, const int * sels, const int * work, size_t mat_off, const int8_t * xq,
+                                           const float * xd, int x_div, int n_out, float * y) {
+    mvq_q5_k<false, 2, 1>(addr, span, sels, work, mat_off, xq, xd, x_div, n_out, y);
+}
+extern "C" __global__ void elb_mvq_q4_k_b3(const uint64_t * addr, const int * span, const int * sels, const int * work, size_t mat_off, const int8_t * xq,
+                                           const float * xd, int x_div, int n_out, float * y) {
+    mvq_q5_k<true, 2, 3>(addr, span, sels, work, mat_off, xq, xd, x_div, n_out, y);
 }
 
-// The step form, for two matrices at the start of a slot with rows of 2,048 values: the arguments and the grid of
-// elb_mvqs2_q6_k. A row takes a wave, each lane a quarter of a block.
-extern "C" __global__ void elb_mvqs2_q5_k(const uint8_t * const * __restrict__ chunks, int per_chunk, const int * __restrict__ uniq, size_t slot_bytes,
-                                          size_t mat_bytes, const int8_t * __restrict__ xq, const float * __restrict__ xd, int x_div, int n_in, int n_out,
-                                          float * __restrict__ ya, float * __restrict__ yb) {
-    constexpr int n_blk = 8;
-    const int lane = threadIdx.x & 31;
-    const int bps = (n_out + 31) / 32;
-    const int row = (blockIdx.x % bps) * 32 + (threadIdx.x >> 5);
+// The step form: the arguments and the grid of mvqs_q6_k, with NM and LR as there.
+template <bool Q4, int NM, int LR>
+__device__ inline void mvqs_q5_k(const uint8_t * const * __restrict__ chunks, int per_chunk, const int * __restrict__ uniq, size_t slot_bytes,
+                                 size_t mat_off, size_t mat_bytes, const int8_t * __restrict__ xq, const float * __restrict__ xd, int x_div, int n_in,
+                                 int n_out, float * __restrict__ ya, float * __restrict__ yb) {
+    constexpr int n_blk = LR / 4, rw = 32 / LR, BLK = Q4 ? Q4K_BLK : Q5K_BLK;
+    const int lane = threadIdx.x & 31, ql = lane % LR;
+    const int bps = (n_out + 32 * rw - 1) / (32 * rw);
+    const int row = ((blockIdx.x % bps) * 32 + (threadIdx.x >> 5)) * rw + lane / LR;
     if (row >= n_out) {
         return;
     }
@@ -717,53 +732,75 @@ extern "C" __global__ void elb_mvqs2_q5_k(const uint8_t * const * __restrict__ c
     if (e[0] < 0) {
         return;
     }
-    const int b = lane >> 2, k = lane & 3;
-    const uint8_t * blk = chunks[e[0] / per_chunk] + (size_t) (e[0] % per_chunk) * slot_bytes + ((size_t) row * n_blk + b) * Q5K_BLK;
-    float seg[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
-    int low[2][4] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+    const int b = ql >> 2, k = ql & 3;
+    const uint8_t * blk = chunks[e[0] / per_chunk] + (size_t) (e[0] % per_chunk) * slot_bytes + mat_off + ((size_t) row * n_blk + b) * BLK;
+    float seg[NM][4] = {};
+    int low[NM][4] = {};
     for (int j = 2 * k; j < 2 * k + 2; ++j) {
-        int w[2][2][4], mn[2];
-        float dsc[2];
+        int w[NM][2][4], mn[NM];
+        float dsc[NM];
 #pragma unroll
-        for (int m = 0; m < 2; ++m) {
+        for (int m = 0; m < NM; ++m) {
             const uint8_t * bm = blk + (size_t) m * mat_bytes;
             int sc;
             q5k_scale_min(bm, j, sc, mn[m]);
             dsc[m] = ld_f16(bm) * (float) sc;
-            q5k_load<4>(bm, 2 * j, 0, w[m][0]);
-            q5k_load<4>(bm, 2 * j + 1, 0, w[m][1]);
+            q5k_load<Q4, 4>(bm, 2 * j, 0, w[m][0]);
+            q5k_load<Q4, 4>(bm, 2 * j + 1, 0, w[m][1]);
         }
         for (int s = 0; s < 4 && e[1 + s] >= 0; ++s) {
             const size_t x = e[1 + s] / x_div;
             int u[8];
             __builtin_memcpy(u, xq + x * n_in + (size_t) b * 256 + j * 32, 32);
             const float ud = xd[x * n_blk + b];
-            int sum = 0, c[2] = {0, 0};
+            int sum = 0, c[NM] = {};
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 sum = dp4a(0x01010101, u[i], sum);
-                c[0] = dp4a(w[0][i >> 2][i & 3], u[i], c[0]);
-                c[1] = dp4a(w[1][i >> 2][i & 3], u[i], c[1]);
+#pragma unroll
+                for (int m = 0; m < NM; ++m) {
+                    c[m] = dp4a(w[m][i >> 2][i & 3], u[i], c[m]);
+                }
             }
 #pragma unroll
-            for (int m = 0; m < 2; ++m) {
+            for (int m = 0; m < NM; ++m) {
                 seg[m][s] = seg[m][s] + (dsc[m] * (float) c[m]) * ud;
                 low[m][s] += mn[m] * sum;
             }
         }
     }
-    const float dmin[2] = {ld_f16(blk + 2), ld_f16(blk + mat_bytes + 2)};
+    float dmin[NM];
+#pragma unroll
+    for (int m = 0; m < NM; ++m) {
+        dmin[m] = ld_f16(blk + (size_t) m * mat_bytes + 2);
+    }
     for (int s = 0; s < 4 && e[1 + s] >= 0; ++s) {
         const float ud = xd[(size_t) (e[1 + s] / x_div) * n_blk + b];
 #pragma unroll
-        for (int m = 0; m < 2; ++m) {
+        for (int m = 0; m < NM; ++m) {
             float v = seg[m][s] - (dmin[m] * (float) low[m][s]) * ud;
-            for (int o = 1; o < 32; o <<= 1) {
+            for (int o = 1; o < LR; o <<= 1) {
                 v += __shfl_xor(v, o);
             }
-            if (lane == 0) {
+            if (ql == 0) {
                 (m == 0 ? ya : yb)[(size_t) e[1 + s] * n_out + row] = v;
             }
         }
     }
+}
+
+extern "C" __global__ void elb_mvqs2_q5_k(const uint8_t * const * __restrict__ chunks, int per_chunk, const int * __restrict__ uniq, size_t slot_bytes,
+                                          size_t mat_bytes, const int8_t * __restrict__ xq, const float * __restrict__ xd, int x_div, int n_in, int n_out,
+                                          float * __restrict__ ya, float * __restrict__ yb) {
+    mvqs_q5_k<false, 2, 32>(chunks, per_chunk, uniq, slot_bytes, 0, mat_bytes, xq, xd, x_div, n_in, n_out, ya, yb);
+}
+extern "C" __global__ void elb_mvqs2_q4_k(const uint8_t * const * __restrict__ chunks, int per_chunk, const int * __restrict__ uniq, size_t slot_bytes,
+                                          size_t mat_bytes, const int8_t * __restrict__ xq, const float * __restrict__ xd, int x_div, int n_in, int n_out,
+                                          float * __restrict__ ya, float * __restrict__ yb) {
+    mvqs_q5_k<true, 2, 32>(chunks, per_chunk, uniq, slot_bytes, 0, mat_bytes, xq, xd, x_div, n_in, n_out, ya, yb);
+}
+extern "C" __global__ void elb_mvqs_q5_k(const uint8_t * const * __restrict__ chunks, int per_chunk, const int * __restrict__ uniq, size_t slot_bytes,
+                                         size_t mat_off, const int8_t * __restrict__ xq, const float * __restrict__ xd, int x_div, int n_in, int n_out,
+                                         float * __restrict__ y) {
+    mvqs_q5_k<false, 1, 8>(chunks, per_chunk, uniq, slot_bytes, mat_off, 0, xq, xd, x_div, n_in, n_out, y, nullptr);
 }

@@ -252,9 +252,9 @@ impl<'a> Model<'a> {
         self.matrix(name, n_in, n_out, &[Format::Q8_0])
     }
 
-    /// A matrix that multiplies Q8_0 activations; the draft block has them in Q6_K in some files.
+    /// A matrix that multiplies Q8_0 activations; the draft block has them in Q6_K or Q5_K in some files.
     fn shared(&self, name: &str, n_in: usize, n_out: usize) -> Result<Matrix<'a>, String> {
-        self.matrix(name, n_in, n_out, &[Format::Q8_0, Format::Q6K])
+        self.matrix(name, n_in, n_out, &[Format::Q8_0, Format::Q6K, Format::Q5K])
     }
 
     /// A matrix or a table whose rows are looked up, left in the file's mapping. Fails if the format is not one of `allowed`.
@@ -303,7 +303,7 @@ impl<'a> Model<'a> {
             return Err(format!("per_layer_token_embd.weight: {:?} does not hold {rows} rows of {}", t.dims, hp.ple_dim));
         }
         Ok(EngramWeights {
-            table: self.matrix("per_layer_token_embd.weight", hp.ple_dim, t.dims[1] as usize, &[Format::Q8_0, Format::Q5_1])?,
+            table: self.matrix("per_layer_token_embd.weight", hp.ple_dim, t.dims[1] as usize, &[Format::Q8_0, Format::Q5_1, Format::Iq4Nl])?,
             key: self.bf16s(&name("ple_key.weight"), n * wide)?,
             value: self.bf16s(&name("ple_value.weight"), n * n)?,
             norm_key: self.f32s(&name("ple_norm_key.weight"), wide)?,
@@ -363,8 +363,8 @@ impl<'a> Model<'a> {
         let t = self.g.tensor(name).ok_or_else(|| format!("missing tensor {name}"))?;
         let dims = [n_in as u64, n_out as u64, self.hp.n_expert as u64];
         match Format::of(t.type_name()) {
-            Some(fmt @ (Format::Q8_0 | Format::Q6K | Format::Q5K)) if t.dims == dims => Ok((self.g.data(t), fmt)),
-            _ => Err(format!("{name}: expected Q8_0, Q6_K or Q5_K {dims:?}, found {} {:?}", t.type_name(), t.dims)),
+            Some(fmt @ (Format::Q8_0 | Format::Q6K | Format::Q5K | Format::Q4K)) if t.dims == dims => Ok((self.g.data(t), fmt)),
+            _ => Err(format!("{name}: expected Q8_0, Q6_K, Q5_K or Q4_K {dims:?}, found {} {:?}", t.type_name(), t.dims)),
         }
     }
 
@@ -375,7 +375,8 @@ impl<'a> Model<'a> {
         let (gate, fmt) = self.stack(&name("gate"), hp.n_embd, hp.n_ff)?;
         let (up, fmt_up) = self.stack(&name("up"), hp.n_embd, hp.n_ff)?;
         let (down, fmt_down) = self.stack(&name("down"), hp.n_ff, hp.n_embd)?;
-        let kernels = matches!((fmt, fmt_down), (Format::Q8_0, Format::Q8_0) | (Format::Q6K | Format::Q5K, Format::Q6K));
+        use Format::{Q4K, Q5K, Q6K, Q8_0};
+        let kernels = matches!((fmt, fmt_down), (Q8_0, Q8_0) | (Q6K, Q6K) | (Q5K | Q4K, Q6K | Q5K));
         if fmt_up != fmt || !kernels {
             return Err(format!("layer {il}: no kernels for experts in {fmt:?}, {fmt_up:?} and {fmt_down:?}"));
         }

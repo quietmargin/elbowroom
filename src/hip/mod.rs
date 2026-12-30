@@ -96,8 +96,8 @@ pub struct Gpu {
     q6_old: bool,
     fl: std::cell::RefCell<Option<Fl>>,
     fl_slow: bool,
-    /// the kernels of `mvg_q8_0` for weights from Q8_0 and from Q6_K, made at the first call
-    mvg: [std::cell::RefCell<Option<Mvg>>; 2],
+    /// the kernels of `mvg_q8_0` for weights from Q8_0, Q6_K and Q5_K, made at the first call
+    mvg: [std::cell::RefCell<Option<Mvg>>; 3],
     /// ELBOW_NO_OVERLAP is set: a step's expert products wait for the copies, see `overlap`
     overlap_off: bool,
     /// the launches do not wait for the ones before them, see `unordered`

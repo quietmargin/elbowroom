@@ -28,27 +28,54 @@ pub struct FfnKernels {
     mvw_q6_down: Kernel,
     mvs_q6_down: Kernel,
     // in tiles, see `Gpu::q6_tiles`
-    mvq_in: Kernel,
-    mvq_down: Kernel,
-    mvqs2: Kernel,
-    mvqs: Kernel,
-    // the same for a gate and an up in Q5_K
-    mvq_in_q5: Kernel,
-    mvqs2_q5: Kernel,
+    tiles_q6: Tiles,
+    tiles_q5: Tiles,
+    tiles_q4: Tiles,
+}
+
+/// The products in tiles for experts of one format.
+struct Tiles {
+    /// a read's gate or up
+    read_in: Kernel,
+    /// a step's gate and up together
+    step_in: Kernel,
+    /// the down matrix of a read and of a step; no file has it in Q4_K
+    down: Option<(Kernel, Kernel)>,
+}
+
+impl Tiles {
+    fn new(gpu: &Gpu, fmt: &str, down: bool) -> Result<Tiles, String> {
+        Ok(Tiles {
+            read_in: gpu.kernel(&format!("elb_mvq_{fmt}_b3"))?,
+            step_in: gpu.kernel(&format!("elb_mvqs2_{fmt}"))?,
+            down: if down { Some((gpu.kernel(&format!("elb_mvq_{fmt}_b1"))?, gpu.kernel(&format!("elb_mvqs_{fmt}"))?)) } else { None },
+        })
+    }
 }
 
 impl FfnKernels {
+    fn tiles(&self, fmt: Format) -> Result<&Tiles, String> {
+        match fmt {
+            Format::Q6K => Ok(&self.tiles_q6),
+            Format::Q5K => Ok(&self.tiles_q5),
+            Format::Q4K => Ok(&self.tiles_q4),
+            _ => Err(format!("no products in tiles for {fmt:?}")),
+        }
+    }
+
+    /// The kernels for a down matrix in `fmt`, of a read and of a step.
+    fn tiles_down(&self, fmt: Format) -> Result<&(Kernel, Kernel), String> {
+        self.tiles(fmt)?.down.as_ref().ok_or_else(|| format!("no kernels for a down matrix in {fmt:?}"))
+    }
+
     pub fn new(gpu: &Gpu, m: &Model) -> Result<FfnKernels, String> {
         Ok(FfnKernels {
             mvw_q6_in: gpu.kernel(&mvw_q6_name(m.hp.n_embd, 1, true))?,
             mvw_q6_down: gpu.kernel(&mvw_q6_name(m.hp.n_ff, 4, false))?,
             mvs_q6_down: gpu.kernel("elb_mvs_q6_k")?,
-            mvq_in: gpu.kernel("elb_mvq_q6_k_b3")?,
-            mvq_down: gpu.kernel("elb_mvq_q6_k_b1")?,
-            mvqs2: gpu.kernel("elb_mvqs2_q6_k")?,
-            mvqs: gpu.kernel("elb_mvqs_q6_k")?,
-            mvq_in_q5: gpu.kernel("elb_mvq_q5_k_b3")?,
-            mvqs2_q5: gpu.kernel("elb_mvqs2_q5_k")?,
+            tiles_q6: Tiles::new(gpu, "q6_k", true)?,
+            tiles_q5: Tiles::new(gpu, "q5_k", true)?,
+            tiles_q4: Tiles::new(gpu, "q4_k", false)?,
             mv_f32: gpu.kernel("elb_mv_f32")?,
             mv2_f32: gpu.kernel("elb_mv2_f32")?,
             route: gpu.kernel("elb_route")?,
@@ -209,8 +236,8 @@ impl<'a> GpuFfn<'a> {
         // values per activation block of the experts' weight type
         let blk = if w.q8_experts() { 32 } else { 256 };
         let (n, ff, top) = (m.hp.n_embd, m.hp.n_ff, m.hp.n_expert_used);
-        if w.fmt.0 == Format::Q5K && (n, ff) != (2048, 512) {
-            return Err(format!("layer {il}: the Q5_K kernels are for experts of 2048 by 512"));
+        if matches!(w.fmt.0, Format::Q5K | Format::Q4K) && (n, ff) != (2048, 512) {
+            return Err(format!("layer {il}: the Q5_K and Q4_K kernels are for experts of 2048 by 512"));
         }
         let (gate_bytes, down_bytes) = m.expert_bytes(il)?;
         Ok(GpuFfn {
@@ -377,7 +404,8 @@ impl<'a> GpuFfn<'a> {
                 }
             };
             if self.tiles(gpu, n, ff) {
-                let (fmt, kernel) = (self.w.fmt.0, if self.w.fmt.0 == Format::Q5K { &k.mvqs2_q5 } else { &k.mvqs2 });
+                let (fmt, fmt_down) = self.w.fmt;
+                let (kernel, k_down) = (&k.tiles(fmt)?.step_in, &k.tiles_down(fmt_down)?.1);
                 let gate_up = |list: &DevBuf<i32>| gpu.mvqs2_k(kernel, fmt, bank.mem(), list, sel, slot_bytes, gate_bytes, &xq, &xd, n, ff, &gate, &up);
                 if let Some((held, brought)) = &split {
                     gpu.unordered(|| shared_in().and_then(|_| gate_up(held)))?;
@@ -387,7 +415,7 @@ impl<'a> GpuFfn<'a> {
                     gate_up(&uniq)?;
                 }
                 gpu.swiglu_q8_k(&k.swiglu_k, &gate, &up, &hidden, &hq, &hd)?;
-                gpu.mvqs_q6_k(&k.mvqs, bank.mem(), &uniq, sel, slot_bytes, 2 * gate_bytes, &hq, &hd, ff, n, &down)?;
+                gpu.mvqs_k(k_down, fmt_down, bank.mem(), &uniq, sel, slot_bytes, 2 * gate_bytes, &hq, &hd, ff, n, &down)?;
             } else {
                 gpu.mv2_q6_k(&k.mv2_q6, bank.mem(), &uniq, sel, slot_bytes, gate_bytes, &xq, &xd, n, ff, &gate, &up)?;
                 gpu.swiglu_q8_k(&k.swiglu_k, &gate, &up, &hidden, &hq, &hd)?;
@@ -405,12 +433,12 @@ impl<'a> GpuFfn<'a> {
         Ok((parts, experts))
     }
 
-    /// Whether the products of the Q6_K and Q5_K experts run in tiles.
+    /// Whether the products of the experts run in tiles, those in Q5_K and Q4_K always.
     fn tiles(&self, gpu: &Gpu, n: usize, ff: usize) -> bool {
-        self.w.fmt.0 == Format::Q5K || gpu.q6_tiles(n, ff)
+        matches!(self.w.fmt.0, Format::Q5K | Format::Q4K) || gpu.q6_tiles(n, ff)
     }
 
-    /// Whether the layer's experts are Q8_0; a wide step takes experts in Q6_K and Q5_K only.
+    /// Whether the layer's experts are Q8_0; a wide step takes experts in Q6_K, Q5_K and Q4_K only.
     pub fn q8(&self) -> bool {
         self.w.q8_experts()
     }
@@ -561,11 +589,12 @@ impl<'a> GpuFfn<'a> {
             let (a, sp) = (w.addr.slice(first, count), w.span.slice(2 * first, 2 * count));
             if tiles {
                 let wk = w.work.slice(tile_plan[r].0, tile_plan[r].1);
-                let (fmt, k_in) = (self.w.fmt.0, if self.w.fmt.0 == Format::Q5K { &k.mvq_in_q5 } else { &k.mvq_in });
+                let (fmt, fmt_down) = self.w.fmt;
+                let (k_in, k_down) = (&k.tiles(fmt)?.read_in, &k.tiles_down(fmt_down)?.0);
                 gpu.mvq_k(k_in, fmt, &a, &sp, &w.sels, sel, &wk, 0, &xq, &xd, n, ff, &gate)?;
                 gpu.mvq_k(k_in, fmt, &a, &sp, &w.sels, sel, &wk, gate_bytes, &xq, &xd, n, ff, &up)?;
                 gpu.swiglu_q8_k(&k.swiglu_k, &gate, &up, &hidden, &hq, &hd)?;
-                gpu.mvq_k(&k.mvq_down, self.w.fmt.1, &a, &sp, &w.sels, sel, &wk, 2 * gate_bytes, &hq, &hd, ff, n, &down)?;
+                gpu.mvq_k(k_down, fmt_down, &a, &sp, &w.sels, sel, &wk, 2 * gate_bytes, &hq, &hd, ff, n, &down)?;
                 fetched += fetch;
                 continue;
             }

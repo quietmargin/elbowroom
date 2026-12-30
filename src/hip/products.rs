@@ -3,7 +3,7 @@
 use super::args::{args, NULL};
 use super::memory::DevBuf;
 use super::{need, Gpu, Kernel};
-use crate::quant::{half, q6k_values, Format, Matrix, K_BLOCK};
+use crate::quant::{half, q45k_values, q6k_values, Format, Matrix, K_BLOCK};
 
 /// The Q8_0 products on regrouped weights: for many tokens with 1 or 2 groups of 16 a wave, and for at most 16
 /// tokens; `glu` the same for a gate and up pair.
@@ -13,17 +13,23 @@ pub(super) struct Mvg {
     parts: Kernel,
 }
 
-/// Bytes of a record of regrouped weights (16 rows of one block of 32) from Q8_0 and from Q6_K, and the blocks of a
+/// Bytes of a record of regrouped weights (16 rows of one block of 32) from Q8_0, Q6_K and Q5_K, and the blocks of a
 /// segment of a sum.
 pub(super) const Q8G_REC: usize = 544;
 
 const Q6G_REC: usize = 640;
 
+const Q5G_REC: usize = 608;
+
+/// The records of the three formats; their sizes differ, which tells them apart.
+const RECORDS: [(usize, &str); 3] = [(Q8G_REC, "q8_0"), (Q6G_REC, "q6_k"), (Q5G_REC, "q5_k")];
+
 pub(super) const Q8G_SEG: usize = 8;
 
-/// The rows of matrices in one format (Q8_0 or Q6_K), one matrix after the other, in the form elb_mvg*_q8_0 and
-/// elb_mvg*_q6_k read: per group of 16 rows and block of 32 values the 16 scales, for Q6_K those of the first 16
-/// values and then those of the others, then the 16 rows' values. Rows past the last are zero.
+/// The rows of matrices in one format (Q8_0, Q6_K or Q5_K), one matrix after the other, in the form the elb_mvg*
+/// kernels read: per group of 16 rows and block of 32 values the 16 scales, for Q6_K those of the first 16 values and
+/// then those of the others, for Q5_K the four numbers that make a scale and a minimum, then the 16 rows' values. Rows
+/// past the last are zero.
 pub fn regroup(mats: &[&Matrix]) -> Vec<u8> {
     let (fmt, n_in) = (mats[0].fmt, mats[0].n_in);
     assert!(mats.iter().all(|m| m.fmt == fmt && m.n_in == n_in), "regroup: matrices of two kinds");
@@ -38,14 +44,20 @@ pub fn regroup_glu(gate: &Matrix, up: &Matrix) -> Vec<u8> {
     regroup_rows(&rows, gate.fmt, gate.n_in)
 }
 
-/// Bytes of a record in `len` bytes of regrouped weights with `blocks` records, which tells the two forms apart.
+/// Bytes of a record in `len` bytes of regrouped weights with `blocks` records, which tells the forms apart.
 fn regrouped(len: usize, blocks: usize) -> Result<usize, String> {
-    [Q8G_REC, Q6G_REC].into_iter().find(|rec| len == blocks * rec).ok_or_else(|| "regrouped weights: size mismatch".into())
+    RECORDS.into_iter().map(|r| r.0).find(|rec| len == blocks * rec).ok_or_else(|| "regrouped weights: size mismatch".into())
 }
 
 fn regroup_rows(rows: &[&[u8]], fmt: Format, n_in: usize) -> Vec<u8> {
-    let (n_blk, rec) = (n_in / 32, if fmt == Format::Q6K { Q6G_REC } else { Q8G_REC });
-    assert!(n_in.is_multiple_of(fmt.block()) && matches!(fmt, Format::Q8_0 | Format::Q6K), "regroup: not for these rows");
+    let rec = match fmt {
+        Format::Q8_0 => Q8G_REC,
+        Format::Q6K => Q6G_REC,
+        Format::Q5K => Q5G_REC,
+        _ => panic!("regroup: not for {fmt:?}"),
+    };
+    assert!(n_in.is_multiple_of(fmt.block()), "regroup: not whole blocks");
+    let n_blk = n_in / 32;
     let mut out = vec![0u8; rows.len().div_ceil(16) * n_blk * rec];
     for (r, row) in rows.iter().enumerate() {
         let (first, r) = (r / 16 * n_blk * rec, r % 16);
@@ -58,6 +70,17 @@ fn regroup_rows(rows: &[&[u8]], fmt: Format, n_in: usize) -> Vec<u8> {
                         to[s * 64 + r * 4..][..4].copy_from_slice(&scale.to_le_bytes());
                     }
                     to[128 + r * 32..][..32].iter_mut().zip(q).for_each(|(o, q)| *o = *q as u8);
+                }
+            }
+        } else if fmt == Format::Q5K {
+            for (k, blk) in row.chunks_exact(fmt.bytes(K_BLOCK)).enumerate() {
+                let (values, scales) = q45k_values(blk);
+                for (b, (q, (scale, min))) in values.as_chunks::<32>().0.iter().zip(scales).enumerate() {
+                    let to = &mut out[first + (k * 8 + b) * rec..][..rec];
+                    to[r * 2..][..2].copy_from_slice(&blk[..2]);
+                    to[32 + r * 2..][..2].copy_from_slice(&blk[2..4]);
+                    (to[64 + r], to[80 + r]) = (scale, min);
+                    to[96 + r * 32..][..32].copy_from_slice(q);
                 }
             }
         } else {
@@ -290,7 +313,7 @@ impl Gpu {
             parts[1].2 as i32,
             stride2 as i32
         ];
-        // SAFETY: the parameters of elb_mvgsp_q8_0 and elb_mvgsp_q6_k in order, sizes checked above.
+        // SAFETY: the parameters of elb_mvgsp_* in order, sizes checked above.
         unsafe { self.launch(k, n_out.div_ceil(16) as u32, (n_in / Q8G_SEG) as u32, &a) }
     }
 
@@ -312,10 +335,10 @@ impl Gpu {
 
     /// The kernels for records of `bytes`, see `regrouped`.
     fn mvg_held(&self, bytes: usize) -> Result<std::cell::RefMut<'_, Option<Mvg>>, String> {
-        let q6 = bytes == Q6G_REC;
-        let mut held = self.mvg[q6 as usize].borrow_mut();
+        let i = RECORDS.iter().position(|r| r.0 == bytes).ok_or("regrouped weights: no such record")?;
+        let mut held = self.mvg[i].borrow_mut();
         if held.is_none() {
-            let fmt = if q6 { "q6_k" } else { "q8_0" };
+            let fmt = RECORDS[i].1;
             let three = |tag: &str| -> Result<[Kernel; 3], String> {
                 Ok([
                     self.kernel(&format!("elb_mvg1{tag}_{fmt}"))?,
@@ -355,13 +378,13 @@ impl Gpu {
         let (ni, no, silu, nt, xs, ys) = (n_in as i32, n_out as i32, silu_rows as i32, n_tok as i32, x_stride as i32, y_stride as i32);
         let a = args![w.arg(), xq.arg(), xd.arg(), y.arg(), ni, no, scale, silu, nt, xs, ys];
         if n_tok <= 16 {
-            // SAFETY: the parameters of elb_mvgs*_q8_0 and elb_mvgs*_q6_k in order, sizes checked above.
+            // SAFETY: the parameters of elb_mvgs_* and elb_mvgs_glu_* in order, sizes checked above.
             return unsafe { self.launch(&k[2], n_rg as u32, (n_in / Q8G_SEG) as u32, &a) };
         }
         // two groups of tokens a wave where that leaves the device 32 blocks (timed on gfx1201)
         let (groups, row_blocks) = (n_tok.div_ceil(16), n_rg.div_ceil(32));
         let ng = if groups.div_ceil(2) * row_blocks >= 32 { 2 } else { 1 };
-        // SAFETY: the parameters of elb_mvg1* and elb_mvg2* for both formats in order, sizes checked above.
+        // SAFETY: the parameters of elb_mvg1* and elb_mvg2* in order, sizes checked above.
         unsafe { self.launch(&k[ng - 1], (groups.div_ceil(ng) * row_blocks) as u32, 1024, &a) }
     }
 

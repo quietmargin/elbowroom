@@ -6,7 +6,7 @@ use super::ffi::{hipMemcpyAsync, hipStreamCreate, hipStreamDestroy, HIP_MEMCPY_H
 use super::memory::{card_free, DevBuf};
 use super::products::{mvt_kind, mvw_name, regroup, regroup_glu, Q8G_REC, Q8G_SEG};
 use super::{check, need, Gpu, Kernel};
-use crate::quant::{f32_to_f16, matvec_q8_0, quantize_q8_0, Format, Matrix};
+use crate::quant::{f32_to_f16, matvec_k, matvec_q8_0, quantize_q8_0, quantize_q8_k, Format, Matrix};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -330,11 +330,93 @@ pub fn selftest() -> Result<String, String> {
             return Err(format!("selftest: y[{i}] = {yv}, expected {}", 2.5 * *xv));
         }
     }
-    let worst = selftest_shared(&gpu)?;
-    Ok(format!("selftest ok: {n} values through elb_selftest_scale; shared products of made-up weights within {worst:.1e} of the host's"))
+    let (shared, experts) = (selftest_shared(&gpu)?, selftest_experts(&gpu)?);
+    Ok(format!(
+        "selftest ok: {n} values through elb_selftest_scale; products of made-up weights against the host's: shared within {shared:.1e}, experts within {experts:.1e}"
+    ))
 }
 
-/// The products with regrouped Q8_0 and Q6_K weights, made up: every form gives the same bits, and they are the
+/// The experts' products in tiles for every format they come in, with made-up weights: a read and steps of 4 tokens
+/// give the same bits, and they are the host's values but for the order of sums. Returns the largest relative RMS error.
+fn selftest_experts(gpu: &Gpu) -> Result<f64, String> {
+    const EXPERTS: usize = 3;
+    // more than 32 selections for one expert, so that it takes two entries of a read's work list
+    const TOKENS: usize = 40;
+    let mut seed = 7u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as u8
+    };
+    let mut worst = 0f64;
+    for (fmt, name, n_in, n_out) in [
+        (Format::Q6K, "q6_k", 2048, 512),
+        (Format::Q5K, "q5_k", 2048, 512),
+        (Format::Q4K, "q4_k", 2048, 512),
+        (Format::Q6K, "q6_k", 512, 2048),
+        (Format::Q5K, "q5_k", 512, 2048),
+    ] {
+        // a slot has two matrices; the products with rows of 512 take the second
+        let (mat, two) = (n_out * fmt.bytes(n_in), n_in == 2048);
+        let slot = 2 * mat;
+        let mut data: Vec<u8> = (0..EXPERTS * slot).map(|_| next()).collect();
+        for blk in data.chunks_exact_mut(fmt.bytes(256)) {
+            for at in if fmt == Format::Q6K { 208..209 } else { 0..2 } {
+                let at = if at < 2 { 2 * at } else { at };
+                blk[at..at + 2].copy_from_slice(&f32_to_f16((next() as f32 - 100.0) / 60_000.0).to_le_bytes());
+            }
+        }
+        // token t chooses the experts 0 and 1 + t % 2, one x for each selection
+        let chosen: Vec<i32> = (0..TOKENS).flat_map(|t| [0, 1 + (t % 2) as i32]).collect();
+        let n_sel = chosen.len();
+        let x: Vec<f32> = (0..n_sel * n_in).map(|_| (next() as f32 - 127.5) / 50.0).collect();
+        let quantized = quantize_q8_k(&x);
+        let (xq, xd, bank) = (gpu.upload(&quantized.q)?, gpu.upload(&quantized.d)?, gpu.upload(&data)?);
+        let table = gpu.upload(&[bank.addr()])?;
+
+        let mut lists: [Vec<i32>; EXPERTS] = Default::default();
+        chosen.iter().enumerate().for_each(|(sel, e)| lists[*e as usize].push(sel as i32));
+        let addr = gpu.upload(&(0..EXPERTS).map(|e| bank.addr() + (e * slot) as u64).collect::<Vec<u64>>())?;
+        let span: Vec<i32> = lists.iter().scan(0, |at, l| Some([std::mem::replace(at, *at + l.len() as i32), l.len() as i32])).flatten().collect();
+        let (span, sels) = (gpu.upload(&span)?, gpu.upload(&lists.concat())?);
+        let work = gpu.upload(&Gpu::mvq_work(lists.iter().map(Vec::len)))?;
+        let read = gpu.kernel(&format!("elb_mvq_{name}_b{}", if two { 3 } else { 1 }))?;
+        let step = gpu.kernel(&format!("elb_mvqs{}_{name}", if two { "2" } else { "" }))?;
+        for m in if two { 0..2 } else { 1..2 } {
+            let (wide, small, other) = (gpu.alloc::<f32>(n_sel * n_out)?, gpu.alloc::<f32>(n_sel * n_out)?, gpu.alloc::<f32>(n_sel * n_out)?);
+            gpu.mvq_k(&read, fmt, &addr, &span, &sels, n_sel, &work, m * mat, &xq, &xd, n_in, n_out, &wide)?;
+            for s0 in (0..n_sel).step_by(8) {
+                let uniq = gpu.upload(&Gpu::uniq_slots(&chosen[s0..s0 + 8])?)?;
+                let (xq, xd) = (xq.slice(s0 * n_in, 8 * n_in), xd.slice(s0 * n_in / 256, 8 * n_in / 256));
+                let (y, y2) = (small.slice(s0 * n_out, 8 * n_out), other.slice(s0 * n_out, 8 * n_out));
+                if two {
+                    let (ya, yb) = if m == 0 { (&y, &y2) } else { (&y2, &y) };
+                    gpu.mvqs2_k(&step, fmt, (&table, EXPERTS), &uniq, 8, slot, mat, &xq, &xd, n_in, n_out, ya, yb)?;
+                } else {
+                    gpu.mvqs_k(&step, fmt, (&table, EXPERTS), &uniq, 8, slot, m * mat, &xq, &xd, n_in, n_out, &y)?;
+                }
+                gpu.sync()?;
+            }
+            let (wide, small) = (gpu.download(&wide)?, gpu.download(&small)?);
+            need(wide == small, &format!("selftest: the experts' products in {fmt:?} of a read and of steps differ"))?;
+            let (mut off, mut size) = (0f64, 0f64);
+            let mut want = vec![0f32; n_out];
+            for (sel, got) in wide.chunks_exact(n_out).enumerate() {
+                let w = Matrix::of_stack(&data[chosen[sel] as usize * slot..], fmt, m, n_in, n_out);
+                matvec_k(&w, &x[sel * n_in..(sel + 1) * n_in], &mut want);
+                for (g, w) in got.iter().zip(&want) {
+                    off += (*g as f64 - *w as f64).powi(2);
+                    size += (*w as f64).powi(2);
+                }
+            }
+            let error = (off / size).sqrt();
+            worst = worst.max(error);
+            need(error < 1e-5, &format!("selftest: the experts' products in {fmt:?}, rows of {n_in}: relative error {error:.1e}"))?;
+        }
+    }
+    Ok(worst)
+}
+
+/// The products with regrouped Q8_0, Q6_K and Q5_K weights, made up: every form gives the same bits, and they are the
 /// host's values but for the order of sums. Returns the largest relative RMS error.
 fn selftest_shared(gpu: &Gpu) -> Result<f64, String> {
     const N_IN: usize = 2048;
@@ -348,13 +430,19 @@ fn selftest_shared(gpu: &Gpu) -> Result<f64, String> {
     let quantized = quantize_q8_0(&x);
     let (xq, xd) = (gpu.upload(&quantized.q)?, gpu.upload(&quantized.d)?);
     let mut worst = 0f64;
-    for fmt in [Format::Q8_0, Format::Q6K] {
+    for fmt in [Format::Q8_0, Format::Q6K, Format::Q5K] {
         // a: 64 rows, b: 32 rows; as a pair for the gated form a gives its first 32
         let block = fmt.bytes(fmt.block());
         let mut data: Vec<u8> = (0..96 * fmt.bytes(N_IN)).map(|_| next()).collect();
         for blk in data.chunks_exact_mut(block) {
-            let scale = f32_to_f16((next() as f32 - 100.0) / 60_000.0).to_le_bytes();
-            blk[if fmt == Format::Q6K { 208 } else { 0 }..][..2].copy_from_slice(&scale);
+            let places: &[usize] = match fmt {
+                Format::Q6K => &[208],
+                Format::Q5K => &[0, 2],
+                _ => &[0],
+            };
+            for &at in places {
+                blk[at..at + 2].copy_from_slice(&f32_to_f16((next() as f32 - 100.0) / 60_000.0).to_le_bytes());
+            }
         }
         let mat = |first: usize, n_out: usize| Matrix { data: &data[first * fmt.bytes(N_IN)..][..n_out * fmt.bytes(N_IN)], fmt, n_in: N_IN, n_out };
         let host = |m: &Matrix| -> Vec<f32> {

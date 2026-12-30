@@ -5,6 +5,7 @@
 
 static constexpr int Q8_BLK  = 34;  // f16 scale + 32 x int8
 static constexpr int Q5K_BLK = 176; // 256 weights: f16 scale, f16 scale of the minimums, 12 bytes of scales and minimums, 32 of high bits, 128 low nibbles
+static constexpr int Q4K_BLK = 144; // Q5_K without the 32 bytes of high bits
 static constexpr int Q6K_BLK = 210; // 256 weights: 128 low nibbles, 64 high bit pairs, 16 x int8 scales, f16 scale
 
 typedef int elb_v2i __attribute__((ext_vector_type(2)));

@@ -77,7 +77,7 @@ fn stream_norm(x: &[f64], gain: &[f32], n: usize, eps: f64) -> Vec<f64> {
 struct Math(Rounding);
 
 impl Math {
-    /// The input of a product with a Q8_0 matrix (blocks of 32) or a Q6_K or Q5_K one (blocks of 256).
+    /// The input of a product with a Q8_0 matrix (blocks of 32) or a Q6_K, Q5_K or Q4_K one (blocks of 256).
     fn act(&self, x: &[f64], block: usize) -> Vec<f64> {
         if self.0 == Rounding::None {
             return x.to_vec();

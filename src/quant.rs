@@ -66,19 +66,27 @@ pub fn quantize_q8_0(x: &[f32]) -> Q8Vec {
     out
 }
 
-/// y = W x with x quantized to Q8_0 first. A Q8_0 matrix goes as in ggml's CPU path; a Q6_K one (the draft block's
-/// shared matrices in some files) in blocks of 32 as well, with a sum for each of its scales, as ggml's GPU path does.
+/// y = W x with x quantized to Q8_0 first. A Q8_0 matrix goes as in ggml's CPU path; a Q6_K or Q5_K one (the draft
+/// block's shared matrices in some files) in blocks of 32 as well, with a sum for each of its scales and minimums, as
+/// ggml's GPU path does with Q6_K.
 pub fn matvec_q8_0(w: &Matrix, x: &[f32], y: &mut [f32]) {
     assert!(x.len() == w.n_in && y.len() == w.n_out);
     let xq = quantize_q8_0(x);
     for (r, out) in y.iter_mut().enumerate() {
         let mut sum = 0f32;
-        if w.fmt == Format::Q6K {
+        if matches!(w.fmt, Format::Q6K | Format::Q5K) {
             for (b, block) in w.k_blocks(r).enumerate() {
                 for (s, ints) in block.ints.as_chunks::<16>().0.iter().enumerate() {
                     let at = b * K_BLOCK + s * 16;
                     let dot: i32 = ints.iter().zip(&xq.q[at..]).map(|(a, b)| a * *b as i32).sum();
                     sum += block.d * xq.d[at / Q8_BLOCK] * dot as f32;
+                }
+                if w.fmt == Format::Q5K {
+                    for (s, min) in block.mins.iter().enumerate() {
+                        let at = b * K_BLOCK + s * Q8_BLOCK;
+                        let low: i32 = xq.q[at..at + Q8_BLOCK].iter().map(|v| *v as i32).sum::<i32>() * min;
+                        sum -= block.dmin * xq.d[at / Q8_BLOCK] * low as f32;
+                    }
                 }
             }
         } else {
@@ -103,9 +111,16 @@ pub enum Format {
     /// f16 block scale, f16 scale of the minimums, 8 scales and 8 minimums of 6 bits (one per 32 values) in 12 bytes,
     /// 32 bytes of high bits, 128 bytes of low nibbles
     Q5K,
+    /// Q5_K without the high bits: the same 16 bytes of scales and minimums, then 128 bytes of nibbles
+    Q4K,
     /// f16 scale, f16 minimum, 4 bytes of high bits, 16 bytes of low nibbles
     Q5_1,
+    /// f16 scale, 16 bytes of nibbles that pick one of the 16 values of `IQ4_NL_VALUES`
+    Iq4Nl,
 }
+
+/// What the nibbles of IQ4_NL stand for, before the scale.
+const IQ4_NL_VALUES: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 
 impl Format {
     /// The format of a tensor type as `Tensor::type_name` gives it.
@@ -114,7 +129,9 @@ impl Format {
             "Q8_0" => Format::Q8_0,
             "Q6_K" => Format::Q6K,
             "Q5_K" => Format::Q5K,
+            "Q4_K" => Format::Q4K,
             "Q5_1" => Format::Q5_1,
+            "IQ4_NL" => Format::Iq4Nl,
             _ => return None,
         })
     }
@@ -122,8 +139,8 @@ impl Format {
     /// Values in a block.
     pub fn block(self) -> usize {
         match self {
-            Format::Q8_0 | Format::Q5_1 => 32,
-            Format::Q6K | Format::Q5K => K_BLOCK,
+            Format::Q8_0 | Format::Q5_1 | Format::Iq4Nl => 32,
+            Format::Q6K | Format::Q5K | Format::Q4K => K_BLOCK,
         }
     }
 
@@ -133,13 +150,15 @@ impl Format {
             Format::Q8_0 => Q8_BLOCK_BYTES,
             Format::Q6K => 210,
             Format::Q5K => 176,
+            Format::Q4K => 144,
             Format::Q5_1 => 24,
+            Format::Iq4Nl => 18,
         };
         n / self.block() * block
     }
 }
 
-/// Values in a block of Q6_K or Q5_K.
+/// Values in a block of Q6_K, Q5_K or Q4_K.
 pub const K_BLOCK: usize = 256;
 
 /// A matrix as the file has it, in any `Format`: `n_out` rows of `n_in` values. Also a table whose rows are looked up.
@@ -176,23 +195,35 @@ fn q6k_block_ints(block: &[u8], out: &mut [i32; K_BLOCK]) {
     }
 }
 
-/// The 256 weights of a Q5_K block as integers, 5-bit value * scale of its 32, and the 8 minimums.
-fn q5k_block_ints(block: &[u8], out: &mut [i32; K_BLOCK]) -> [i32; 8] {
-    let (s, qh, qs) = (&block[4..16], &block[16..48], &block[48..176]);
-    let mut mins = [0; 8];
+/// A Q5_K or Q4_K block before its two f16: the 256 values of 5 or 4 bits, and for each 32 of them the scale and the
+/// minimum of 6 bits.
+pub fn q45k_values(block: &[u8]) -> ([u8; K_BLOCK], [(u8, u8); 8]) {
+    let (s, rest) = (&block[4..16], &block[16..]);
+    // Q4_K has no high bits
+    let (qh, qs) = rest.split_at(rest.len() - 128);
+    let (mut out, mut scales) = ([0; K_BLOCK], [(0, 0); 8]);
     for j in 0..8 {
-        let (scale, min) = if j < 4 { (s[j] & 63, s[j + 4] & 63) } else { (s[j + 4] & 0xF | s[j - 4] >> 6 << 4, s[j + 4] >> 4 | s[j] >> 6 << 4) };
-        mins[j] = min as i32;
+        scales[j] = if j < 4 { (s[j] & 63, s[j + 4] & 63) } else { (s[j + 4] & 0xF | s[j - 4] >> 6 << 4, s[j + 4] >> 4 | s[j] >> 6 << 4) };
         for l in 0..32 {
             let nib = qs[j / 2 * 32 + l];
             let low = if j % 2 == 1 { nib >> 4 } else { nib & 0xF };
-            out[j * 32 + l] = (low | (qh[l] >> j & 1) << 4) as i32 * scale as i32;
+            let high = qh.get(l).map_or(0, |h| h >> j & 1);
+            out[j * 32 + l] = low | high << 4;
         }
     }
-    mins
+    (out, scales)
 }
 
-/// A block of Q6_K or Q5_K. Value p is d * ints[p] - dmin * mins[p / 32]; Q6_K has no minimums.
+/// The 256 weights of a Q5_K or Q4_K block as integers, value * scale of its 32, and the 8 minimums.
+fn q45k_block_ints(block: &[u8], out: &mut [i32; K_BLOCK]) -> [i32; 8] {
+    let (values, scales) = q45k_values(block);
+    for (p, (o, v)) in out.iter_mut().zip(values).enumerate() {
+        *o = v as i32 * scales[p / 32].0 as i32;
+    }
+    scales.map(|(_, min)| min as i32)
+}
+
+/// A block of Q6_K, Q5_K or Q4_K. Value p is d * ints[p] - dmin * mins[p / 32]; Q6_K has no minimums.
 pub struct KBlock {
     pub d: f32,
     pub ints: [i32; K_BLOCK],
@@ -220,17 +251,17 @@ impl<'a> Matrix<'a> {
         Matrix { data: &data[i * bytes..(i + 1) * bytes], fmt, n_in, n_out }
     }
 
-    /// The blocks of a row of Q6_K or Q5_K. Panics for another format.
+    /// The blocks of a row of Q6_K, Q5_K or Q4_K. Panics for another format.
     pub fn k_blocks(&self, r: usize) -> impl Iterator<Item = KBlock> + 'a {
         let fmt = self.fmt;
-        assert!(matches!(fmt, Format::Q6K | Format::Q5K), "not a format with blocks of 256");
+        assert!(fmt.block() == K_BLOCK, "not a format with blocks of 256");
         self.row(r).chunks_exact(fmt.bytes(K_BLOCK)).map(move |b| {
             let mut ints = [0; K_BLOCK];
             if fmt == Format::Q6K {
                 q6k_block_ints(b, &mut ints);
                 KBlock { d: half(b, 208), ints, dmin: 0.0, mins: [0; 8] }
             } else {
-                let mins = q5k_block_ints(b, &mut ints);
+                let mins = q45k_block_ints(b, &mut ints);
                 KBlock { d: half(b, 0), ints, dmin: half(b, 2), mins }
             }
         })
@@ -263,8 +294,17 @@ impl<'a> Matrix<'a> {
                     }
                 }
             }
+            Format::Iq4Nl => {
+                for (b, o) in self.row(r).as_chunks::<18>().0.iter().zip(out.as_chunks_mut::<32>().0) {
+                    let d = half(b, 0);
+                    for (j, v) in o.iter_mut().enumerate() {
+                        let nib = b[2 + j % 16] >> (4 * (j / 16)) & 0xF;
+                        *v = d * IQ4_NL_VALUES[nib as usize] as f32;
+                    }
+                }
+            }
             // scale times integer is exact in an f32, so the order of the factors does not matter
-            Format::Q6K | Format::Q5K => {
+            Format::Q6K | Format::Q5K | Format::Q4K => {
                 for (b, o) in self.k_blocks(r).zip(out.as_chunks_mut::<K_BLOCK>().0) {
                     for (p, v) in o.iter_mut().enumerate() {
                         *v = b.d * b.ints[p] as f32 - b.dmin * b.mins[p / 32] as f32;
@@ -300,7 +340,7 @@ pub fn quantize_q8_k(x: &[f32]) -> Q8KVec {
     out
 }
 
-/// y = W x for a Q6_K or Q5_K matrix, with x quantized to Q8_K first, as ggml's CPU path does.
+/// y = W x for a Q6_K, Q5_K or Q4_K matrix, with x quantized to Q8_K first, as ggml's CPU path does.
 pub fn matvec_k(w: &Matrix, x: &[f32], y: &mut [f32]) {
     assert!(x.len() == w.n_in && y.len() == w.n_out);
     let xq = quantize_q8_k(x);
@@ -310,7 +350,7 @@ pub fn matvec_k(w: &Matrix, x: &[f32], y: &mut [f32]) {
             let qx = &xq.q[b * K_BLOCK..(b + 1) * K_BLOCK];
             let dot: i32 = block.ints.iter().zip(qx).map(|(a, b)| a * *b as i32).sum();
             sum += block.d * xq.d[b] * dot as f32;
-            if w.fmt == Format::Q5K {
+            if w.fmt != Format::Q6K {
                 let low: i32 = qx.as_chunks::<32>().0.iter().zip(&block.mins).map(|(q, m)| q.iter().map(|v| *v as i32).sum::<i32>() * m).sum();
                 sum -= block.dmin * xq.d[b] * low as f32;
             }
@@ -398,9 +438,11 @@ mod tests {
     /// of their bits, with -0 taken as 0.
     #[test]
     fn rows_unpack_as_in_llama_cpp() {
-        let cases: [(Format, &[(usize, u16)], u64); 3] = [
+        let cases: [(Format, &[(usize, u16)], u64); 5] = [
             (Format::Q6K, &[(208, 0x1400), (418, 0x9433)], 0x4f2f_e016_cb50_b9e1),
             (Format::Q5K, &[(0, 0x1400), (2, 0x1C33), (176, 0x9433), (178, 0x1801)], 0x8db9_f33a_0bdd_5d58),
+            (Format::Q4K, &[(0, 0x1400), (2, 0x1C33), (144, 0x9433), (146, 0x1801)], 0x4980_c46b_c786_7b3b),
+            (Format::Iq4Nl, &[(0, 0x2E66), (18, 0xAE01)], 0xfea9_1ebf_b330_a152),
             (Format::Q5_1, &[(0, 0x2E66), (2, 0xC100), (24, 0xAE01), (26, 0x3C00)], 0xe8a2_1286_b7ac_9218),
         ];
         for (fmt, halves, want) in cases {
@@ -418,20 +460,26 @@ mod tests {
     }
 
     #[test]
-    fn q5_k_product_is_close_to_float_math() {
-        let mut data: Vec<u8> = (0..2 * 176).map(|i| (i * i * 31 + i * 73 + 41) as u8).collect();
-        for (at, h) in [(0, 0x1400u16), (2, 0x1C33), (176, 0x1433), (178, 0x1801)] {
-            data[at..at + 2].copy_from_slice(&h.to_le_bytes());
+    fn products_with_minimums_are_close_to_float_math() {
+        for fmt in [Format::Q5K, Format::Q4K] {
+            let len = fmt.bytes(K_BLOCK);
+            let mut data: Vec<u8> = (0..2 * len).map(|i| (i * i * 31 + i * 73 + 41) as u8).collect();
+            for (at, h) in [(0, 0x1400u16), (2, 0x1C33), (len, 0x1433), (len + 2, 0x1801)] {
+                data[at..at + 2].copy_from_slice(&h.to_le_bytes());
+            }
+            product_is_close(&Matrix { data: &data, fmt, n_in: 512, n_out: 1 });
         }
-        let w = Matrix { data: &data, fmt: Format::Q5K, n_in: 512, n_out: 1 };
+    }
+
+    fn product_is_close(w: &Matrix) {
         let x: Vec<f32> = (0..512).map(|i| ((i * 37 % 101) as f32 - 40.0) / 50.0).collect();
         let mut row = vec![0f32; 512];
         w.dequant_row(0, &mut row);
         let exact: f64 = row.iter().zip(&x).map(|(a, b)| *a as f64 * *b as f64).sum();
         let size: f64 = row.iter().zip(&x).map(|(a, b)| (*a as f64 * *b as f64).abs()).sum();
         let mut y = [0f32];
-        matvec_k(&w, &x, &mut y);
-        assert!((y[0] as f64 - exact).abs() < 2e-3 * size, "{} vs {exact}, terms {size}", y[0]);
+        matvec_k(w, &x, &mut y);
+        assert!((y[0] as f64 - exact).abs() < 2e-3 * size, "{:?}: {} vs {exact}, terms {size}", w.fmt, y[0]);
     }
 
     #[test]
