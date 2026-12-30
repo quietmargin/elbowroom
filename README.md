@@ -2,7 +2,7 @@
 
 A local inference engine for one model, **Qwen4-35B-A3B**, on one AMD RDNA 4 card. It runs quants larger than the card at a good speed and leaves room on the card for your desktop.
 
-The Q6 files are 49 GiB, the Q5 files 40, and a 16 GB card cannot hold either. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
+The Q6 files are 49 GiB, the Q5 files 40, the Q4 files 34, and a 16 GB card cannot hold any of them. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
 
 **It makes room while it runs.** Open a browser or start a video, and the engine hands card memory over, even in the middle of a reply. Once the memory is free again, it takes it back. No restart, and the reply keeps its words; it only comes a little slower meanwhile. [How it shares the card](#sharing-the-card)
 
@@ -14,33 +14,39 @@ Built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM and PCIe 5 
 
 | feature | measured or supported |
 |---|---|
-| Model | Qwen4-35B-A3B, Unsloth's UD-Q6_K_XL or UD-Q5_K_XL, [as published](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF). [Which one?](#q6-or-q5) |
-| Replies | about 120 tokens/s with Q6 and 125 with Q5 over a mix of code, prose and reasoning (roughly 100 to 160 by kind of text) |
+| Model | Qwen4-35B-A3B, Unsloth's UD-Q6_K_XL, UD-Q5_K_XL or UD-Q4_K_XL, [as published](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF). [Which one?](#q6-q5-or-q4) |
+| Replies | about 120 tokens/s with Q6, 125 with Q5 and 132 with Q4 over a mix of code, prose and reasoning (roughly 100 to 170 by kind of text) |
 | Reading a prompt | about 3,000 tokens/s for prompts of 7,000 to 15,000 tokens |
 | Sharing the card | gives memory to other programs within a fraction of a second, and takes it back after 30 quiet seconds. On by default |
 | Context | up to 131,072 tokens |
 | Card memory | at most 14,256 MiB of 16,304 by default, less while other programs need it |
-| RAM | held in place while it runs: 24.6 GiB for the experts of Q6, 22.5 for those of Q5. The server needs up to 1.6 GiB more |
-| Accuracy | close to llama.cpp on the same files: with Q6 the same top token on 95.0% of 24,564 positions, where two batch sizes of llama.cpp agree on 95.1%; with Q5 94.9 and 95.2% |
+| RAM | held in place while it runs: 24.6 GiB for the experts of Q6, 22.5 for those of Q5, 19.9 for those of Q4. The server needs up to 1.6 GiB more |
+| Accuracy | close to llama.cpp on the same files: with Q6 the same top token on 95.0% of 24,564 positions, where two batch sizes of llama.cpp agree on 95.1%; with Q5 94.9 and 95.2%, with Q4 94.7 and 95.1% |
 
 Speeds are from the machine above, with drafting on.
 
-### Q6 or Q5
+### Q6, Q5 or Q4
 
-| | Q6 | Q5 with the lookup table of Q6 | Q5 as published |
+| | Q6 | Q5 | Q4 |
 |---|--:|--:|--:|
-| Made for | 48 GB of RAM or more | 32 GB | 32 GB, less disk |
-| Disk | 49 GiB | 46 GiB | 40 GiB |
-| RAM the server cannot do without | about 26.3 GiB | about 24.1 GiB | about 24.1 GiB |
-| Distance from Q6 (mean KL, less is closer) | 0.038 | 0.049 | 0.053 |
+| Made for | 48 GB of RAM or more | 32 GB of RAM | 12 GB cards, 32 GB of RAM |
+| RAM the server cannot do without | about 26.3 GiB | about 24.1 GiB | about 21.5 GiB |
+| Tokens/s with 14,256 MiB of the card | 120 | 125 | 132 |
+| Tokens/s with 10,240 MiB, as on a 12 GB card | 98 | 107 | 118 |
+| Disk, with the lookup table of Q6 | 49 GiB | 46 GiB | 44 GiB |
+| Distance from Q6 with that table (mean KL, less is closer) | 0.038 | 0.049 | 0.062 |
+| Disk, as published | 49 GiB | 40 GiB | 34 GiB |
+| Distance from Q6 as published | 0.038 | 0.053 | 0.070 |
+
+Take the highest one that fits. On a 16 GB card Q4 gains little speed for what it loses.
 
 The distance was measured with llama.cpp alone. Two runs of Q6 with different batch sizes are 0.038 apart, so that is as close as this measure gets.
 
-The lookup table is the second of the two files. The Q5 one rounds more; the one of Q6 fits as it is, and changes neither the speed nor the RAM. The installer offers all three, and links files you already have.
+The lookup table is the second of the two files. Those of Q5 and Q4 round more; the one of Q6 fits both as it is, and changes neither the speed nor the RAM. The installer offers either table, and links files you already have.
 
 **32 GB of RAM was tried under a memory limit, not on a real 32 GB machine.** With 25,000 MiB for the engine, Q5 answered at close to full speed, images included. That leaves about 2 GiB to spare next to a light desktop, so keep heavy programs closed.
 
-**Planned:** Q4, which would suit 12 GB cards.
+**No 12 GB card has run this yet.** Q4 was tried on the 16 GB card with the engine held to 10,240 MiB, which imitates the memory of a smaller card but not its slower chip. In that state, and with 25,000 MiB of RAM, its server answered text and images without an error.
 
 **Being looked at:** Q3 for 8 GB cards. The memory works out on paper; its accuracy has not been measured.
 
@@ -49,9 +55,9 @@ The lookup table is the second of the two files. The Q5 one rounds more; the one
 | part | needed | tested with |
 |---|---|---|
 | System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora 45, Ubuntu 24.04 in a container |
-| Card | RDNA 4 with 16 GB or more. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
-| RAM | 48 GB for Q6, 32 GB for Q5 with little else running | 64 GB, and Q5 under a limit of 25,000 MiB |
-| Disk | 43 to 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
+| Card | RDNA 4 with 16 GB or more; with Q4, 12 GB should do. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
+| RAM | 48 GB for Q6, 32 GB for Q5 or Q4 with little else running | 64 GB, and Q5 and Q4 under a limit of 25,000 MiB |
+| Disk | 37 to 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
 
 The R9700 uses the same chip as the RX 9070 XT, and the kernels also compile for the RX 9060 series. Both are untested.
 

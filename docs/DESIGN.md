@@ -24,7 +24,7 @@ A 16 GB card with a desktop on it has room for about a third of the experts.
 
 One pool of slots for all layers. A slot goes to the expert used least lately, weighted by how often it was used (llama.cpp's ClassLRU rule). The host keeps the counts and hands the card a list of slots to take at each step, so the card never waits for the host.
 
-A slot has the size of an expert. In the Q5 file the last 8 layers have larger experts than the others, so there is a pool for each size, with the same number of slots per layer. The Q6 file needs one.
+A slot has the size of an expert. In the Q5 file the last 8 layers have larger experts than the others, and the Q4 file has three sizes, so there is a pool for each size, with the same number of slots per layer. The Q6 file needs one.
 
 **Memory is elastic.** `--vram` is the most the engine may use. The attention caches start small and grow with the conversation; the bank has what is left and gives slots back as they grow. The image encoder is on the card only while an image is encoded. Where an expert sits never changes a result, only the time.
 

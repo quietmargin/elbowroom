@@ -89,6 +89,8 @@ tools/check.sh gate base.bin
 | llama.cpp and Elbowroom, by llama.cpp build and `-ub` | 0.041 to 0.043 | 94.9 to 95.0% |
 | the same with Q5 | 0.041 | 94.9% |
 | the same with Q5 and the lookup table of Q6 | 0.042 | 95.1% |
+| the same with Q4 | 0.043 | 94.7% |
+| the same with Q4 and the lookup table of Q6 | 0.043 | 94.8% |
 
 Harmless changes, such as another order of sums, have moved the engine's figure by up to 0.001, and the choice of llama.cpp file by up to 0.002. A port that lands just above the limit is not wrong for that alone: make both files on your own hardware, and say in the pull request where the difference comes from.
 

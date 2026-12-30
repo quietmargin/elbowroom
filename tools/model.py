@@ -7,8 +7,8 @@
   model.py image-encoder <folder>                             fetch the image encoder
   model.py find-encoder <folder or file>                      is the image encoder there? Under any name
 
-Q is q6, q5 or q5-q8table: the Q5 file with the lookup table of the Q6 file, which is closer to the original. For that
-one, `download` links the parts that are in ~/models, beside <folder> or in <other>, and fetches the rest.
+Q is q6, q5, q4, or q5-q8table or q4-q8table: that file with the lookup table of the Q6 file, which is closer to the
+original. For those two, `download` links the parts that are in ~/models, beside <folder> or in <other>, and fetches the rest.
 The last line printed on success is the path of the first file. Standard library only."""
 import hashlib
 import os
@@ -17,9 +17,10 @@ import struct
 import subprocess
 import sys
 
-Q6, Q5 = 'Qwen4-35B-A3B-UD-Q6_K_XL', 'Qwen4-35B-A3B-UD-Q5_K_XL'
+Q6, Q5, Q4 = (f'Qwen4-35B-A3B-UD-Q{bits}_K_XL' for bits in (6, 5, 4))
+RUNS = f'Elbowroom runs {Q6}, {Q5} and {Q4}.'
 # a fixed revision, so that the sums below stay true
-BASE = 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/'
+BASE = 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda/'
 # path in the repository, bytes, sha256
 Q6_FILES = [
     (f'UD-Q6_K_XL/{Q6}-00001-of-00002.gguf', 30450999392, '106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33'),
@@ -29,16 +30,22 @@ Q5_FILES = [
     (f'UD-Q5_K_XL/{Q5}-00001-of-00002.gguf', 27838636640, '22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3'),
     (f'UD-Q5_K_XL/{Q5}-00002-of-00002.gguf', 15360344256, '936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e'),
 ]
+Q4_FILES = [
+    (f'UD-Q4_K_XL/{Q4}-00001-of-00002.gguf', 25096552544, 'a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce'),
+    (f'UD-Q4_K_XL/{Q4}-00002-of-00002.gguf', 11520258240, '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4'),
+]
 # the name its files have here, and the files; the second file of each quant holds the lookup table and nothing else
 QUANTS = {
     'q6': (Q6, Q6_FILES),
     'q5': (Q5, Q5_FILES),
     'q5-q8table': (f'{Q5}-Q8_0-table', [Q5_FILES[0], Q6_FILES[1]]),
+    'q4': (Q4, Q4_FILES),
+    'q4-q8table': (f'{Q4}-Q8_0-table', [Q4_FILES[0], Q6_FILES[1]]),
 }
 ENCODER = ('mmproj-BF16.gguf', 902822144, 'db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e')
 ARCH, LAYERS = 'qwen4exp', 40
 TABLE = 'per_layer_token_embd.weight'
-F32, F16, Q5_1, Q8_0, Q5_K, Q6_K, BF16 = 0, 1, 7, 8, 13, 14, 30
+F32, F16, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16 = 0, 1, 7, 8, 12, 13, 14, 20, 30
 TYPES = {0: 'F32', 1: 'F16', 2: 'Q4_0', 7: 'Q5_1', 8: 'Q8_0', 10: 'Q2_K', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K', 14: 'Q6_K', 20: 'IQ4_NL', 21: 'IQ3_S', 23: 'IQ4_XS', 30: 'BF16'}
 
 
@@ -136,14 +143,18 @@ def quant_of(tensors):
     named = lambda types: ', '.join(sorted(TYPES.get(t, f'type {t}') for t in types))
     part = lambda name: {tensors.get(f'blk.{il}.ffn_{name}_exps.weight') for il in range(LAYERS)}
     gate_up, down = part('gate') | part('up'), part('down')
-    if down != {Q6_K} or not gate_up <= {Q5_K, Q6_K}:
-        raise Bad(f'the wrong quant: its experts are {named(gate_up | down)}. Elbowroom runs {Q6} and {Q5} for now.')
-    others = set(tensors.values()) - {F32, F16, Q5_1, Q8_0, Q5_K, Q6_K, BF16}
+    if gate_up == down == {Q6_K}:
+        quant = 'q6'
+    elif Q5_K in gate_up and gate_up <= {Q5_K, Q6_K} and down == {Q6_K}:
+        quant = 'q5'
+    elif Q4_K in gate_up and gate_up <= {Q4_K, Q5_K} and down <= {Q5_K, Q6_K}:
+        quant = 'q4'
+    else:
+        raise Bad(f'the wrong quant: its experts are {named(gate_up | down)}. {RUNS}')
+    others = set(tensors.values()) - {F32, F16, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16}
     if others:
-        raise Bad(f'the wrong quant: it has {named(others)} tensors, which Elbowroom cannot read yet. It runs {Q6} and {Q5}.')
-    if gate_up == {Q6_K}:
-        return 'q6'
-    return 'q5-q8table' if tensors.get(TABLE) == Q8_0 else 'q5'
+        raise Bad(f'the wrong quant: it has {named(others)} tensors, which Elbowroom cannot read yet. {RUNS}')
+    return f'{quant}-q8table' if quant != 'q6' and tensors.get(TABLE) == Q8_0 else quant
 
 
 def check(where, sha, quant=None):
@@ -281,7 +292,7 @@ def main(args):
             quant = quant or 'q6'
             models = os.path.expanduser(os.path.join('~', 'models'))
             folder = os.path.abspath(os.path.expanduser(args[1]) if len(args) > 1 else os.path.join(models, QUANTS[quant][0]))
-            if quant == 'q5-q8table':
+            if quant.endswith('-q8table'):
                 link_parts(folder, local_files(quant), [os.path.dirname(folder), models] + [os.path.abspath(os.path.expanduser(a)) for a in args[2:]])
             fetch(folder, local_files(quant))
             print(check(folder, False, quant)[0])
