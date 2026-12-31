@@ -417,12 +417,14 @@ impl Gpu {
         };
         let (ni, no, silu, nt, xs, ys) = (n_in as i32, n_out as i32, silu_rows as i32, n_tok as i32, x_stride as i32, y_stride as i32);
         let a = args![w.arg(), xq.arg(), xd.arg(), y.arg(), ni, no, scale, silu, nt, xs, ys];
-        if n_tok <= 16 {
-            // SAFETY: the parameters of elb_mvgs*_* in order, sizes checked above.
-            return unsafe { self.launch(&k[2], n_rg as u32, (n_in / Q8G_SEG) as u32, &a) };
+        let (groups, row_blocks) = (n_tok.div_ceil(16), n_rg.div_ceil(32));
+        // one block has room for 32 groups of rows: with fewer its waves would stand idle, so a row is shared out too
+        let few_rows = kind == MvgKind::Wide && n_rg < 32 && n_in > 32 * Q8G_SEG;
+        if n_tok <= 16 || few_rows {
+            // SAFETY: the parameters of elb_mvgs*_* in order, sizes checked above; those of _wide take more than 16 tokens.
+            return unsafe { self.launch(&k[2], (n_rg * groups) as u32, (n_in / Q8G_SEG) as u32, &a) };
         }
         // two groups of tokens a wave where that leaves the device 32 blocks (timed on gfx1201)
-        let (groups, row_blocks) = (n_tok.div_ceil(16), n_rg.div_ceil(32));
         let ng = if groups.div_ceil(2) * row_blocks >= 32 { 2 } else { 1 };
         // SAFETY: the parameters of elb_mvg1* and elb_mvg2* in order, sizes checked above.
         unsafe { self.launch(&k[ng - 1], (groups.div_ceil(ng) * row_blocks) as u32, 1024, &a) }

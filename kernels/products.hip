@@ -701,15 +701,18 @@ __device__ inline void mvg_g(const uint8_t * __restrict__ W, const int8_t * __re
 }
 
 // At most 16 tokens: a block has 16 rows, a wave of it one segment. The block size must be n_in / Q8G_SEG, at
-// most 1024; the grid is ceil(n_out / 16).
+// most 1024; the grid is ceil(n_out / 16). WIDE takes any number of tokens, for matrices with too few rows to keep the
+// device busy in mvg_g: the grid is then ceil(n_out / 16) * ceil(n_tok / 16).
 template <elb_mvg_fmt F, bool GLU, bool WIDE = false>
 __device__ inline void mvgs_g(const uint8_t * __restrict__ W, const int8_t * __restrict__ xq, const float * __restrict__ xd, float * __restrict__ y,
                                  int n_in, int n_out, float scale, int silu_rows, int n_tok, int x_stride, int y_stride) {
     __shared__ float sh[32][32][8];
     const int lane = threadIdx.x & 31, half = lane >> 4, col = lane & 15, s = threadIdx.x >> 5;
-    const int rg = blockIdx.x;
+    const int n_rg = (n_out + 15) / 16;
+    const int rg = WIDE ? blockIdx.x % n_rg : blockIdx.x;
+    const int tok = WIDE ? (int) (blockIdx.x / n_rg) * 16 + col : col;
     const int n_blk = n_in / 32, n_seg = n_blk / Q8G_SEG;
-    const size_t tt = col < n_tok ? col : n_tok - 1;
+    const size_t tt = tok < n_tok ? tok : n_tok - 1;
     constexpr int REC = elb_mvg_w<F>::REC;
     const uint8_t * wp = W + ((size_t) rg * n_blk + s * Q8G_SEG) * REC;
     const int8_t * xp = xq + tt * x_stride * elb_mvg_x<F, WIDE>::PER_VALUE + (size_t) s * Q8G_SEG * 32 * elb_mvg_x<F, WIDE>::PER_VALUE;
@@ -741,8 +744,8 @@ __device__ inline void mvgs_g(const uint8_t * __restrict__ W, const int8_t * __r
             }
         }
     }
-    if (col < n_tok) {
-        q8g_write<GLU>(seg, y + (size_t) col * y_stride, rg, half, n_out, scale, silu_rows);
+    if (tok < n_tok) {
+        q8g_write<GLU>(seg, y + (size_t) tok * y_stride, rg, half, n_out, scale, silu_rows);
     }
 }
 

@@ -180,7 +180,7 @@ The pass in 64-bit arithmetic with llama.cpp's rounding, and the same with one k
 | as llama.cpp's card code: f32 scales, and one per 32 values for the experts too | 0.0436 | 94.9% |
 
 - **The mixes were the largest source, and cheap to mend.** Their inputs are 16-bit now, taken as two bytes that meet the same weights in two integer products. KL from the exact result, before and after: Q6 0.0442 and 0.0382, Q5 0.0441 and 0.0373, Q4 0.0453 and 0.0386; llama.cpp has 0.0431, 0.0422 and 0.0430.
-- **What it costs:** nothing that shows in replies, where the product waits for the weights and not for the arithmetic. A read of 51,516 tokens takes 20.8 s in place of 20.4.
+- **What it costs:** nothing that shows in replies, where the product waits for the weights and not for the arithmetic. A read of 51,516 tokens took 20.8 s in place of 20.3, and takes 20.4 s since the first product of a mix shares out each row too: it has 17 groups of rows, and with one wave for each most of the card stood idle. The bits are the same.
 - **Other parts in 16 bits** would gain less each, and most of them have far larger matrices. Not tried.
 
 ## Traps in measuring
