@@ -6,7 +6,8 @@
 #   tools/check.sh exact                      every part of every layer, then the engine and llama.cpp, against a pass in 64-bit arithmetic; needs no llama.cpp; about two minutes
 #   tools/check.sh speed [llama.cpp folder]   gdepth: tokens/s over code, prose and reasoning, twice; the folder is that of tools/setup-llama.sh
 #   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn (60 turns)
-#   tools/check.sh gate <base file> [<other>]  accuracy against llama.cpp or the exact result, see CONTRIBUTING.md
+#   tools/check.sh gate <base file> [<other>]  accuracy against llama.cpp, see CONTRIBUTING.md
+#   tools/check.sh gate-exact <exact file> <rounded file>  the same against a pass in 64-bit arithmetic; needs no llama.cpp
 # What they write goes to ref/, which git leaves alone. Stop the server first, except for `code`: two copies do not fit on one card.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -113,8 +114,14 @@ case "$what" in
     [ -f "${2:-}" ] || die "give the base file, see CONTRIBUTING.md"
     [ -z "${3:-}" ] || [ -f "$3" ] || die "no such file: $3"
     # the engine's fixed limits are those of Q6
-    [ "$quant" = q6 ] || [ -n "${3:-}" ] || die "for $quant give two base files, or an exact one and llama.cpp's, see CONTRIBUTING.md"
+    [ "$quant" = q6 ] || [ -n "${3:-}" ] || die "for $quant give two base files, or use gate-exact, see CONTRIBUTING.md"
+    cargo build --release --locked 2>&1 | tail -1
     "$E" gate "$MODEL" "$2" ${3:+"$3"} --gpu
     ;;
-  *) sed -n '2,10p' "$0" | cut -c3-; exit 2 ;;
+  gate-exact)
+    [ -f "${2:-}" ] && [ -f "${3:-}" ] || die "give the exact file and the rounded one, see CONTRIBUTING.md"
+    cargo build --release --locked 2>&1 | tail -1
+    "$E" gate "$MODEL" "$2" "$3" --rounded --gpu
+    ;;
+  *) sed -n '2,11p' "$0" | cut -c3-; exit 2 ;;
 esac

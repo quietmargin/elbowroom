@@ -24,6 +24,10 @@ const MAGIC: &[u8; 8] = b"_logits_";
 // and a point of same top tokens. Q5 in place of Q6 is well outside
 const KL_ROOM: f64 = 1.17;
 const TOP_ROOM: f64 = 1.0;
+// when they come from the exact result and the same pass with our rounding. That pass is further from the exact result
+// than llama.cpp is, so less room gives about the same limits as llama.cpp's distance with the room above
+const KL_ROOM_ROUNDED: f64 = 1.09;
+const TOP_ROOM_ROUNDED: f64 = 0.7;
 /// The chunk length of the gate's reference files.
 const EXACT_CTX: i32 = 4096;
 
@@ -201,13 +205,27 @@ pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Round
 }
 
 /// The fixed limits are for tests/gate-text.txt at Q6. With `other`, a second reference file made with another batch
-/// size, they are taken from the two files, so another text or quant can be used.
-pub fn gate(model_path: &str, base_path: &str, other: Option<&str>, on_gpu: bool, n_slots: usize, max_chunks: Option<usize>) -> Result<(), String> {
+/// size, they are taken from the two files, so another text or quant can be used. `rounded`: `base_path` is the exact
+/// result and `other` the same pass with `Rounding::Llama`.
+pub fn gate(
+    model_path: &str,
+    base_path: &str,
+    other: Option<&str>,
+    rounded: bool,
+    on_gpu: bool,
+    n_slots: usize,
+    max_chunks: Option<usize>,
+) -> Result<(), String> {
     let (max_kl, min_top) = match other {
         Some(o) => {
             let (kl, top) = base_kl(base_path, o)?;
-            (kl * KL_ROOM, top - TOP_ROOM)
+            if rounded {
+                (kl * KL_ROOM_ROUNDED, top - TOP_ROOM_ROUNDED)
+            } else {
+                (kl * KL_ROOM, top - TOP_ROOM)
+            }
         }
+        None if rounded => return Err("--rounded needs both files: the exact result and the rounded pass".into()),
         None => (0.045, 94.0),
     };
     let g = Gguf::open(Path::new(model_path))?;

@@ -99,11 +99,12 @@ const USAGE: &str = "usage:
   elbowroom check-forward <model.gguf> <steps dump dir> [--gpu]
                                           the whole forward pass on the dump's tokens: the engine's own layers
                                           feed each other, compared after every layer and at the logits
-  elbowroom gate <model.gguf> <base file> [<other base file>] [--gpu] [--slots=N] [--chunks=N]
+  elbowroom gate <model.gguf> <base file> [<other base file>] [--rounded] [--gpu] [--slots=N] [--chunks=N]
                                           the accuracy gate: KL and top-token agreement against a file from
                                           llama-perplexity --kl-divergence-base, computed as that tool does.
                                           The limits hold for tests/gate-text.txt at Q6; with a second file,
-                                          made with another -ub, they come from the two files
+                                          made with another -ub, they come from the two files. --rounded: the
+                                          two are from write-exact, without and with --llama-rounding
   elbowroom base-kl <base file> <other base file>
                                           the same numbers between two such files of the same text
   elbowroom check-wide <model.gguf> <token ids file> [--n=N] [--wide=N] [--slots=N] [--vram=MiB] [--pin] [--draft=N]
@@ -309,8 +310,10 @@ fn main() -> ExitCode {
             check::check_image(model, dump, flag("--gpu"), Some(rows))
         }),
         ["check-forward", model, dump] => check::check_forward(model, dump, flag("--gpu")),
-        ["gate", model, base] => gate::gate(model, base, None, flag("--gpu"), value("--slots").unwrap_or(32), value("--chunks")),
-        ["gate", model, base, other] => gate::gate(model, base, Some(other), flag("--gpu"), value("--slots").unwrap_or(32), value("--chunks")),
+        ["gate", model, base] => gate::gate(model, base, None, flag("--rounded"), flag("--gpu"), value("--slots").unwrap_or(32), value("--chunks")),
+        ["gate", model, base, other] => {
+            gate::gate(model, base, Some(other), flag("--rounded"), flag("--gpu"), value("--slots").unwrap_or(32), value("--chunks"))
+        }
         ["check-wide", model, tokens] => gate::check_wide(
             model,
             tokens,
