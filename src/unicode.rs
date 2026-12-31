@@ -210,15 +210,130 @@ pub fn split_qwen35(cpts: &[u32]) -> Vec<usize> {
     words
 }
 
+/// Letters that `char::is_lowercase` counts though their category is Lm or Lo, first and last of each range.
+const LOWERCASE_CASELESS: [(u32, u32); 25] = [
+    (0xAA, 0xAA),
+    (0xBA, 0xBA),
+    (0x2B0, 0x2B8),
+    (0x2C0, 0x2C1),
+    (0x2E0, 0x2E4),
+    (0x37A, 0x37A),
+    (0x10FC, 0x10FC),
+    (0x1D2C, 0x1D6A),
+    (0x1D78, 0x1D78),
+    (0x1D9B, 0x1DBF),
+    (0x2071, 0x2071),
+    (0x207F, 0x207F),
+    (0x2090, 0x209C),
+    (0x2C7C, 0x2C7D),
+    (0xA69C, 0xA69D),
+    (0xA770, 0xA770),
+    (0xA7F2, 0xA7F4),
+    (0xA7F8, 0xA7F9),
+    (0xAB5C, 0xAB5F),
+    (0xAB69, 0xAB69),
+    (0x10780, 0x10780),
+    (0x10783, 0x10785),
+    (0x10787, 0x107B0),
+    (0x107B2, 0x107BA),
+    (0x1E030, 0x1E06D),
+];
+
+/// Whether a letter or mark may stand in the upper and in the lower part of a word of `split_tekken`:
+/// [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and [\p{Ll}\p{Lm}\p{Lo}\p{M}].
+fn case_parts(cpt: u32) -> (bool, bool) {
+    let f = flags(cpt);
+    if f & ACCENT_MARK != 0 {
+        return (true, true);
+    }
+    let Some(c) = char::from_u32(cpt).filter(|_| f & LETTER != 0) else {
+        return (false, false);
+    };
+    let caseless = LOWERCASE_CASELESS.iter().any(|&(first, last)| (first..=last).contains(&cpt));
+    // a title-case letter is neither upper nor lower case, and changes both ways
+    let title = !c.is_lowercase() && !c.to_uppercase().eq([c]);
+    (caseless || !c.is_lowercase(), caseless || !(c.is_uppercase() || title))
+}
+
+/// Word lengths, in codepoints, of Mistral's pre-tokenizer (`tekken-num3`), for the regex in its tekken.json:
+/// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|
+/// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|
+/// \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+/// llama.cpp knows upper and lower case only for a to z here, so it cuts words of other scripts elsewhere.
+pub fn split_tekken(cpts: &[u32]) -> Vec<usize> {
+    let mut words = Vec::new();
+    let mut pos = 0;
+    while pos < cpts.len() {
+        let n = tekken_word(&cpts[pos..]);
+        words.push(n);
+        pos += n;
+    }
+    words
+}
+
+/// The length of the first word of `s`, which is not empty.
+fn tekken_word(s: &[u32]) -> usize {
+    let run = |from: usize, test: &dyn Fn(u32) -> bool| s[from..].iter().take_while(|c| test(**c)).count();
+    let has = |c: u32, mask: u16| flags(c) & mask != 0;
+    let line_end = |c: u32| c == '\r' as u32 || c == '\n' as u32;
+    let upper = |c: u32| case_parts(c).0;
+    let lower = |c: u32| case_parts(c).1;
+
+    // the character before a word goes with it, if it is no letter, digit or end of line
+    let lead = !line_end(s[0]) && !has(s[0], LETTER | NUMBER);
+    let starts = if lead { &[1, 0][..] } else { &[0][..] };
+    // upper then lower case, with at least one that can be lower; the regex gives back upper ones until there is one
+    for &at in starts {
+        let n = run(at, &upper);
+        if let Some(k) = (at..=at + n).rev().find(|k| s.get(*k).is_some_and(|c| lower(*c))) {
+            return k + run(k, &lower);
+        }
+    }
+    for &at in starts {
+        let n = run(at, &upper);
+        if n > 0 {
+            return at + n;
+        }
+    }
+
+    // digits in threes, counted from the right
+    let digits = run(0, &|c| has(c, NUMBER));
+    if digits > 0 {
+        return (digits - 1) % 3 + 1;
+    }
+
+    let space = (s[0] == ' ' as u32) as usize;
+    let signs = run(space, &|c| !has(c, WHITESPACE_FLAG | LETTER | NUMBER));
+    if signs > 0 {
+        let end = space + signs;
+        return end + run(end, &|c| line_end(c) || c == '/' as u32);
+    }
+
+    let blanks = run(0, &|c| has(c, WHITESPACE_FLAG));
+    if let Some(last) = s[..blanks].iter().rposition(|c| line_end(*c)) {
+        return last + 1;
+    }
+    // the last blank goes with the word after it
+    if blanks > 1 && blanks < s.len() {
+        blanks - 1
+    } else {
+        blanks.max(1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn split(s: &str) -> Vec<String> {
+        split_by(split_qwen35, s)
+    }
+
+    fn split_by(cut: fn(&[u32]) -> Vec<usize>, s: &str) -> Vec<String> {
         let cpts = decode(s.as_bytes());
         let mut out = Vec::new();
         let mut at = 0;
-        for n in split_qwen35(&cpts) {
+        for n in cut(&cpts) {
             let mut b = Vec::new();
             cpts[at..at + n].iter().for_each(|&c| encode(c, &mut b));
             out.push(String::from_utf8(b).unwrap());
@@ -273,5 +388,18 @@ mod tests {
         assert_eq!(split("end  "), ["end", "  "]);
         assert_eq!(split("f(x);\n"), ["f", "(x", ");\n"]);
         assert_eq!(split("We'LL"), ["We", "'LL"]);
+    }
+
+    #[test]
+    fn tekken_splits_like_its_regex() {
+        let split = |s| split_by(split_tekken, s);
+        assert_eq!(split("Hello, world!"), ["Hello", ",", " world", "!"]);
+        assert_eq!(split("1234567 12"), ["1", "234", "567", " ", "12"]);
+        assert_eq!(split("parseHTTPRequest"), ["parse", "HTTPRequest"]);
+        assert_eq!(split("etéÉtage"), ["eté", "Étage"]);
+        assert_eq!(split("it's //\n x  y"), ["it", "'s", " //\n", " x", " ", " y"]);
+        assert_eq!(split("\u{4e2d}AB"), ["\u{4e2d}", "AB"]);
+        assert_eq!(split("a\u{1c5}b"), ["a", "\u{1c5}b"]);
+        assert_eq!(split("a \n\n b  "), ["a", " \n\n", " b", "  "]);
     }
 }

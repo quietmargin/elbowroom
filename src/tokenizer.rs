@@ -1,5 +1,5 @@
-//! The BPE tokenizer stored in the GGUF (`gpt2` model, `qwen4` pre-tokenizer).
-//! Follows llama.cpp's llm_tokenizer_bpe_session step by step: the output must be identical.
+//! The BPE tokenizer stored in the GGUF (`gpt2` model, `qwen4` or `tekken-num3` pre-tokenizer).
+//! Follows llama.cpp's llm_tokenizer_bpe_session step by step: for qwen4 the output must be identical.
 
 use crate::gguf::{Gguf, Value};
 use crate::unicode;
@@ -21,6 +21,8 @@ pub struct Tokenizer {
     byte_to_cpt: [u32; 256],
     bos: Option<u32>,
     add_bos: bool,
+    /// cuts a text into words, whose lengths it gives
+    cut: fn(&[u32]) -> Vec<usize>,
 }
 
 enum Fragment {
@@ -45,9 +47,11 @@ impl Tokenizer {
         let text = |key: &str| g.meta.get(key).and_then(Value::as_str).ok_or(format!("missing {key}"));
         let model = text("tokenizer.ggml.model")?;
         let pre = text("tokenizer.ggml.pre")?;
-        if model != "gpt2" || pre != "qwen4" {
-            return Err(format!("unsupported tokenizer: model {model}, pre-tokenizer {pre}"));
-        }
+        let cut = match (model, pre) {
+            ("gpt2", "qwen4") => unicode::split_qwen35,
+            ("gpt2", "tekken-num3") => unicode::split_tekken,
+            _ => return Err(format!("unsupported tokenizer: model {model}, pre-tokenizer {pre}")),
+        };
         let Some(Value::Strs(tokens)) = g.meta.get("tokenizer.ggml.tokens") else {
             return Err("missing tokenizer.ggml.tokens".into());
         };
@@ -94,7 +98,7 @@ impl Tokenizer {
             return Err("add_bos_token is set but there is no valid BOS token".into());
         }
 
-        Ok(Tokenizer { tokens: tokens.clone(), types: types.clone(), token_to_id, ranks, special, byte_to_cpt: unicode::byte_to_cpt(), bos, add_bos })
+        Ok(Tokenizer { tokens: tokens.clone(), types: types.clone(), token_to_id, ranks, special, byte_to_cpt: unicode::byte_to_cpt(), bos, add_bos, cut })
     }
 
     /// The bytes a token prints, as llama.cpp's token_to_piece gives them. Control and unknown tokens print nothing.
@@ -182,7 +186,7 @@ impl Tokenizer {
         let mut queue = BinaryHeap::new();
         let mut at = 0;
 
-        for n_cpts in unicode::split_qwen35(&cpts) {
+        for n_cpts in (self.cut)(&cpts) {
             // the word in the vocabulary's alphabet: every byte of its UTF-8 form becomes one codepoint
             utf8.clear();
             cpts[at..at + n_cpts].iter().for_each(|&c| unicode::encode(c, &mut utf8));
