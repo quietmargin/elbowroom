@@ -117,6 +117,17 @@ pub enum Format {
     Q5_1,
     /// f16 scale, 16 bytes of nibbles that pick one of the 16 values of `IQ4_NL_VALUES`
     Iq4Nl,
+    /// a byte e, then 16 bytes of nibbles that pick from `MXFP4_VALUES`, the low ones first; the scale is 2^(e - 128)
+    Mxfp4,
+}
+
+/// What the nibbles of MXFP4 stand for: twice the 4-bit float, so that all are whole.
+const MXFP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Scale and values of an MXFP4 block.
+pub fn mxfp4_block(b: &[u8; 17]) -> (f64, [i8; 32]) {
+    let nibble = |j: usize| b[1 + j % 16] >> (4 * (j / 16)) & 0xF;
+    (2f64.powi(b[0] as i32 - 128), std::array::from_fn(|j| MXFP4_VALUES[nibble(j) as usize]))
 }
 
 /// What the nibbles of IQ4_NL stand for, before the scale.
@@ -132,6 +143,7 @@ impl Format {
             "Q4_K" => Format::Q4K,
             "Q5_1" => Format::Q5_1,
             "IQ4_NL" => Format::Iq4Nl,
+            "MXFP4" => Format::Mxfp4,
             _ => return None,
         })
     }
@@ -139,7 +151,7 @@ impl Format {
     /// Values in a block.
     pub fn block(self) -> usize {
         match self {
-            Format::Q8_0 | Format::Q5_1 | Format::Iq4Nl => 32,
+            Format::Q8_0 | Format::Q5_1 | Format::Iq4Nl | Format::Mxfp4 => 32,
             Format::Q6K | Format::Q5K | Format::Q4K => K_BLOCK,
         }
     }
@@ -153,6 +165,7 @@ impl Format {
             Format::Q4K => 144,
             Format::Q5_1 => 24,
             Format::Iq4Nl => 18,
+            Format::Mxfp4 => 17,
         };
         n / self.block() * block
     }
@@ -303,6 +316,12 @@ impl<'a> Matrix<'a> {
                     }
                 }
             }
+            Format::Mxfp4 => {
+                for (b, o) in self.row(r).as_chunks::<17>().0.iter().zip(out.as_chunks_mut::<32>().0) {
+                    let (d, values) = mxfp4_block(b);
+                    o.iter_mut().zip(values).for_each(|(v, q)| *v = (d * q as f64) as f32);
+                }
+            }
             // scale times integer is exact in an f32, so the order of the factors does not matter
             Format::Q6K | Format::Q5K | Format::Q4K => {
                 for (b, o) in self.k_blocks(r).zip(out.as_chunks_mut::<K_BLOCK>().0) {
@@ -372,6 +391,19 @@ mod tests {
             }
             assert_eq!(f32_to_f16(f), h, "half {h:#06x} = {f}");
         }
+    }
+
+    #[test]
+    fn mxfp4_reads_low_nibbles_first() {
+        let mut b = [0u8; 17];
+        b[0] = 129;
+        b[1] = 0xF7; // value 0 is 6 and value 16 is -6 as 4-bit floats, times 2^(129 - 127)
+        b[2] = 0x91; // 0.5 and -0.5
+        let (d, v) = mxfp4_block(&b);
+        assert_eq!([0, 16, 1, 17, 2].map(|j| d * v[j] as f64), [24.0, -24.0, 2.0, -2.0, 0.0]);
+        let mut row = [1f32; 32];
+        Matrix { data: &b, fmt: Format::Mxfp4, n_in: 32, n_out: 1 }.dequant_row(0, &mut row);
+        assert!(row.iter().zip(v).all(|(r, q)| *r as f64 == d * q as f64));
     }
 
     #[test]

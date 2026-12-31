@@ -123,6 +123,7 @@ pub fn type_info(ty: u32) -> Option<(&'static str, u64, u64)> {
         28 => ("F64", 1, 8),
         29 => ("IQ1_M", 256, 56),
         30 => ("BF16", 1, 2),
+        39 => ("MXFP4", 32, 17),
         _ => return None,
     })
 }

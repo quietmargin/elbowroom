@@ -66,7 +66,7 @@ fn round_f32(v: &mut [f64]) -> Vec<f32> {
 }
 
 /// f(i) for i below n, on all cores.
-fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+pub fn par_map<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::Mutex::new(Vec::with_capacity(n));
     std::thread::scope(|s| {
@@ -115,19 +115,28 @@ fn sum_of<A: Copy>(a: &[A], b: &[f64], f: impl Fn(A) -> f64) -> f64 {
     acc.iter().sum::<f64>() + a_rest.iter().zip(b_rest).map(|(x, y)| f(*x) * y).sum::<f64>()
 }
 
-fn dot(a: &[f64], b: &[f64]) -> f64 {
+pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     sum_of(a, b, |v| v)
 }
 
-fn sigmoid(x: f64) -> f64 {
+pub fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn rms_norm(x: &mut [f64], gain: &[f32], eps: f64) {
+pub fn rms_norm(x: &mut [f64], gain: &[f32], eps: f64) {
     for head in x.chunks_exact_mut(gain.len()) {
         let scale = 1.0 / (dot(head, head) / gain.len() as f64 + eps).sqrt();
         head.iter_mut().zip(gain).for_each(|(v, g)| *v = *v * scale * *g as f64);
     }
+}
+
+/// Mean and spread taken off, then a weight and a bias per value: `gain` has both.
+pub fn layer_norm(x: &mut [f64], gain: &[Vec<f32>; 2], eps: f64) {
+    let n = x.len() as f64;
+    let mean = x.iter().sum::<f64>() / n;
+    x.iter_mut().for_each(|v| *v -= mean);
+    let scale = 1.0 / (dot(x, x) / n + eps).sqrt();
+    x.iter_mut().zip(&gain[0]).zip(&gain[1]).for_each(|((v, w), b)| *v = *v * scale * *w as f64 + *b as f64);
 }
 
 fn rope(head: &mut [f64], pos: [u32; 3], dims: usize, base: f64) {
@@ -140,7 +149,7 @@ fn rope(head: &mut [f64], pos: [u32; 3], dims: usize, base: f64) {
 }
 
 /// RMS norm over each stream, times a weight that covers all streams.
-fn stream_norm(x: &[f64], gain: &[f32], n: usize, eps: f64) -> Vec<f64> {
+pub fn stream_norm(x: &[f64], gain: &[f32], n: usize, eps: f64) -> Vec<f64> {
     let mut out = Vec::with_capacity(x.len());
     for (stream, g) in x.chunks_exact(n).zip(gain.chunks_exact(n)) {
         let scale = 1.0 / (dot(stream, stream) / n as f64 + eps).sqrt();
@@ -150,10 +159,10 @@ fn stream_norm(x: &[f64], gain: &[f32], n: usize, eps: f64) -> Vec<f64> {
 }
 
 #[derive(Clone, Copy)]
-struct Math {
-    rounding: Rounding,
+pub struct Math {
+    pub rounding: Rounding,
     /// a product on all cores; off where the callers already run side by side
-    spread: bool,
+    pub spread: bool,
 }
 
 impl Math {
@@ -179,14 +188,14 @@ impl Math {
     }
 
     /// A value llama.cpp keeps as f16 from one token to the next.
-    fn kept(&self, x: f64) -> f64 {
+    pub fn kept(&self, x: f64) -> f64 {
         match self.rounding {
             Rounding::None => x,
             Rounding::Llama | Rounding::Engine => f16_to_f32(f32_to_f16(x as f32)) as f64,
         }
     }
 
-    fn mv_q8(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
+    pub fn mv_q8(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
         assert!(x.len() == w.n_in && w.fmt == Format::Q8_0);
         self.product_q8(w, &self.act(x, Q8_BLOCK))
     }
@@ -221,6 +230,20 @@ impl Math {
         })
     }
 
+    /// A product with an MXFP4 matrix; llama.cpp rounds its input as that of a Q8_0 one.
+    pub fn mv_mx(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
+        assert!(x.len() == w.n_in && w.fmt == Format::Mxfp4);
+        let x = self.act(x, Q8_BLOCK);
+        par(w.n_out, self.spread, |r| {
+            let mut sum = 0f64;
+            for (block, xb) in w.row(r).as_chunks::<17>().0.iter().zip(x.as_chunks::<Q8_BLOCK>().0) {
+                let (d, values) = crate::quant::mxfp4_block(block);
+                sum += d * sum_of(&values, xb, |v| v as f64);
+            }
+            sum
+        })
+    }
+
     fn mv_k(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
         self.product_k(w, &self.act(x, K_BLOCK))
     }
@@ -240,7 +263,7 @@ impl Math {
     }
 
     /// A product with a matrix of floats; llama.cpp rounds the input of a BF16 matrix to BF16.
-    fn mv_f(&self, w: &[f32], x: &[f64], bf16: bool) -> Vec<f64> {
+    pub fn mv_f(&self, w: &[f32], x: &[f64], bf16: bool) -> Vec<f64> {
         let n = x.len();
         let x: Vec<f64> = if bf16 && self.rounding != Rounding::None { x.iter().map(|v| crate::attn::to_bf16(*v as f32) as f64).collect() } else { x.to_vec() };
         par(w.len() / n, self.spread, |r| sum_of(&w[r * n..(r + 1) * n], &x, |v| v as f64))

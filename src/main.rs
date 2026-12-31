@@ -23,6 +23,7 @@ mod hip;
 mod image;
 mod json;
 mod model;
+mod nano;
 mod output;
 mod quant;
 mod refdump;
@@ -161,6 +162,9 @@ const USAGE: &str = "usage:
                                           compare a trace with the continuation another engine wrote
   elbowroom write-exact <model.gguf> <token ids file, or base file for its tokens> <out file> [--at-once=N] [--chunks=N] [--llama-rounding]
                                           a base file for `gate` from the pass in 64-bit arithmetic, in chunks of 4096
+  elbowroom nano-exact <model.gguf> <token ids file> <out> [--llama-rounding] [--layers=N] [--top-k=N]
+                                          Mistral 5 Nano in 64-bit arithmetic; writes <out>.layers, .head, .logits
+                                          and .choices
   elbowroom write-base <model.gguf> <token ids file> <out file> --ctx=N [--gpu]
                                           the same kind of file from the engine itself
   elbowroom selftest                            run one kernel on the GPU and check its output";
@@ -394,6 +398,14 @@ fn main() -> ExitCode {
             let rounding = if flag("--llama-rounding") { exact::Rounding::Llama } else { exact::Rounding::None };
             gate::write_exact(model, like, out, rounding, value("--at-once").unwrap_or(2), value("--chunks"))
         }
+        ["nano-exact", model, ids, out] => nano::run(
+            model,
+            ids,
+            out,
+            if flag("--llama-rounding") { exact::Rounding::Llama } else { exact::Rounding::None },
+            value("--layers"),
+            value("--top-k"),
+        ),
         ["write-base", model, tokens, out] => match value("--ctx") {
             Some(n_ctx) => gate::write_base(model, tokens, out, n_ctx, flag("--gpu")),
             None => Err(USAGE.to_string()),
