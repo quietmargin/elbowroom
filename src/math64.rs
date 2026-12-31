@@ -1,4 +1,4 @@
-//! Arithmetic in f64 for the exact passes (`qwen4/exact.rs`, `nano.rs`): products with the stored weights, norms, and
+//! Arithmetic in f64 for the exact passes (`qwen4/exact.rs`, `nano/exact.rs`): products with the stored weights, norms, and
 //! the roundings a pass can be asked to make.
 
 use crate::quant::{f16_to_f32, f32_to_f16, Format, Matrix, K_BLOCK, Q8_BLOCK, Q8_BLOCK_BYTES};

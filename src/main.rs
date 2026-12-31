@@ -389,7 +389,7 @@ fn main() -> ExitCode {
             let rounding = if flag("--llama-rounding") { math64::Rounding::Llama } else { math64::Rounding::None };
             gate::write_exact(model, like, out, rounding, value("--at-once").unwrap_or(2), value("--chunks"))
         }
-        ["nano-exact", model, ids, out] => nano::run(
+        ["nano-exact", model, ids, out] => nano::exact::run(
             model,
             ids,
             out,
