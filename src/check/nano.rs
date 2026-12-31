@@ -1,7 +1,10 @@
 //! The parts of Mistral 5 Nano that run on the card, each alone against the pass in 64-bit arithmetic: the card gets
-//! exactly the input the exact pass had. So far the residual streams, here, and the recurrent layers, in `nano_gdp.rs`.
+//! exactly the input the exact pass had. The residual streams are here, the recurrent
+//! layers, the attention layers and the feed-forward parts in `nano_gdp.rs`, `nano_attention.rs` and `nano_ffn.rs`.
 
 use super::argmax;
+use super::nano_attention::check_attention;
+use super::nano_ffn::check_ffn;
 use super::nano_gdp::check_gdp;
 use super::parts::{quantile, rel};
 use crate::gguf::Gguf;
@@ -295,6 +298,8 @@ pub fn check_nano_parts(model: &str, ids: &str) -> Result<(), String> {
     }
     report("experts' input after the mixer", late.iter().filter(|v| **v > MAX_STREAMS).count(), n, late.iter().fold(0f64, |a, b| a.max(*b)));
     check_gdp(&gpu, &m, &io, &mut failed)?;
+    check_attention(&gpu, &m, &io, &mut failed)?;
+    check_ffn(&gpu, &m, &io, &mut failed)?;
     println!("{:.0} s", start.elapsed().as_secs_f64());
 
     if !failed.is_empty() {

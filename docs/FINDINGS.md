@@ -188,6 +188,43 @@ Its 32 recurrent layers, the same 60 tokens. Each token starts from the exact st
 - Eight faults go in on every run, tried in 4 layers. The smallest that shows is the one in a tap.
 - Put into the kernels once, all seen (median before the last product): norm before the gate 0.97, a sigmoid for SiLU 1.2, the state read before the third update 0.26, the decay after the first update 0.11, one rate of one head 0.1% off 1.4e-5.
 
+Its 8 attention layers: the 60 tokens with every token read and with only the best 16 read, then 2,304 made-up inputs (sums of two of the text's) to pass the real limit of 2,048.
+
+| | count | median | worst |
+|---|--:|--:|--:|
+| before the last product | 478 | 5.5e-7 | 2.4e-5 |
+| output | 480 | 1.8e-7 | 2.3e-3 |
+| the best 2,048, output | 256 | 2.0e-7 | 8.2e-4 |
+
+- **Kept keys and values are f16, so they are compared in f16 steps:** 117 of 305,920 are rounded to the other side, none is further off. A relative limit on whole rows would have had to be loosened for those few.
+- **Which tokens are read is the same** in all 352 cases with 16, and in all 256 past 2,048 from the exact pass's rows. From the card's own rows one token of 256 exchanges one of its 2,048.
+- Eight faults on every run. The weakest, one head's weight in the choice 1% off, shows in only 1 of 8 layers.
+- Put into the kernels once, all seen: negative head weights cut to zero, the heads' sum not cut at zero, the newest token never scored, half the heads with the other half's scores, a wrong scale, four tokens sharing the first one's choice. This was before the last two changes for speed.
+
+Its feed-forward parts: 4 plain ones, 28 with experts.
+
+| | count | median | worst |
+|---|--:|--:|--:|
+| the experts' products alone | 80 | | 9.0e-8 |
+| the experts' weights | 1680 | 1.0e-7 | 2.3e-7 |
+| output, with experts | 1680 | 9.5e-8 | 5.9e-3 |
+| output, plain | 240 | 7.5e-8 | 3.0e-4 |
+
+- **Every token chooses the experts of the exact pass.**
+- Steps of 1 and 4 and reads give the same bits, also when the bank is smaller than what the tokens use and the card places the experts itself.
+- Seven faults on every run, each seen in all 4 layers it is tried in.
+- Put into the kernels once, all seen: weights with the choice's bias in them, the activation without its cap, a block's two halves swapped, a read that adds its parts in another order, the experts' sum not normed.
+
+`nano-pass` runs the whole pass, on the same 60 tokens. These are too few to judge accuracy by; that takes a gate of its own.
+
+| | KL median | worst | same top token |
+|---|--:|--:|--:|
+| the card, from the exact pass that rounds as it does | 1.8e-3 | 1.5e-2 | 59 of 60 |
+| the card, from the exact pass without rounding | 1.4e-3 | 1.8e-2 | 59 of 60 |
+| those two exact passes from each other | 1.7e-3 | 1.2e-2 | 58 of 60 |
+
+Steps of one and of four, and steps of which some tokens are taken back, give the same bits.
+
 ## Where the rounding costs accuracy
 
 The pass in 64-bit arithmetic with llama.cpp's rounding, and the same with one kind of it left out. Q4, the 24,564 positions of the gate, KL from the exact result. The standard error between two rows is about 0.001.
@@ -211,7 +248,7 @@ The pass in 64-bit arithmetic with llama.cpp's rounding, and the same with one k
 
 ## Mistral 5 Nano, so far
 
-Its residual streams and its recurrent layers run on the card. Writing a part's output to the three streams and reading the next part's input from them is one kernel, `elb_ns_pass`, launched 73 times a step.
+Every kind of layer runs on the card. Writing a part's output to the three streams and reading the next part's input from them is one kernel, `elb_ns_pass`, launched 73 times a step.
 
 | tokens at once | microseconds a launch | a step |
 |--:|--:|--:|
@@ -237,6 +274,40 @@ A recurrent layer is a delta-net with three updates of the state per token: 4 la
 - **All three updates from one read of the state did not help.** The three products with the keys can be taken at once and corrected by the keys' products with each other: as exact, and within 1% of doing them in turn, for one token and for 256. Two rows of the state a wave in place of four: the same.
 - **Gate and norm in the state's launch:** 3 microseconds a layer less for one token, 2 for 4.
 - **The slow runs again:** in some processes a layer takes 142 to 147 microseconds for one token, about 3 more a launch.
+
+An attention layer, in microseconds, by the tokens that came before. Up to 2,048 every token is read and nothing has to be chosen: 6 launches, 4 more after that.
+
+| tokens at once | 1,000 | 4,000 | 32,000 | 128,000 |
+|--:|--:|--:|--:|--:|
+| 1 | 95 | 153 | 224 | 443 |
+| 4 | 95 | 159 | 265 | 588 |
+| 256 | 671 | 1,521 | 5,700 | 21,100 |
+
+- **Two launches made one, and fewer values a wave for steps:** 4% less for one token up to 2,048 tokens, 11% past them.
+
+A feed-forward part with every expert it needs already on the card:
+
+| tokens at once | with experts | plain |
+|--:|--:|--:|
+| 1 | 201 | 149 |
+| 4 | 354 | 169 |
+| 64 | 1,622 | |
+| 256 | 2,694 | 2,700 |
+
+- **A row of the experts' second matrix is shared out over 32 lanes, not 8:** with 8, a step had too few waves to fill the card. 328 to 201 microseconds for one token, 660 to 354 for four.
+- **In a read, the sums of four parts at a time instead of a loop over single ones:** 2,900 to 1,620 for 64 tokens, 4,290 to 2,690 for 256. The order of the sums, and so the bits, stay those of a step.
+- The plain parts are slow in a read because their second matrix is too wide for the newer products. Only 4 layers have one; not looked into.
+
+The whole pass, text only, without drafts, 400 tokens after a prompt of 60. Missing experts are copied from the file's mapping, with its pages in memory.
+
+| slots a layer | buffers on the card | median a token | mean | experts copied a token |
+|--:|--:|--:|--:|--:|
+| 64 | 10.1 GiB | 24.4 ms | 25.7 ms | 104 of 280 |
+| 100 | 13.2 GiB | 19.8 ms | 20.2 ms | 73 of 280 |
+
+- **About 50 tokens/s, one run each.** The text is the same with both.
+- Everything but the experts takes 4.5 GiB, with caches for 4,096 tokens.
+- Not run yet: a text past 2,048 tokens through the whole pass, and reads in one go. A prompt is read four tokens at a time.
 
 ## Traps in measuring
 

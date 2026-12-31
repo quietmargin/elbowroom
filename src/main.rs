@@ -17,6 +17,7 @@ mod nano;
 mod output;
 mod quant;
 mod qwen4;
+mod read_experts;
 mod refdump;
 mod replay;
 mod sample;
@@ -157,8 +158,11 @@ const USAGE: &str = "usage:
                                           Mistral 5 Nano in 64-bit arithmetic; writes <out>.layers, .head, .logits
                                           and .choices
   elbowroom nano-parts <model.gguf> <token ids>    the parts of Mistral 5 Nano that run on the card, each alone against that pass
+  elbowroom nano-pass <model.gguf> <token ids> [--slots=N] [--n=N]   its whole pass on the card against that pass, then N more tokens
   elbowroom bench-nano-streams <model.gguf>        times its residual streams and its token table
   elbowroom bench-nano-gdp <model.gguf>            times its recurrent layers
+  elbowroom bench-nano-attention <model.gguf>      times its attention layers
+  elbowroom bench-nano-ffn <model.gguf>            times its feed-forward parts
   elbowroom write-base <model.gguf> <token ids file> <out file> --ctx=N [--gpu]
                                           the same kind of file from the engine itself
   elbowroom selftest                            run one kernel on the GPU and check its output";
@@ -393,7 +397,10 @@ fn main() -> ExitCode {
             gate::write_exact(model, like, out, rounding, value("--at-once").unwrap_or(2), value("--chunks"))
         }
         ["nano-parts", model, ids] => check::check_nano_parts(model, ids),
+        ["nano-pass", model, ids] => check::check_nano_pass(model, ids, value("--slots").unwrap_or(64), value("--n").unwrap_or(0)),
         ["bench-nano-streams", model] => check::bench_nano_streams(model),
+        ["bench-nano-ffn", model] => check::bench_nano_ffn(model),
+        ["bench-nano-attention", model] => check::bench_nano_attention(model),
         ["bench-nano-gdp", model] => check::bench_nano_gdp(model),
         ["nano-exact", model, ids, out] => nano::exact::run(
             model,

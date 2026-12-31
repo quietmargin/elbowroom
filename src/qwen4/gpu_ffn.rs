@@ -8,6 +8,7 @@ use crate::quant::Format;
 use crate::qwen4::ffn::FfnOut;
 use crate::qwen4::gpu_hc::MixedQ;
 use crate::qwen4::model::{FfnWeights, Model};
+use crate::read_experts::{by_expert, ReadExperts, Round};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -110,23 +111,13 @@ pub struct FfnWide {
     down: DevBuf<f32>,
     moe_out: DevBuf<f32>,
     out: DevBuf<f32>,
-    /// per distinct expert of a layer: where it is, and its selections in `sels`, see `Gpu::mvw_q6_k`
-    addr: DevBuf<u64>,
-    span: DevBuf<i32>,
-    sels: DevBuf<i32>,
+    /// where the experts are, see `Gpu::mvw_q6_k` for its lists
+    experts: ReadExperts,
     /// the down product's lists: the experts with few selections as `addr` and `span`, the others as the work
     /// list of `Gpu::mvs_q6_k`
     few_addr: DevBuf<u64>,
     few_span: DevBuf<i32>,
     work: DevBuf<i32>,
-    /// per expert to fetch: its record in page-locked memory and where it goes in `scratch`
-    src_off: DevBuf<u64>,
-    dst: DevBuf<u64>,
-    scratch: DevBuf<u8>,
-    scratch_slots: usize,
-    /// the layer whose experts the scratch area holds, and the expert in each slot
-    kept_il: usize,
-    slot_exp: Vec<Option<usize>>,
 }
 
 impl FfnWide {
@@ -152,18 +143,10 @@ impl FfnWide {
             down: gpu.alloc(cap * top * n)?,
             moe_out: gpu.alloc(cap * n)?,
             out: gpu.alloc(cap * n)?,
-            addr: gpu.alloc(ne)?,
-            span: gpu.alloc(2 * ne)?,
-            sels: gpu.alloc(cap * top)?,
+            experts: ReadExperts::new(gpu, ne, cap * top, scratch_slots, slot_bytes)?,
             few_addr: gpu.alloc(ne)?,
             few_span: gpu.alloc(2 * ne)?,
             work: gpu.alloc((4 * (ne + cap * top / 256 + 1)).max(3 * (ne + cap * top / 32 + 1)))?,
-            src_off: gpu.alloc(ne)?,
-            dst: gpu.alloc(ne)?,
-            scratch: gpu.alloc(scratch_slots.max(1) * slot_bytes)?,
-            scratch_slots: scratch_slots.max(1),
-            kept_il: usize::MAX,
-            slot_exp: vec![None; scratch_slots.max(1)],
         })
     }
 
@@ -376,7 +359,7 @@ impl<'a> GpuFfn<'a> {
                 return Err(router_failure(gpu, self.il, &chosen, top, ne, &self.logits.slice(0, t * ne), Some(&x)));
             }
             let experts: Vec<u32> = chosen.iter().map(|&e| e as u32).collect();
-            let slots = bank.plan(gpu, self.il, &experts, t, self.w.all_experts(), gate_bytes, down_bytes)?;
+            let slots = bank.plan(gpu, self.il, &experts, t, self.w.all_experts())?;
             self.slots.write(&slots);
             // tokens of a step share many experts: each distinct one is read once
             let uniq = Gpu::uniq_slots(&slots)?;
@@ -452,9 +435,8 @@ impl<'a> GpuFfn<'a> {
         let hp = &m.hp;
         let (n, ff, top, ne) = (hp.n_embd, hp.n_ff, hp.n_expert_used, hp.n_expert);
         let (gate_bytes, down_bytes) = (self.gate_bytes, self.down_bytes);
-        let slot_bytes = 2 * gate_bytes + down_bytes;
         let sel = t * top;
-        if self.w.q8_experts() || self.planned > 0 || sel > w.sels.len() {
+        if self.w.q8_experts() || self.planned > 0 || sel > w.experts.sels.len() {
             return Err("a wide step: Q8_0 experts, an unsettled plan, or too many tokens".into());
         }
         let x = x.slice(0, t * n);
@@ -471,66 +453,12 @@ impl<'a> GpuFfn<'a> {
         let chosen = gpu.download(&ids)?;
 
         // per distinct expert its selections; the experts the bank holds first, then the ones to fetch
-        let mut by_exp: Vec<Vec<i32>> = vec![Vec::new(); ne];
-        for (s, &e) in chosen.iter().enumerate() {
-            let Some(of) = by_exp.get_mut(e as usize) else { return Err(router_failure(gpu, self.il, &chosen, top, ne, &w.logits.slice(0, t * ne), Some(&x))) };
-            of.push(s as i32);
-        }
-        // the scratch area keeps what it holds while the same layer runs again
-        if w.kept_il != self.il {
-            w.kept_il = self.il;
-            w.slot_exp.fill(None);
-        }
-        let mut in_scratch: Vec<Option<usize>> = vec![None; ne];
-        for (slot, e) in w.slot_exp.iter().enumerate() {
-            if let Some(e) = e {
-                in_scratch[*e] = Some(slot);
-            }
-        }
+        let Some(by_exp) = by_expert(&chosen, ne) else {
+            return Err(router_failure(gpu, self.il, &chosen, top, ne, &w.logits.slice(0, t * ne), Some(&x)));
+        };
         let mut bank = self.bank.borrow_mut();
-        let slot_addr = |slot: usize| w.scratch.addr() + (slot * slot_bytes) as u64;
-        let used: Vec<usize> = (0..ne).filter(|e| !by_exp[*e].is_empty()).collect();
-        // where each used expert is: in the bank, in the scratch area, or to be fetched
-        let (mut ready, mut misses): (Vec<(usize, u64)>, Vec<usize>) = (Vec::new(), Vec::new());
-        for &e in &used {
-            match (bank.addr_of(self.il, e), in_scratch[e]) {
-                (Some(at), _) => ready.push((e, at)),
-                (None, Some(slot)) => ready.push((e, slot_addr(slot))),
-                (None, None) => misses.push(e),
-            }
-        }
-        // round 0 fetches into the slots that hold nothing this call needs, the empty ones first; a later round
-        // may write over any slot, since what was there is done
-        let needed = |slot: usize, slot_exp: &[Option<usize>]| slot_exp[slot].is_some_and(|e| !by_exp[e].is_empty());
-        let mut free: Vec<usize> = (0..w.scratch_slots).filter(|s| w.slot_exp[*s].is_none()).collect();
-        free.extend((0..w.scratch_slots).filter(|s| w.slot_exp[*s].is_some() && !needed(*s, &w.slot_exp)));
-        let fetch0 = misses.len().min(free.len());
-        let (mut src_off, mut dst) = (Vec::with_capacity(misses.len()), Vec::with_capacity(misses.len()));
-        let mut order = ready;
-        for (i, &e) in misses.iter().enumerate() {
-            let slot = if i < fetch0 { free[i] } else { (i - fetch0) % w.scratch_slots };
-            w.slot_exp[slot] = Some(e);
-            src_off.push(bank.record_of(self.il, e)?);
-            dst.push(slot_addr(slot));
-            order.push((e, slot_addr(slot)));
-        }
-        let n_ready = order.len() - misses.len();
-        let (mut addr, mut span, mut sels) = (Vec::with_capacity(order.len()), Vec::with_capacity(2 * order.len()), Vec::with_capacity(sel));
-        for (e, at) in &order {
-            addr.push(*at);
-            span.extend([sels.len() as i32, by_exp[*e].len() as i32]);
-            sels.extend(&by_exp[*e]);
-        }
-        // round 0: the experts that are ready and the first fetches; then the fetches that are left
-        let mut rounds: Vec<(usize, usize, usize)> = Vec::new();
-        let (mut first, mut fetched) = (0, 0);
-        while first < order.len() {
-            let fetch = if first == 0 { fetch0 } else { (misses.len() - fetched).min(w.scratch_slots) };
-            let count = if first == 0 { n_ready + fetch } else { fetch };
-            rounds.push((first, count, fetch));
-            first += count;
-            fetched += fetch;
-        }
+        let found = w.experts.list(gpu, &bank, self.il, &by_exp)?;
+        let (rounds, addr, span) = (&found.rounds, &found.addr, &found.span);
         // the down product per round: experts with few selections stay with the wide kernel
         let tiles = self.tiles(gpu, n, ff);
         let mvs = !tiles && gpu.mvs_on() && ff == 512 && n % 512 == 0;
@@ -539,14 +467,14 @@ impl<'a> GpuFfn<'a> {
         // in tiles: one work list per round for all three products, as (first int, ints)
         let mut tile_plan: Vec<(usize, usize)> = Vec::new();
         if tiles {
-            for &(first, count, _) in &rounds {
+            for &Round { first, count, .. } in rounds {
                 let entries = Gpu::mvq_work((0..count).map(|place| span[2 * (first + place) + 1] as usize));
                 tile_plan.push((work.len(), entries.len()));
                 work.extend(entries);
             }
         }
         if mvs {
-            for &(first, count, _) in &rounds {
+            for &Round { first, count, .. } in rounds {
                 let (few_first, mut many) = (few_addr.len(), Vec::new());
                 for place in 0..count {
                     let chosen = span[2 * (first + place) + 1] as usize;
@@ -563,9 +491,6 @@ impl<'a> GpuFfn<'a> {
                 down_plan.push((few_first, few_addr.len() - few_first, runs.into_iter().map(|(at, len)| (base + at, len)).collect()));
             }
         }
-        gpu.put(&w.addr, &addr)?;
-        gpu.put(&w.span, &span)?;
-        gpu.put(&w.sels, &sels)?;
         if !few_addr.is_empty() {
             gpu.put(&w.few_addr, &few_addr)?;
             gpu.put(&w.few_span, &few_span)?;
@@ -573,47 +498,38 @@ impl<'a> GpuFfn<'a> {
         if !work.is_empty() {
             gpu.put(&w.work, &work)?;
         }
-        if !src_off.is_empty() {
-            gpu.put(&w.src_off, &src_off)?;
-            gpu.put(&w.dst, &dst)?;
-        }
 
         let (xq, xd) = (pre.qk.slice(0, t * n), pre.dk.slice(0, t * n / 256));
         let (gate, up, hidden) = (w.gate.slice(0, sel * ff), w.up.slice(0, sel * ff), w.hidden.slice(0, sel * ff));
         let (hq, hd, down) = (w.hq.slice(0, sel * ff), w.hd.slice(0, sel * ff / 256), w.down.slice(0, sel * n));
-        let mut fetched = 0;
-        for (r, &(first, count, fetch)) in rounds.iter().enumerate() {
-            if fetch > 0 {
-                bank.fetch_to(gpu, &w.src_off.slice(fetched, fetch), &w.dst.slice(fetched, fetch), fetch)?;
-            }
-            let (a, sp) = (w.addr.slice(first, count), w.span.slice(2 * first, 2 * count));
+        for (r, &Round { first, count, .. }) in rounds.iter().enumerate() {
+            w.experts.fetch(gpu, &mut bank, &found, r)?;
+            let (a, sp) = (w.experts.addr.slice(first, count), w.experts.span.slice(2 * first, 2 * count));
             if tiles {
                 let wk = w.work.slice(tile_plan[r].0, tile_plan[r].1);
                 let (fmt, fmt_down) = self.w.fmt;
                 let (k_in, k_down) = (&k.tiles(fmt)?.read_in, &k.tiles_down(fmt_down)?.0);
-                gpu.mvq_k(k_in, fmt, &a, &sp, &w.sels, sel, &wk, 0, &xq, &xd, n, ff, &gate)?;
-                gpu.mvq_k(k_in, fmt, &a, &sp, &w.sels, sel, &wk, gate_bytes, &xq, &xd, n, ff, &up)?;
+                gpu.mvq_k(k_in, fmt, &a, &sp, &w.experts.sels, sel, &wk, 0, &xq, &xd, n, ff, &gate)?;
+                gpu.mvq_k(k_in, fmt, &a, &sp, &w.experts.sels, sel, &wk, gate_bytes, &xq, &xd, n, ff, &up)?;
                 gpu.swiglu_q8_k(&k.swiglu_k, &gate, &up, &hidden, &hq, &hd)?;
-                gpu.mvq_k(k_down, fmt_down, &a, &sp, &w.sels, sel, &wk, 2 * gate_bytes, &hq, &hd, ff, n, &down)?;
-                fetched += fetch;
+                gpu.mvq_k(k_down, fmt_down, &a, &sp, &w.experts.sels, sel, &wk, 2 * gate_bytes, &hq, &hd, ff, n, &down)?;
                 continue;
             }
-            gpu.mvw_q6_k(&k.mvw_q6_in, &a, &sp, count, &w.sels, sel, 0, gate_bytes, &xq, &xd, n, ff, &gate, Some(&up), 1)?;
+            gpu.mvw_q6_k(&k.mvw_q6_in, &a, &sp, count, &w.experts.sels, sel, 0, gate_bytes, &xq, &xd, n, ff, &gate, Some(&up), 1)?;
             // over all selections: the ones of a later round are done again then
             gpu.swiglu_q8_k(&k.swiglu_k, &gate, &up, &hidden, &hq, &hd)?;
             if mvs {
                 let (few_first, few, runs) = &down_plan[r];
                 if *few > 0 {
                     let (fa, fs) = (w.few_addr.slice(*few_first, *few), w.few_span.slice(2 * few_first, 2 * few));
-                    gpu.mvw_q6_k(&k.mvw_q6_down, &fa, &fs, *few, &w.sels, sel, 2 * gate_bytes, down_bytes, &hq, &hd, ff, n, &down, None, 4)?;
+                    gpu.mvw_q6_k(&k.mvw_q6_down, &fa, &fs, *few, &w.experts.sels, sel, 2 * gate_bytes, down_bytes, &hq, &hd, ff, n, &down, None, 4)?;
                 }
                 for &(at, len) in runs {
-                    gpu.mvs_q6_k(&k.mvs_q6_down, &a, &sp, &w.sels, sel, &w.work.slice(4 * at, 4 * len), 2 * gate_bytes, &hq, &hd, n, &down)?;
+                    gpu.mvs_q6_k(&k.mvs_q6_down, &a, &sp, &w.experts.sels, sel, &w.work.slice(4 * at, 4 * len), 2 * gate_bytes, &hq, &hd, n, &down)?;
                 }
             } else {
-                gpu.mvw_q6_k(&k.mvw_q6_down, &a, &sp, count, &w.sels, sel, 2 * gate_bytes, down_bytes, &hq, &hd, ff, n, &down, None, 4)?;
+                gpu.mvw_q6_k(&k.mvw_q6_down, &a, &sp, count, &w.experts.sels, sel, 2 * gate_bytes, down_bytes, &hq, &hd, ff, n, &down, None, 4)?;
             }
-            fetched += fetch;
         }
         let out = w.out.slice(0, t * n);
         gpu.ffn_sum(&k.sum, &down, &weights, &w.shexp.slice(0, t * n), &w.shared_gate.slice(0, t), top, &w.moe_out.slice(0, t * n), &out)?;

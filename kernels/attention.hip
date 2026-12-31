@@ -658,8 +658,9 @@ extern "C" __global__ void elb_attn_mix_8(const float * __restrict__ p, const ui
 // with the 16 parts over 16 values. A sum goes front to back over the 16 groups of values; the two parts are
 // added last. A score does not depend on CG or on the place of its cell in a group.
 // q: the 8 queries. cells: the list of the token. s: the 8 rows of scores, n_cells each.
+// Inlined by force: with more than one caller the compiler makes it a call.
 template <int CG>
-__device__ inline void attn_scores_m(const float * __restrict__ q, const uint16_t * __restrict__ K, const int * __restrict__ cells, int n_cells,
+__device__ __attribute__((always_inline)) inline void attn_scores_m(const float * __restrict__ q, const uint16_t * __restrict__ K, const int * __restrict__ cells, int n_cells,
                                      int n_head_kv, int kv, int g0, float scale, float * __restrict__ s) {
     constexpr int d = 256;
     const int lane = threadIdx.x & 31, half = lane >> 4, col = lane & 15;

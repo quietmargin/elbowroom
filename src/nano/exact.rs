@@ -333,7 +333,7 @@ impl Layer<'_> {
                 part.gdp = io.is_some().then(GdpIo::default);
                 w.step(s, math, &x, part.gdp.as_mut())
             }
-            Mixer::Attn(w) => w.step(s, math, &x, &mut seen),
+            Mixer::Attn(w) => w.step(s, math, &x, &mut seen, io.is_some()),
         };
         if io.is_some() {
             part.out = round_f32(&mut out);
@@ -349,12 +349,7 @@ impl Layer<'_> {
                 part.x = round_f32(&mut x);
                 part.routed = routed.as_mut().map(|r| round_f32(r));
             }
-            let hidden: Vec<f64> = math.mv_q8(&f.up, &x).into_iter().map(activation).collect();
-            let mut out = math.mv_q8(&f.down, &hidden);
-            if let (Some(e), Some(routed)) = (&f.experts, routed) {
-                let more = e.run(s, math, &routed, f.up.n_out, &mut seen);
-                out.iter_mut().zip(more).for_each(|(o, m)| *o += m);
-            }
+            let mut out = f.run(s, math, &x, routed.as_deref(), &mut seen);
             if io.is_some() {
                 part.out = round_f32(&mut out);
             }
@@ -368,19 +363,62 @@ impl Layer<'_> {
     }
 }
 
+/// What a feed-forward part with experts had in hand for one token.
+pub struct FfnIo {
+    /// the experts chosen, the most probable first, and their weights
+    pub experts: Vec<u32>,
+    pub weights: Vec<f32>,
+    pub out: Vec<f32>,
+}
+
+impl Nano<'_> {
+    /// The feed-forward part of layer `il` alone for one token, from its input and that of the routed experts.
+    pub fn ffn(&self, il: usize, rounding: Rounding, x: &[f32], routed: Option<&[f32]>) -> Result<FfnIo, String> {
+        let math = Math { rounding, spread: false };
+        let f = self.layer(il)?.ffn.ok_or_else(|| format!("layer {il} has no feed-forward part"))?;
+        let wide = |v: &[f32]| v.iter().map(|v| *v as f64).collect::<Vec<f64>>();
+        let routed = routed.map(wide);
+        let mut seen = Seen::default();
+        let out = to_f32(&f.run(&self.s, math, &wide(x), routed.as_deref(), &mut seen));
+        let weights = match (&f.experts, &routed) {
+            (Some(e), Some(r)) => to_f32(&e.choose(&self.s, math, r).1),
+            _ => Vec::new(),
+        };
+        Ok(FfnIo { experts: seen.experts, weights, out })
+    }
+}
+
+impl Ffn<'_> {
+    fn run(&self, s: &Sizes, math: Math, x: &[f64], routed: Option<&[f64]>, seen: &mut Seen) -> Vec<f64> {
+        let hidden: Vec<f64> = math.mv_q8(&self.up, x).into_iter().map(activation).collect();
+        let mut out = math.mv_q8(&self.down, &hidden);
+        if let (Some(e), Some(routed)) = (&self.experts, routed) {
+            let more = e.run(s, math, routed, self.up.n_out, seen);
+            out.iter_mut().zip(more).for_each(|(o, m)| *o += m);
+        }
+        out
+    }
+}
+
 impl Experts<'_> {
-    fn run(&self, s: &Sizes, math: Math, x: &[f64], ff: usize, seen: &mut Seen) -> Vec<f64> {
+    /// The experts for `x`, and the weight of each.
+    fn choose(&self, s: &Sizes, math: Math, x: &[f64]) -> (Vec<usize>, Vec<f64>) {
         let scores: Vec<f64> = math.mv_f(&self.router, x, false).into_iter().map(sigmoid).collect();
         let with_bias: Vec<f64> = scores.iter().zip(&self.bias).map(|(p, b)| p + *b as f64).collect();
         let chosen = best(&with_bias, s.n_expert_used);
         let sum: f64 = chosen.iter().map(|e| scores[*e]).sum();
+        let weights = chosen.iter().map(|e| scores[*e] / sum * s.expert_scale).collect();
+        (chosen, weights)
+    }
+
+    fn run(&self, s: &Sizes, math: Math, x: &[f64], ff: usize, seen: &mut Seen) -> Vec<f64> {
+        let (chosen, weights) = self.choose(s, math, x);
         let small = math.mv_q8(&self.latent_down, x);
         let mut out = vec![0f64; s.latent];
-        for &e in &chosen {
+        for (&e, weight) in chosen.iter().zip(&weights) {
             let up = Matrix::of_stack(self.up, Format::Mxfp4, e, s.latent, ff);
             let down = Matrix::of_stack(self.down, Format::Mxfp4, e, ff, s.latent);
             let hidden: Vec<f64> = math.mv_mx(&up, &small).into_iter().map(activation).collect();
-            let weight = scores[e] / sum * s.expert_scale;
             out.iter_mut().zip(math.mv_mx(&down, &hidden)).for_each(|(o, v)| *o += v * weight);
         }
         rms_norm(&mut out, &self.latent_norm, s.rms_eps);
@@ -452,30 +490,47 @@ impl Gdp<'_> {
     }
 }
 
+/// What attention had in hand for one token.
+#[derive(Default, Clone)]
+pub struct AttnIo {
+    /// the rows it left for later tokens: key, value, the indexer's key
+    pub rows: [Vec<f32>; 3],
+    /// the tokens it read, ascending
+    pub cells: Vec<u32>,
+    /// the input of the last product; the pass goes on from it as it is here
+    pub inner: Vec<f32>,
+    pub out: Vec<f32>,
+}
+
 impl Attn<'_> {
-    fn step(&mut self, s: &Sizes, math: Math, x: &[f64], seen: &mut Seen) -> Vec<f64> {
-        let (d, di) = (s.head_dim, s.idx_dim);
+    /// Leaves a token's rows for itself and those after it.
+    fn keep(&mut self, s: &Sizes, math: Math, x: &[f64]) {
         let kept = |v: Vec<f64>| v.into_iter().map(|x| math.kept(x));
         self.keys.extend(kept(math.mv_q8(&self.k, x)));
         self.values.extend(kept(math.mv_q8(&self.v, x)));
         let mut key = math.mv_q8(&self.idx_k, x);
         layer_norm(&mut key, &self.idx_k_norm, s.ln_eps);
         self.idx_keys.extend(kept(key));
+    }
 
-        let n = self.keys.len() / d;
-        let cells: Vec<usize> = if n <= s.idx_top_k {
-            (0..n).collect()
-        } else {
-            let weights = math.mv_f(&self.idx_weight, x, false);
-            let mut normed = x.to_vec();
-            layer_norm(&mut normed, &self.idx_q_norm, s.ln_eps);
-            let q = math.mv_q8(&self.idx_q, &normed);
-            // the common factor 1 / sqrt(di * heads) does not change the choice
-            let score = |key: &[f64]| q.chunks_exact(di).zip(&weights).map(|(q, w)| dot(q, key).max(0.0) * w).sum::<f64>();
-            best(&self.idx_keys.chunks_exact(di).map(score).collect::<Vec<_>>(), s.idx_top_k)
-        };
-        seen.cells = cells.len();
+    /// The tokens that the newest one reads, best first where the indexer chooses.
+    fn cells(&self, s: &Sizes, math: Math, x: &[f64], top_k: usize) -> Vec<usize> {
+        let (n, di) = (self.keys.len() / s.head_dim, s.idx_dim);
+        if n <= top_k {
+            return (0..n).collect();
+        }
+        let weights = math.mv_f(&self.idx_weight, x, false);
+        let mut normed = x.to_vec();
+        layer_norm(&mut normed, &self.idx_q_norm, s.ln_eps);
+        let q = math.mv_q8(&self.idx_q, &normed);
+        // the common factor 1 / sqrt(di * heads) does not change the choice
+        let score = |key: &[f64]| q.chunks_exact(di).zip(&weights).map(|(q, w)| dot(q, key).max(0.0) * w).sum::<f64>();
+        best(&self.idx_keys.chunks_exact(di).map(score).collect::<Vec<_>>(), top_k)
+    }
 
+    /// The input of the last product.
+    fn read(&self, s: &Sizes, math: Math, x: &[f64], cells: &[usize]) -> Vec<f64> {
+        let d = s.head_dim;
         let q = math.mv_q8(&self.q, x);
         let mut read = vec![0f64; s.n_head * d];
         for (q, acc) in q.chunks_exact(d).zip(read.chunks_exact_mut(d)) {
@@ -489,7 +544,46 @@ impl Attn<'_> {
             }
             acc.iter_mut().for_each(|a| *a /= sum);
         }
-        math.mv_q8(&self.out, &read)
+        read
+    }
+
+    /// `handed`: the last product takes its input as f32, as `attention` hands it out.
+    fn step(&mut self, s: &Sizes, math: Math, x: &[f64], seen: &mut Seen, handed: bool) -> Vec<f64> {
+        self.keep(s, math, x);
+        let cells = self.cells(s, math, x, s.idx_top_k);
+        seen.cells = cells.len();
+        let mut inner = self.read(s, math, x, &cells);
+        if handed {
+            round_f32(&mut inner);
+        }
+        math.mv_q8(&self.out, &inner)
+    }
+}
+
+impl Nano<'_> {
+    /// Attention layer `il` alone on the inputs `xs`, one token each from the start of a sequence, reading at most `top_k`
+    /// of them. Those before `first` only leave their rows.
+    pub fn attention(&self, il: usize, rounding: Rounding, xs: &[&[f32]], top_k: usize, first: usize) -> Result<Vec<AttnIo>, String> {
+        let s = &self.s;
+        let math = Math { rounding, spread: false };
+        let Mixer::Attn(mut w) = self.layer(il)?.mixer else { return Err(format!("layer {il} is not attention")) };
+        let mut all = Vec::with_capacity(xs.len());
+        for (t, x) in xs.iter().enumerate() {
+            let x: Vec<f64> = x.iter().map(|v| *v as f64).collect();
+            w.keep(s, math, &x);
+            let rows = [(&w.keys, s.head_dim), (&w.values, s.head_dim), (&w.idx_keys, s.idx_dim)].map(|(v, n)| to_f32(&v[v.len() - n..]));
+            let mut io = AttnIo { rows, ..AttnIo::default() };
+            if t >= first {
+                let mut cells = w.cells(s, math, &x, top_k);
+                cells.sort_unstable();
+                let mut inner = w.read(s, math, &x, &cells);
+                io.inner = round_f32(&mut inner);
+                io.out = to_f32(&math.mv_q8(&w.out, &inner));
+                io.cells = cells.iter().map(|c| *c as u32).collect();
+            }
+            all.push(io);
+        }
+        Ok(all)
     }
 }
 

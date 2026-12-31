@@ -16,3 +16,5 @@
 #include "vision.hip"
 #include "nano_streams.hip"
 #include "nano_gdp.hip"
+#include "nano_attention.hip"
+#include "nano_experts.hip"

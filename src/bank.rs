@@ -10,8 +10,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// All experts of a layer, expert after expert: the matrices gate, up and down.
+/// All experts of a layer, expert after expert: the matrices that make one, in the order they have in a slot. One that the
+/// model does not have is empty.
 pub type Experts<'a> = [&'a [u8]; 3];
+
+/// Expert `e` of `n`: its part of each matrix.
+fn expert<'a>(all: Experts<'a>, e: usize, n: usize) -> [&'a [u8]; 3] {
+    all.map(|m| &m[e * (m.len() / n)..(e + 1) * (m.len() / n)])
+}
 
 const N_CLASS: usize = 8;
 const HALF_LIFE: f32 = 128.0;
@@ -368,9 +374,7 @@ impl ExpertBank {
     fn pin_all(&mut self, layers: &[Experts], done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
         let Some((mem, filled, ..)) = &mut self.host else { return Err("no page-locked memory".into()) };
         let (slot_bytes, ne) = (self.slot_bytes, self.n_expert);
-        let gate_bytes = layers.first().map_or(0, |w| w[0].len() / ne);
-        let down_bytes = slot_bytes.saturating_sub(2 * gate_bytes);
-        let same = |w: &Experts| w.map(|p| p.len()) == [gate_bytes, gate_bytes, down_bytes].map(|b| b * ne);
+        let same = |w: &Experts| w.iter().all(|m| m.len().is_multiple_of(ne)) && w.iter().map(|m| m.len()).sum::<usize>() == ne * slot_bytes;
         if layers.len() * ne != filled.len() || filled.len() * slot_bytes != mem.len() || !layers.iter().all(same) {
             return Err("the layers do not match the page-locked memory".into());
         }
@@ -386,14 +390,13 @@ impl ExpertBank {
             for share in shares {
                 sc.spawn(move || {
                     for (key, record) in share {
-                        let ([w_gate, w_up, w_down], e) = (layers[key / ne], key % ne);
-                        let (gate, rest) = record.split_at_mut(gate_bytes);
-                        let (up, down) = rest.split_at_mut(gate_bytes);
-                        gate.copy_from_slice(&w_gate[e * gate_bytes..(e + 1) * gate_bytes]);
-                        up.copy_from_slice(&w_up[e * gate_bytes..(e + 1) * gate_bytes]);
-                        down.copy_from_slice(&w_down[e * down_bytes..(e + 1) * down_bytes]);
+                        let mut at = 0;
+                        for part in expert(layers[key / ne], key % ne, ne) {
+                            record[at..at + part.len()].copy_from_slice(part);
+                            at += part.len();
+                        }
                         if left[key / ne].fetch_sub(1, Ordering::AcqRel) == 1 {
-                            layers[key / ne].into_iter().for_each(done);
+                            layers[key / ne].into_iter().filter(|m| !m.is_empty()).for_each(done);
                         }
                     }
                 });
@@ -575,20 +578,11 @@ impl ExpertBank {
     }
 
     /// The slots of the experts layer `il` chose for `t` tokens, copying the missing ones into the bank.
-    pub fn plan(
-        &mut self,
-        gpu: &Gpu,
-        il: usize,
-        experts: &[u32],
-        t: usize,
-        [gate, up, down]: Experts,
-        gate_bytes: usize,
-        down_bytes: usize,
-    ) -> Result<Vec<i32>, String> {
+    pub fn plan(&mut self, gpu: &Gpu, il: usize, experts: &[u32], t: usize, all: Experts) -> Result<Vec<i32>, String> {
         if let Some(e) = experts.iter().find(|&&e| e as usize >= self.n_expert) {
             return Err(format!("the router chose expert {e}"));
         }
-        if 2 * gate_bytes + down_bytes != self.slot_bytes {
+        if all.iter().map(|m| m.len()).sum::<usize>() != self.n_expert * self.slot_bytes {
             return Err("the expert does not fit the bank's slots".into());
         }
         let key0 = self.key0(il)?;
@@ -635,7 +629,7 @@ impl ExpertBank {
             self.touch(slot, key);
             self.uploads += 1;
             let (e, addr) = (e as usize, self.addr(slot));
-            let parts = [&gate[e * gate_bytes..(e + 1) * gate_bytes], &up[e * gate_bytes..(e + 1) * gate_bytes], &down[e * down_bytes..(e + 1) * down_bytes]];
+            let parts = expert(all, e, self.n_expert);
             match &mut self.host {
                 Some((mem, filled, ..)) if key < filled.len() => {
                     if !filled[key] {

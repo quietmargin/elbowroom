@@ -66,6 +66,7 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/memory.rs` | card memory shared out between the attention caches and the bank |
 | `src/draft_list.rs` | which tokens a draft may pick from |
 | `src/bank.rs` | the expert bank, one per size of expert |
+| `src/read_experts.rs` | where a read of many tokens finds its experts: in the bank, or copied to a scratch area in rounds |
 | `src/give_back.rs` | the rule for giving card memory to other programs: the room on the card in, a size out |
 | `src/quant.rs` | the formats of the weights, unpacked on the host |
 | `src/math64.rs` | 64-bit arithmetic for the exact passes |
@@ -73,6 +74,6 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/qwen4/gpu_*.rs` | its layers on the card |
 | `src/qwen4/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels; `host.rs` is the pass over them |
 | `src/qwen4/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
-| `src/nano/` | Mistral 5 Nano, which does not run yet: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, its residual streams and its recurrent layers on the card in `gpu_streams.rs` and `gpu_gdp.rs` |
+| `src/nano/` | Mistral 5 Nano, not in the server yet: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, the layers on the card in `gpu_*.rs`, the pass over them in `forward.rs` |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
 | `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

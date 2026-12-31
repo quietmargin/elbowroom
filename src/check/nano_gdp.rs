@@ -40,7 +40,7 @@ impl Seen<'_> {
 }
 
 /// Whether `quantize_q8_0` rounds every value as f64 does.
-fn rounds_alike(x: &[f32]) -> bool {
+pub(super) fn rounds_alike(x: &[f32]) -> bool {
     let q = quantize_q8_0(x);
     x.as_chunks::<32>().0.iter().zip(q.q.as_chunks::<32>().0).all(|(x, q)| {
         let amax = x.iter().fold(0f64, |m, v| m.max((*v as f64).abs()));
