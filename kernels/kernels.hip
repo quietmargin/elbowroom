@@ -14,3 +14,4 @@
 #include "attention.hip"
 #include "engram.hip"
 #include "vision.hip"
+#include "nano_streams.hip"

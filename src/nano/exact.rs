@@ -4,7 +4,7 @@
 //! product and the kept keys and values as llama.cpp's processor code does.
 
 use crate::gguf::Gguf;
-use crate::math64::{dot, layer_norm, par_map, rms_norm, sigmoid, stream_norm, Math, Rounding};
+use crate::math64::{dot, layer_norm, par_map, rms_norm, round_f32, sigmoid, stream_norm, Math, Rounding};
 use crate::nano::model::{Nano, Read, Sizes, Write, UPDATES};
 use crate::quant::{Format, Matrix};
 
@@ -82,6 +82,17 @@ struct Layer<'a> {
     write: Write,
     mixer: Mixer<'a>,
     ffn: Option<Ffn<'a>>,
+}
+
+/// What went into one part of a layer (the mixer, or the feed-forward part) and what came out.
+#[derive(Default, Clone)]
+pub struct PartIo {
+    pub x: Vec<f32>,
+    /// the input of the routed experts, where the part has them; taken before the mixer
+    pub routed: Option<Vec<f32>>,
+    pub out: Vec<f32>,
+    /// the streams with `out` written to them
+    pub sum: Vec<f32>,
 }
 
 /// What one token left at one layer, for comparisons.
@@ -185,17 +196,16 @@ impl<'a> Nano<'a> {
         Ok(Layer { read: self.read(&name("hc_attn_read"), &name("attn_norm"))?, write: self.write(&name("hc_attn"))?, mixer, ffn })
     }
 
-    /// The streams after each of the first `n_layers` layers for tokens from the start of a sequence, [layer][token], and
-    /// what was chosen there.
-    pub fn trace(&self, rounding: Rounding, tokens: &[u32], n_layers: usize) -> Result<Vec<Vec<(Vec<f64>, Seen)>>, String> {
+    /// Runs the first `n_layers` layers for tokens from the start of a sequence; `step` takes a layer and one token's
+    /// streams on, and what it returns comes back as [layer][token].
+    fn run_layers<T: Send>(&self, tokens: &[u32], n_layers: usize, step: impl Fn(&mut Layer, &mut [f64]) -> T + Sync) -> Result<Vec<Vec<T>>, String> {
         let s = &self.s;
-        // with few layers their threads leave cores idle
-        let math = Math { rounding, spread: n_layers < 8 };
         let table = self.q8("token_embd.weight", s.n_embd, s.n_vocab)?;
         if tokens.iter().any(|t| *t as usize >= s.n_vocab) {
             return Err("a token id beyond the vocabulary".into());
         }
         let mut layers = (0..s.n_layer.min(n_layers)).map(|il| self.layer(il)).collect::<Result<Vec<_>, _>>()?;
+        let step = &step;
         Ok(std::thread::scope(|scope| {
             // a thread per layer, each handing its streams to the next
             let (first, mut from) = std::sync::mpsc::sync_channel::<Vec<f64>>(2);
@@ -214,8 +224,7 @@ impl<'a> Nano<'a> {
                 running.push(scope.spawn(move || {
                     let mut kept = Vec::new();
                     for mut streams in input {
-                        let seen = layer.step(s, math, &mut streams);
-                        kept.push((streams.clone(), seen));
+                        kept.push(step(layer, &mut streams));
                         let _ = send.send(streams);
                     }
                     kept
@@ -225,6 +234,38 @@ impl<'a> Nano<'a> {
             from.into_iter().for_each(drop);
             running.into_iter().map(|r| r.join().expect("a layer of the exact pass")).collect()
         }))
+    }
+
+    /// The streams after each of the first `n_layers` layers for tokens from the start of a sequence, [layer][token], and
+    /// what was chosen there.
+    pub fn trace(&self, rounding: Rounding, tokens: &[u32], n_layers: usize) -> Result<Vec<Vec<(Vec<f64>, Seen)>>, String> {
+        // with few layers their threads leave cores idle
+        let math = Math { rounding, spread: n_layers < 8 };
+        self.run_layers(tokens, n_layers, |layer, streams| {
+            let seen = layer.step(&self.s, math, streams, None);
+            (streams.to_vec(), seen)
+        })
+    }
+
+    /// Every part of every layer for tokens from the start of a sequence, [part][token], the parts in the order they run.
+    pub fn parts(&self, rounding: Rounding, tokens: &[u32]) -> Result<Vec<Vec<PartIo>>, String> {
+        let math = Math { rounding, spread: false };
+        let layers = self.run_layers(tokens, self.s.n_layer, |layer, streams| {
+            let mut io = Vec::new();
+            layer.step(&self.s, math, streams, Some(&mut io));
+            io
+        })?;
+        // [layer][token][part] to [part][token]
+        let mut out = Vec::new();
+        for layer in layers {
+            let mut parts: Vec<Vec<PartIo>> = Vec::new();
+            for token in layer {
+                parts.resize_with(token.len(), Vec::new);
+                parts.iter_mut().zip(token).for_each(|(p, io)| p.push(io));
+            }
+            out.extend(parts);
+        }
+        Ok(out)
     }
 
     /// The normed input of the output matrix and the logits, from the streams after the last layer.
@@ -241,7 +282,7 @@ impl<'a> Nano<'a> {
 }
 
 impl Read {
-    fn of(&self, s: &Sizes, streams: &[f64]) -> Vec<f64> {
+    pub fn of(&self, s: &Sizes, streams: &[f64]) -> Vec<f64> {
         let mut sum = vec![0f64; s.n_embd];
         for (stream, w) in streams.chunks_exact(s.n_embd).zip(&self.weights) {
             sum.iter_mut().zip(stream).for_each(|(a, v)| *a += v * *w as f64);
@@ -260,25 +301,49 @@ impl Write {
 }
 
 impl Layer<'_> {
-    fn step(&mut self, s: &Sizes, math: Math, streams: &mut [f64]) -> Seen {
+    /// `io`: gets the values between the parts, and the pass goes on from those as f32, so that the card can be given
+    /// exactly the same.
+    fn step(&mut self, s: &Sizes, math: Math, streams: &mut [f64], mut io: Option<&mut Vec<PartIo>>) -> Seen {
         let mut seen = Seen::default();
         // the experts' input is taken before the mixer writes
-        let routed = self.ffn.as_ref().and_then(|f| f.experts.as_ref()).map(|e| e.read.of(s, streams));
-        let x = self.read.of(s, streams);
-        let out = match &mut self.mixer {
+        let mut routed = self.ffn.as_ref().and_then(|f| f.experts.as_ref()).map(|e| e.read.of(s, streams));
+        let mut x = self.read.of(s, streams);
+        let mut part = PartIo::default();
+        if io.is_some() {
+            part.x = round_f32(&mut x);
+        }
+        let mut out = match &mut self.mixer {
             Mixer::Gdp(w) => w.step(s, math, &x),
             Mixer::Attn(w) => w.step(s, math, &x, &mut seen),
         };
+        if io.is_some() {
+            part.out = round_f32(&mut out);
+        }
         self.write.to(s, streams, &out);
+        if let Some(io) = &mut io {
+            part.sum = round_f32(streams);
+            io.push(std::mem::take(&mut part));
+        }
         if let Some(f) = &self.ffn {
-            let x = f.read.of(s, streams);
+            let mut x = f.read.of(s, streams);
+            if io.is_some() {
+                part.x = round_f32(&mut x);
+                part.routed = routed.as_mut().map(|r| round_f32(r));
+            }
             let hidden: Vec<f64> = math.mv_q8(&f.up, &x).into_iter().map(activation).collect();
             let mut out = math.mv_q8(&f.down, &hidden);
             if let (Some(e), Some(routed)) = (&f.experts, routed) {
                 let more = e.run(s, math, &routed, f.up.n_out, &mut seen);
                 out.iter_mut().zip(more).for_each(|(o, m)| *o += m);
             }
+            if io.is_some() {
+                part.out = round_f32(&mut out);
+            }
             f.write.to(s, streams, &out);
+            if let Some(io) = &mut io {
+                part.sum = round_f32(streams);
+                io.push(part);
+            }
         }
         seen
     }

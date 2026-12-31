@@ -15,7 +15,7 @@ use crate::qwen4::model::Model;
 use std::path::Path;
 
 /// The relative RMS distance of `got` from `want`.
-fn rel(got: &[f32], want: &[f32]) -> f64 {
+pub(super) fn rel(got: &[f32], want: &[f32]) -> f64 {
     assert_eq!(got.len(), want.len());
     let err: f64 = got.iter().zip(want).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
     let norm: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum();
@@ -44,7 +44,7 @@ struct Piece {
 }
 
 /// The value that a part `p` of the sorted `v` stays below.
-fn quantile(v: &[f64], p: f64) -> f64 {
+pub(super) fn quantile(v: &[f64], p: f64) -> f64 {
     if v.is_empty() || v.iter().any(|x| x.is_nan()) {
         return f64::NAN;
     }

@@ -156,6 +156,8 @@ const USAGE: &str = "usage:
   elbowroom nano-exact <model.gguf> <token ids file> <out> [--llama-rounding] [--layers=N] [--top-k=N]
                                           Mistral 5 Nano in 64-bit arithmetic; writes <out>.layers, .head, .logits
                                           and .choices
+  elbowroom nano-parts <model.gguf> <token ids>    the parts of Mistral 5 Nano that run on the card, each alone against that pass
+  elbowroom bench-nano-streams <model.gguf>        times its residual streams and its token table
   elbowroom write-base <model.gguf> <token ids file> <out file> --ctx=N [--gpu]
                                           the same kind of file from the engine itself
   elbowroom selftest                            run one kernel on the GPU and check its output";
@@ -389,6 +391,8 @@ fn main() -> ExitCode {
             let rounding = if flag("--llama-rounding") { math64::Rounding::Llama } else { math64::Rounding::None };
             gate::write_exact(model, like, out, rounding, value("--at-once").unwrap_or(2), value("--chunks"))
         }
+        ["nano-parts", model, ids] => check::check_nano_parts(model, ids),
+        ["bench-nano-streams", model] => check::bench_nano_streams(model),
         ["nano-exact", model, ids, out] => nano::exact::run(
             model,
             ids,

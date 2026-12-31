@@ -162,6 +162,18 @@ All of them fail. The limit is 5e-6 for the median over all layers; unbroken bui
   `check-parts` sees every one of them. The gate is for the sum of all errors, not for finding one.
 - **Few tokens mislead.** 20 tokens of text around an image gave a mean ratio of 1.33 over the layers, 68 and 92 around the same image 1.01.
 
+`nano-parts` does the same for what runs of Mistral 5 Nano so far, its residual streams: 73 places, each given the exact input, on 60 tokens. Unbroken: at most 5.8e-8 for the streams, 2.3e-7 for the inputs read from them; the limit is 5e-7 for every single token, since these are plain f32 sums. The check puts these faults in on every run and fails if one does not show:
+
+| fault | places that show it | largest distance |
+|---|--:|--:|
+| two streams' weights swapped | 70 of 73 | 2.0 |
+| the experts' weights swapped | 28 of 28 | 1.6 |
+| what a stream keeps and its share swapped | 72 of 72 | 15 |
+| 1e-6 for 1e-5 in the norm | 62 of 73 | 0.93 |
+| one stream's share 0.1% off | 62 of 72 | 1.7e-3 |
+| one stream's weight 0.1% off | 57 of 73 | 1.1e-3 |
+| the experts' input taken after the mixer | 28 of 28 | 1.4 |
+
 ## Where the rounding costs accuracy
 
 The pass in 64-bit arithmetic with llama.cpp's rounding, and the same with one kind of it left out. Q4, the 24,564 positions of the gate, KL from the exact result. The standard error between two rows is about 0.001.
@@ -182,6 +194,21 @@ The pass in 64-bit arithmetic with llama.cpp's rounding, and the same with one k
 - **The mixes were the largest source, and cheap to mend.** Their inputs are 16-bit now, taken as two bytes that meet the same weights in two integer products. KL from the exact result, before and after: Q6 0.0442 and 0.0382, Q5 0.0441 and 0.0373, Q4 0.0453 and 0.0386; llama.cpp has 0.0431, 0.0422 and 0.0430.
 - **What it costs:** nothing that shows in replies, where the product waits for the weights and not for the arithmetic. A read of 51,516 tokens took 20.8 s in place of 20.3, and takes 20.4 s since the first product of a mix shares out each row too: it has 17 groups of rows, and with one wave for each most of the card stood idle. The bits are the same.
 - **Other parts in 16 bits** would gain less each, and most of them have far larger matrices. Not tried.
+
+## Mistral 5 Nano, so far
+
+Only its residual streams run on the card. Writing a part's output to the three streams and reading the next part's input from them is one kernel, `elb_ns_pass`, launched 73 times a step.
+
+| tokens at once | microseconds a launch | a step |
+|--:|--:|--:|
+| 1 | 6.3 | 0.46 ms |
+| 4 | 6.3 | 0.46 ms |
+| 64 | 13.3 | 0.96 ms |
+| 256 | 33.6 | 2.4 ms |
+
+- **Two launches with the work over more blocks did not help:** 6.5 for one token, 6.9 for 4, 19 for 64, 38 for 256.
+- **Some runs take 11 microseconds a launch for one token from start to end,** with either form and the same build. Why is not known.
+- **The token table can stay in RAM.** Sending each token's row instead gives the same bits and frees 0.8 GiB, room for 256 of the model's 14,336 experts. It costs 19 microseconds for one token, 25 for 4 and about 0.45 ms for 256, so about 30 ms for a read of 16,384 (calculated). Measured with the table's pages already in memory. What the experts bring shows only once whole steps run.
 
 ## Traps in measuring
 

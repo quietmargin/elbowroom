@@ -217,6 +217,16 @@ impl Math {
     }
 }
 
+pub fn to_f32(v: &[f64]) -> Vec<f32> {
+    v.iter().map(|x| *x as f32).collect()
+}
+
+/// `v` as f32, and `v` itself rounded to that.
+pub fn round_f32(v: &mut [f64]) -> Vec<f32> {
+    v.iter_mut().for_each(|x| *x = *x as f32 as f64);
+    to_f32(v)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

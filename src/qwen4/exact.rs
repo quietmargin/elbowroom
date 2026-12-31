@@ -4,7 +4,7 @@
 //! `Rounding::Llama` rounds those as llama.cpp does and sums in f64.
 //! The same steps as attn.rs, engram.rs, ffn.rs, gdn.rs, hc.rs and `HostForward`.
 
-use crate::math64::{dot, par_map, rms_norm, rope, sigmoid, stream_norm, Math, Rounding};
+use crate::math64::{dot, par_map, rms_norm, rope, round_f32, sigmoid, stream_norm, to_f32, Math, Rounding};
 use crate::quant::Matrix;
 use crate::qwen4::engram;
 use crate::qwen4::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Hparams, Model};
@@ -46,16 +46,6 @@ pub struct LongRead {
     pub cells: Vec<u32>,
     pub inner: Vec<f32>,
     pub out: Vec<f32>,
-}
-
-fn to_f32(v: &[f64]) -> Vec<f32> {
-    v.iter().map(|x| *x as f32).collect()
-}
-
-/// `v` as f32, and `v` itself rounded to that.
-fn round_f32(v: &mut [f64]) -> Vec<f32> {
-    v.iter_mut().for_each(|x| *x = *x as f32 as f64);
-    to_f32(v)
 }
 
 struct AttnState {
