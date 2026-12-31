@@ -4,6 +4,7 @@
 mod image;
 mod layers;
 mod nano;
+mod nano_gdp;
 mod parts;
 mod passes;
 mod session;
@@ -11,6 +12,7 @@ mod session;
 pub use image::{check_image, check_image_attn, check_image_engram, check_vision, check_vision_gpu, encode_image};
 pub use layers::{check_attn, check_engram, check_ffn, check_gdn, check_hc, check_pick};
 pub use nano::{bench_nano_streams, check_nano_parts};
+pub use nano_gdp::bench_nano_gdp;
 pub use parts::check_parts;
 pub use passes::{check_exact, check_forward};
 pub use session::{check_ondemand, check_repeat};

@@ -1,7 +1,8 @@
 //! The parts of Mistral 5 Nano that run on the card, each alone against the pass in 64-bit arithmetic: the card gets
-//! exactly the input the exact pass had. So far the residual streams.
+//! exactly the input the exact pass had. So far the residual streams, here, and the recurrent layers, in `nano_gdp.rs`.
 
 use super::argmax;
+use super::nano_gdp::check_gdp;
 use super::parts::{quantile, rel};
 use crate::gguf::Gguf;
 use crate::hip::{DevBuf, Gpu, PartIn, NS_STREAMS, NS_WEIGHTS, NS_WIDTH, T_MAX, WIDE_MAX};
@@ -132,7 +133,7 @@ pub fn check_nano_parts(model: &str, ids: &str) -> Result<(), String> {
         return Err(format!("{ids}: 8 to {WIDE_MAX} token ids of the model are needed"));
     }
     let start = Instant::now();
-    let io = m.parts(Rounding::None, &tokens)?;
+    let io = m.parts(Rounding::Engine, &tokens)?;
     let ends: Vec<Vec<f64>> = io[io.len() - 1].iter().map(|t| t.sum.iter().map(|v| *v as f64).collect()).collect();
     let head = m.head(Rounding::Llama, &ends.iter().map(Vec::as_slice).collect::<Vec<_>>())?;
     println!("{} tokens through the exact pass: {:.0} s", tokens.len(), start.elapsed().as_secs_f64());
@@ -293,6 +294,8 @@ pub fn check_nano_parts(model: &str, ids: &str) -> Result<(), String> {
         p += if m.s.ff[il].max(m.s.ff_exp[il]) > 0 { 2 } else { 1 };
     }
     report("experts' input after the mixer", late.iter().filter(|v| **v > MAX_STREAMS).count(), n, late.iter().fold(0f64, |a, b| a.max(*b)));
+    check_gdp(&gpu, &m, &io, &mut failed)?;
+    println!("{:.0} s", start.elapsed().as_secs_f64());
 
     if !failed.is_empty() {
         return Err(format!("nano-parts FAILED\n  {}", failed.join("\n  ")));

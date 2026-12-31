@@ -25,6 +25,7 @@ mod ffi;
 mod gdn;
 mod hc;
 mod memory;
+mod nano_gdp;
 mod nano_streams;
 mod products;
 mod vision;
@@ -33,6 +34,7 @@ pub use bench::{bench_free, bench_launch, bench_merge, bench_mv, bench_overlap, 
 pub use expert_products::{mvw_q6_name, MVS_MIN};
 pub use hc::LayerOut;
 pub use memory::{allocated, free_waits, pci_address, take_peak, DevBuf, Pinned, Ring, Shared, RING};
+pub use nano_gdp::*;
 pub use nano_streams::{PartIn, NS_STREAMS, NS_WEIGHTS, NS_WIDTH};
 pub use products::{regroup, regroup_glu};
 

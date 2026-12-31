@@ -158,6 +158,7 @@ const USAGE: &str = "usage:
                                           and .choices
   elbowroom nano-parts <model.gguf> <token ids>    the parts of Mistral 5 Nano that run on the card, each alone against that pass
   elbowroom bench-nano-streams <model.gguf>        times its residual streams and its token table
+  elbowroom bench-nano-gdp <model.gguf>            times its recurrent layers
   elbowroom write-base <model.gguf> <token ids file> <out file> --ctx=N [--gpu]
                                           the same kind of file from the engine itself
   elbowroom selftest                            run one kernel on the GPU and check its output";
@@ -393,6 +394,7 @@ fn main() -> ExitCode {
         }
         ["nano-parts", model, ids] => check::check_nano_parts(model, ids),
         ["bench-nano-streams", model] => check::bench_nano_streams(model),
+        ["bench-nano-gdp", model] => check::bench_nano_gdp(model),
         ["nano-exact", model, ids, out] => nano::exact::run(
             model,
             ids,

@@ -174,6 +174,20 @@ All of them fail. The limit is 5e-6 for the median over all layers; unbroken bui
 | one stream's weight 0.1% off | 57 of 73 | 1.1e-3 |
 | the experts' input taken after the mixer | 28 of 28 | 1.4 |
 
+Its 32 recurrent layers, the same 60 tokens. Each token starts from the exact state; then the card carries its own state on.
+
+| | count | median | worst |
+|---|--:|--:|--:|
+| state after a token | 1853 | 7.6e-8 | 1.9e-7 |
+| before the last product | 1853 | 1.6e-7 | 4.3e-7 |
+| output | 1920 | 8.3e-8 | 3.4e-3 |
+| before the last product, own state carried on | 1920 | 2.2e-7 | 4.1e-4 |
+
+- **Tokens next to an 8-bit step can be told apart beforehand.** In 67 of the 1,920 the layer's input rounds to another side in f32 than in f64, and all that follows is off by up to 4e-4. The check finds those on the host and leaves them out of the first two rows, so every other token is held to 1e-6. Without that, a fault of 0.1% in one tap (2.9e-5) would lie below the noise.
+- **Over a long text the state drifts about in step with the length:** 1.3e-6 after 480 tokens, 3.5e-6 after 2,040, 1.4e-5 after 8,160, in the worst layer. Not measured further.
+- Eight faults go in on every run, tried in 4 layers. The smallest that shows is the one in a tap.
+- Put into the kernels once, all seen (median before the last product): norm before the gate 0.97, a sigmoid for SiLU 1.2, the state read before the third update 0.26, the decay after the first update 0.11, one rate of one head 0.1% off 1.4e-5.
+
 ## Where the rounding costs accuracy
 
 The pass in 64-bit arithmetic with llama.cpp's rounding, and the same with one kind of it left out. Q4, the 24,564 positions of the gate, KL from the exact result. The standard error between two rows is about 0.001.
@@ -197,7 +211,7 @@ The pass in 64-bit arithmetic with llama.cpp's rounding, and the same with one k
 
 ## Mistral 5 Nano, so far
 
-Only its residual streams run on the card. Writing a part's output to the three streams and reading the next part's input from them is one kernel, `elb_ns_pass`, launched 73 times a step.
+Its residual streams and its recurrent layers run on the card. Writing a part's output to the three streams and reading the next part's input from them is one kernel, `elb_ns_pass`, launched 73 times a step.
 
 | tokens at once | microseconds a launch | a step |
 |--:|--:|--:|
@@ -207,8 +221,22 @@ Only its residual streams run on the card. Writing a part's output to the three 
 | 256 | 33.6 | 2.4 ms |
 
 - **Two launches with the work over more blocks did not help:** 6.5 for one token, 6.9 for 4, 19 for 64, 38 for 256.
-- **Some runs take 11 microseconds a launch for one token from start to end,** with either form and the same build. Why is not known.
+- **Some runs take 11 microseconds a launch for one token from start to end,** with either form and the same build. Why is not known; the recurrent layers show it too.
 - **The token table can stay in RAM.** Sending each token's row instead gives the same bits and frees 0.8 GiB, room for 256 of the model's 14,336 experts. It costs 19 microseconds for one token, 25 for 4 and about 0.45 ms for 256, so about 30 ms for a read of 16,384 (calculated). Measured with the table's pages already in memory. What the experts bring shows only once whole steps run.
+
+A recurrent layer is a delta-net with three updates of the state per token: 4 launches for a step, one fewer than Qwen4's, because gate and norm are done by the state kernel.
+
+| tokens at once | microseconds a layer | all 32 layers |
+|--:|--:|--:|
+| 1 | 126 | 4.0 ms |
+| 4 | 142 | 4.5 ms |
+| 64 | 282 | 9.0 ms |
+| 256 | 804 | 25.7 ms |
+
+- **Reading the weights sets the time of a step:** 60 MB a layer for q, k, v, the gate and the rates, about 1.9 GB a step.
+- **All three updates from one read of the state did not help.** The three products with the keys can be taken at once and corrected by the keys' products with each other: as exact, and within 1% of doing them in turn, for one token and for 256. Two rows of the state a wave in place of four: the same.
+- **Gate and norm in the state's launch:** 3 microseconds a layer less for one token, 2 for 4.
+- **The slow runs again:** in some processes a layer takes 142 to 147 microseconds for one token, about 3 more a launch.
 
 ## Traps in measuring
 

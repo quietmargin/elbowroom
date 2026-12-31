@@ -15,3 +15,4 @@
 #include "engram.hip"
 #include "vision.hip"
 #include "nano_streams.hip"
+#include "nano_gdp.hip"

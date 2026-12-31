@@ -73,6 +73,6 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/qwen4/gpu_*.rs` | its layers on the card |
 | `src/qwen4/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels; `host.rs` is the pass over them |
 | `src/qwen4/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
-| `src/nano/` | Mistral 5 Nano, which does not run yet: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, its residual streams on the card in `gpu_streams.rs` |
+| `src/nano/` | Mistral 5 Nano, which does not run yet: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, its residual streams and its recurrent layers on the card in `gpu_streams.rs` and `gpu_gdp.rs` |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
 | `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

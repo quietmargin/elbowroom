@@ -4,14 +4,14 @@
 //! product and the kept keys and values as llama.cpp's processor code does.
 
 use crate::gguf::Gguf;
-use crate::math64::{dot, layer_norm, par_map, rms_norm, round_f32, sigmoid, stream_norm, Math, Rounding};
+use crate::math64::{dot, layer_norm, par_map, rms_norm, round_f32, sigmoid, stream_norm, to_f32, Math, Rounding};
 use crate::nano::model::{Nano, Read, Sizes, Write, UPDATES};
 use crate::quant::{Format, Matrix};
 
 /// The activation is max(0, CAP * tanh(x / CAP))^2.
 const CAP: f64 = 16.0;
 /// The 1e-6 in the norms of the recurrent layers' queries and keys. It is not in the file.
-const QK_EPS: f64 = 1e-6;
+pub const QK_EPS: f64 = 1e-6;
 
 struct Gdp<'a> {
     q: Matrix<'a>,
@@ -93,6 +93,22 @@ pub struct PartIo {
     pub out: Vec<f32>,
     /// the streams with `out` written to them
     pub sum: Vec<f32>,
+    /// of a recurrent mixer
+    pub gdp: Option<GdpIo>,
+}
+
+/// What a recurrent layer had in hand for one token. The pass goes on from `hist`, `state` and `inner` as they are here.
+#[derive(Default, Clone)]
+pub struct GdpIo {
+    /// after the token
+    pub hist: Vec<f32>,
+    pub state: Vec<f32>,
+    /// q, k and v after the convolution, q and k with unit length
+    pub qkv: Vec<f32>,
+    /// alpha, then beta
+    pub rates: Vec<f32>,
+    /// the input of the last product
+    pub inner: Vec<f32>,
 }
 
 /// What one token left at one layer, for comparisons.
@@ -313,7 +329,10 @@ impl Layer<'_> {
             part.x = round_f32(&mut x);
         }
         let mut out = match &mut self.mixer {
-            Mixer::Gdp(w) => w.step(s, math, &x),
+            Mixer::Gdp(w) => {
+                part.gdp = io.is_some().then(GdpIo::default);
+                w.step(s, math, &x, part.gdp.as_mut())
+            }
             Mixer::Attn(w) => w.step(s, math, &x, &mut seen),
         };
         if io.is_some() {
@@ -370,8 +389,35 @@ impl Experts<'_> {
     }
 }
 
+/// One token's step of a recurrent layer's state, [head][value][key]: decay, `UPDATES` updates, then the read with q.
+/// `rates` is alpha of each head, then beta by update and head.
+pub fn gdp_state(s: &Sizes, a: &[f32], dt: &[f32], qkv: &[f64], rates: &[f64], state: &mut [f64]) -> Vec<f64> {
+    let (heads, dk, dv) = (s.heads, s.key, s.value);
+    let (q, kv) = qkv.split_at(heads * dk);
+    let (k, v) = kv.split_at(UPDATES * heads * dk);
+    let (alpha, beta) = rates.split_at(heads);
+    let mut out = vec![0f64; heads * dv];
+    for h in 0..heads {
+        let state = &mut state[h * dv * dk..(h + 1) * dv * dk];
+        let decay = (softplus(alpha[h] + dt[h] as f64) * a[h] as f64).exp();
+        state.iter_mut().for_each(|e| *e *= decay);
+        for u in 0..UPDATES {
+            let at = u * heads + h;
+            let (key, rate) = (&k[at * dk..(at + 1) * dk], sigmoid(beta[at]));
+            for (row, want) in state.chunks_exact_mut(dk).zip(&v[at * dv..(at + 1) * dv]) {
+                let delta = (want - dot(row, key)) * rate;
+                row.iter_mut().zip(key).for_each(|(e, k)| *e += k * delta);
+            }
+        }
+        for (out, row) in out[h * dv..].iter_mut().zip(state.chunks_exact(dk)) {
+            *out = dot(row, &q[h * dk..(h + 1) * dk]) / (dk as f64).sqrt();
+        }
+    }
+    out
+}
+
 impl Gdp<'_> {
-    fn step(&mut self, s: &Sizes, math: Math, x: &[f64]) -> Vec<f64> {
+    fn step(&mut self, s: &Sizes, math: Math, x: &[f64], io: Option<&mut GdpIo>) -> Vec<f64> {
         let (heads, dk, dv, past) = (s.heads, s.key, s.value, s.taps - 1);
         let mut qkv = math.mv_q8(&self.q, x);
         qkv.extend(math.mv_q8(&self.k, x));
@@ -382,35 +428,27 @@ impl Gdp<'_> {
             hist[past - 1] = *v;
             *v = sum * sigmoid(sum);
         }
-        let (qk, v) = qkv.split_at_mut((1 + UPDATES) * heads * dk);
-        for head in qk.chunks_exact_mut(dk) {
+        for head in qkv[..(1 + UPDATES) * heads * dk].chunks_exact_mut(dk) {
             let scale = 1.0 / (dot(head, head) + QK_EPS).sqrt();
             head.iter_mut().for_each(|e| *e *= scale);
         }
-        let (q, k) = qk.split_at(heads * dk);
-        let alpha = math.mv_q8(&self.alpha, x);
-        let beta = math.mv_q8(&self.beta, x);
+        let mut rates = math.mv_q8(&self.alpha, x);
+        rates.extend(math.mv_q8(&self.beta, x));
         let gate = math.mv_q8(&self.gate, x);
 
-        let mut out = vec![0f64; heads * dv];
-        for h in 0..heads {
-            let state = &mut self.state[h * dv * dk..(h + 1) * dv * dk];
-            let decay = (softplus(alpha[h] + self.dt[h] as f64) * self.a[h] as f64).exp();
-            state.iter_mut().for_each(|e| *e *= decay);
-            for u in 0..UPDATES {
-                let at = u * heads + h;
-                let (key, rate) = (&k[at * dk..(at + 1) * dk], sigmoid(beta[at]));
-                for (row, want) in state.chunks_exact_mut(dk).zip(&v[at * dv..(at + 1) * dv]) {
-                    let delta = (want - dot(row, key)) * rate;
-                    row.iter_mut().zip(key).for_each(|(e, k)| *e += k * delta);
-                }
-            }
-            for (j, row) in state.chunks_exact(dk).enumerate() {
-                let z = gate[h * dv + j];
-                out[h * dv + j] = dot(row, &q[h * dk..(h + 1) * dk]) / (dk as f64).sqrt() * z * sigmoid(z);
-            }
+        let mut out = gdp_state(s, &self.a, &self.dt, &qkv, &rates, &mut self.state);
+        out.iter_mut().zip(&gate).for_each(|(o, z)| *o = *o * z * sigmoid(*z));
+        let mut inner = stream_norm(&out, &self.norm, dv, s.rms_eps);
+        if let Some(io) = io {
+            *io = GdpIo {
+                hist: round_f32(&mut self.hist),
+                state: round_f32(&mut self.state),
+                qkv: to_f32(&qkv),
+                rates: to_f32(&rates),
+                inner: round_f32(&mut inner),
+            };
         }
-        math.mv_q8(&self.out, &stream_norm(&out, &self.norm, dv, s.rms_eps))
+        math.mv_q8(&self.out, &inner)
     }
 }
 

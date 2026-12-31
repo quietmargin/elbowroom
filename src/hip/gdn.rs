@@ -6,7 +6,7 @@ use super::{need, Gpu, Kernel, T_MAX};
 
 impl Gpu {
     /// The four output pointers of a launch that writes the next `t` states of a ring; the unused ones are null.
-    fn ring_outs<T: Plain + Default>(ring: &Ring<T>, t: usize) -> [Arg; 4] {
+    pub(super) fn ring_outs<T: Plain + Default>(ring: &Ring<T>, t: usize) -> [Arg; 4] {
         std::array::from_fn(|i| if i < t { ring.ahead(i + 1).arg() } else { NULL })
     }
 
