@@ -5,11 +5,13 @@
 //! the one with the largest age / 2^class. Experts of the current step are never victims.
 
 use crate::hip::{DevBuf, Gpu, Kernel, Pinned, Shared};
-use crate::qwen4::model::FfnWeights;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// All experts of a layer, expert after expert: the matrices gate, up and down.
+pub type Experts<'a> = [&'a [u8]; 3];
 
 const N_CLASS: usize = 8;
 const HALF_LIFE: f32 = 128.0;
@@ -143,10 +145,10 @@ impl Banks {
     }
 
     /// Fills the page-locked memory (`ExpertBank::pin_all`), then the device plans. `layers`: the weights of all layers.
-    pub fn pin_all(&self, gpu: &Gpu, layers: &[&FfnWeights], done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
+    pub fn pin_all(&self, gpu: &Gpu, layers: &[Experts], done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
         for bank in &self.banks {
             let mut bank = bank.borrow_mut();
-            let own: Vec<&FfnWeights> = bank.layers.iter().map(|&il| layers[il]).collect();
+            let own: Vec<Experts> = bank.layers.iter().map(|&il| layers[il]).collect();
             bank.pin_all(&own, &done)?;
             bank.plan_on_device(gpu)?;
         }
@@ -363,12 +365,12 @@ impl ExpertBank {
 
     /// Fills the page-locked memory with every expert of the given layers, on several threads. `done` gets each
     /// layer's matrices once all of its experts are copied.
-    fn pin_all(&mut self, layers: &[&FfnWeights], done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
+    fn pin_all(&mut self, layers: &[Experts], done: impl Fn(&[u8]) + Sync) -> Result<(), String> {
         let Some((mem, filled, ..)) = &mut self.host else { return Err("no page-locked memory".into()) };
         let (slot_bytes, ne) = (self.slot_bytes, self.n_expert);
-        let gate_bytes = layers.first().map_or(0, |w| w.gate_exps.len() / ne);
+        let gate_bytes = layers.first().map_or(0, |w| w[0].len() / ne);
         let down_bytes = slot_bytes.saturating_sub(2 * gate_bytes);
-        let same = |w: &&FfnWeights| [w.gate_exps, w.up_exps, w.down_exps].map(|p| p.len()) == [gate_bytes, gate_bytes, down_bytes].map(|b| b * ne);
+        let same = |w: &Experts| w.map(|p| p.len()) == [gate_bytes, gate_bytes, down_bytes].map(|b| b * ne);
         if layers.len() * ne != filled.len() || filled.len() * slot_bytes != mem.len() || !layers.iter().all(same) {
             return Err("the layers do not match the page-locked memory".into());
         }
@@ -384,14 +386,14 @@ impl ExpertBank {
             for share in shares {
                 sc.spawn(move || {
                     for (key, record) in share {
-                        let (w, e) = (layers[key / ne], key % ne);
+                        let ([w_gate, w_up, w_down], e) = (layers[key / ne], key % ne);
                         let (gate, rest) = record.split_at_mut(gate_bytes);
                         let (up, down) = rest.split_at_mut(gate_bytes);
-                        gate.copy_from_slice(&w.gate_exps[e * gate_bytes..(e + 1) * gate_bytes]);
-                        up.copy_from_slice(&w.up_exps[e * gate_bytes..(e + 1) * gate_bytes]);
-                        down.copy_from_slice(&w.down_exps[e * down_bytes..(e + 1) * down_bytes]);
+                        gate.copy_from_slice(&w_gate[e * gate_bytes..(e + 1) * gate_bytes]);
+                        up.copy_from_slice(&w_up[e * gate_bytes..(e + 1) * gate_bytes]);
+                        down.copy_from_slice(&w_down[e * down_bytes..(e + 1) * down_bytes]);
                         if left[key / ne].fetch_sub(1, Ordering::AcqRel) == 1 {
-                            [w.gate_exps, w.up_exps, w.down_exps].into_iter().for_each(done);
+                            layers[key / ne].into_iter().for_each(done);
                         }
                     }
                 });
@@ -573,7 +575,16 @@ impl ExpertBank {
     }
 
     /// The slots of the experts layer `il` chose for `t` tokens, copying the missing ones into the bank.
-    pub fn plan(&mut self, gpu: &Gpu, il: usize, experts: &[u32], t: usize, w: &FfnWeights, gate_bytes: usize, down_bytes: usize) -> Result<Vec<i32>, String> {
+    pub fn plan(
+        &mut self,
+        gpu: &Gpu,
+        il: usize,
+        experts: &[u32],
+        t: usize,
+        [gate, up, down]: Experts,
+        gate_bytes: usize,
+        down_bytes: usize,
+    ) -> Result<Vec<i32>, String> {
         if let Some(e) = experts.iter().find(|&&e| e as usize >= self.n_expert) {
             return Err(format!("the router chose expert {e}"));
         }
@@ -624,11 +635,7 @@ impl ExpertBank {
             self.touch(slot, key);
             self.uploads += 1;
             let (e, addr) = (e as usize, self.addr(slot));
-            let parts = [
-                &w.gate_exps[e * gate_bytes..(e + 1) * gate_bytes],
-                &w.up_exps[e * gate_bytes..(e + 1) * gate_bytes],
-                &w.down_exps[e * down_bytes..(e + 1) * down_bytes],
-            ];
+            let parts = [&gate[e * gate_bytes..(e + 1) * gate_bytes], &up[e * gate_bytes..(e + 1) * gate_bytes], &down[e * down_bytes..(e + 1) * down_bytes]];
             match &mut self.host {
                 Some((mem, filled, ..)) if key < filled.len() => {
                     if !filled[key] {

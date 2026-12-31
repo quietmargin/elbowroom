@@ -2,6 +2,7 @@
 //! The `_dev` calls keep every value on the device; the others upload their input and download their
 //! result, for checks. The weights of every mixer used stay on the device.
 
+use crate::forward::ROW;
 use crate::hip::{DevBuf, Gpu, Kernel, LayerOut, T_MAX};
 use crate::quant::Format;
 use crate::qwen4::hc::HcMix;
@@ -48,9 +49,6 @@ struct Kept {
     mkd: DevBuf<f32>,
     lo: DevBuf<f32>,
 }
-
-/// A token id with this bit set stands for a row of the image being read: the row's index is the rest of the id.
-pub const ROW: u32 = 1 << 31;
 
 pub struct GpuHc<'a> {
     m: &'a Model<'a>,

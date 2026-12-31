@@ -4,7 +4,8 @@
 use super::{argmax, COARSE, FINE, PIECES};
 use crate::gguf::Gguf;
 use crate::hip::Gpu;
-use crate::qwen4::exact::{Exact, LayerIo, LongRead, Rounding};
+use crate::math64::Rounding;
+use crate::qwen4::exact::{Exact, LayerIo, LongRead};
 use crate::qwen4::gpu_attn::{AttnKernels, AttnWide, GpuAttn};
 use crate::qwen4::gpu_engram::{EngramKernels, GpuEngram};
 use crate::qwen4::gpu_ffn::{FfnKernels, GpuFfn};
@@ -276,7 +277,7 @@ fn long_attention(gpu: &Gpu, m: &Model, io: &[Vec<LayerIo>], other_choice: &mut 
             xs.extend(row(a).iter().zip(row(b)).map(|(x, y)| x * part + y * (1.0 - part)));
         }
         let image = nth % 2 == 1;
-        let at: Vec<[u32; 3]> = (0..n).map(|i| if image { crate::qwen4::forward::row_pos(5, 48, i) } else { [i as u32; 3] }).collect();
+        let at: Vec<[u32; 3]> = (0..n).map(|i| if image { crate::qwen4::host::row_pos(5, 48, i) } else { [i as u32; 3] }).collect();
         let want = Exact::long_attention(m, Rounding::Engine, il, &xs, &at, LONG_READS)?;
 
         let mut dev = GpuAttn::new(gpu, m, il, n, n)?;

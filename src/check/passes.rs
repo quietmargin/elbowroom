@@ -1,9 +1,11 @@
 //! The whole pass: against llama.cpp's logits, and both against a pass in 64-bit arithmetic.
 
 use super::{argmax, softmax64, step_tokens, Worst};
+use crate::forward::{Forward, OnCard};
 use crate::gguf::Gguf;
 use crate::quant::matvec_q8_0;
-use crate::qwen4::forward::{Forward, GpuForward, HostForward};
+use crate::qwen4::forward::GpuForward;
+use crate::qwen4::host::HostForward;
 use crate::qwen4::model::Model;
 use crate::refdump::Dump;
 use std::path::Path;
@@ -159,7 +161,7 @@ impl Reference {
 /// the f64 pass than llama.cpp, see `MAX_FIRST`. In place of the dump it takes a file of `Reference`, which `save`
 /// writes from a dump of text.
 pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, save: Option<&str>, llama_rounding: bool, on_gpu: bool) -> Result<(), String> {
-    use crate::qwen4::exact::{Exact, Rounding};
+    use crate::{math64::Rounding, qwen4::exact::Exact};
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
     let hp = &m.hp;

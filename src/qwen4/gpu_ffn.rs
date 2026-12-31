@@ -2,7 +2,7 @@
 //! The routed experts are far too many to keep on the card, so the chosen ones are copied into a bank of
 //! slots on first use, see `bank.rs`. The host reads the router's choice back to do that, as llama.cpp does today.
 
-use crate::bank::ExpertBank;
+use crate::bank::{ExpertBank, Experts};
 use crate::hip::{mvw_q6_name, DevBuf, Gpu, Kernel, LayerOut, Shared, MVS_MIN, T_MAX};
 use crate::quant::Format;
 use crate::qwen4::ffn::FfnOut;
@@ -219,8 +219,8 @@ pub struct GpuFfn<'a> {
 }
 
 impl<'a> GpuFfn<'a> {
-    pub fn weights(&self) -> &FfnWeights<'a> {
-        &self.w
+    pub fn experts(&self) -> Experts<'a> {
+        self.w.all_experts()
     }
 
     /// A layer with a bank of its own.
@@ -376,7 +376,7 @@ impl<'a> GpuFfn<'a> {
                 return Err(router_failure(gpu, self.il, &chosen, top, ne, &self.logits.slice(0, t * ne), Some(&x)));
             }
             let experts: Vec<u32> = chosen.iter().map(|&e| e as u32).collect();
-            let slots = bank.plan(gpu, self.il, &experts, t, &self.w, gate_bytes, down_bytes)?;
+            let slots = bank.plan(gpu, self.il, &experts, t, self.w.all_experts(), gate_bytes, down_bytes)?;
             self.slots.write(&slots);
             // tokens of a step share many experts: each distinct one is read once
             let uniq = Gpu::uniq_slots(&slots)?;

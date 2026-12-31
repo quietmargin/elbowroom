@@ -6,7 +6,7 @@
 
 use std::collections::HashSet;
 
-use crate::qwen4::model::Model;
+use crate::gguf::Gguf;
 use crate::tokenizer::Tokenizer;
 
 /// The scripts that get their tokens added, by the codepoints of their letters. Latin is not among them: the
@@ -108,14 +108,14 @@ impl DraftList {
         DraftList { first: 0, script: Vec::new(), seen: Vec::new(), is_seen: HashSet::new(), recent: Recent::new(), more: Vec::new(), stale: true }
     }
 
-    /// The first `first` tokens of the model's vocabulary, and what the text adds; 0 for the whole vocabulary.
-    pub fn new(m: &Model, first: usize) -> Result<DraftList, String> {
+    /// The first `first` tokens of a file's vocabulary of `n_vocab`, and what the text adds; 0 for the whole vocabulary.
+    pub fn new(g: &Gguf, n_vocab: usize, first: usize) -> Result<DraftList, String> {
         if first == 0 {
             return Ok(DraftList::whole());
         }
-        let tok = Tokenizer::from_gguf(m.g)?;
+        let tok = Tokenizer::from_gguf(g)?;
         // a token that is a part of a letter has no script of its own
-        Ok(DraftList::of((0..m.hp.n_vocab).map(|i| tok.text(i as u32).map_or(0, |t| script_of(&t))).collect(), first))
+        Ok(DraftList::of((0..n_vocab).map(|i| tok.text(i as u32).map_or(0, |t| script_of(&t))).collect(), first))
     }
 
     fn of(script: Vec<Script>, first: usize) -> DraftList {

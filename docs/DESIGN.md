@@ -40,6 +40,20 @@ A prompt is read up to 16,384 tokens at a time, layer by layer: all of them go t
 
 The reference is the exact result: a pass in 64-bit arithmetic over the weights as stored. Weights are used as the file has them, and speed is not bought with accuracy. Adding the same numbers in another order already moves this model's output a little, so two batch sizes of llama.cpp differ too. On short prompts a pass in 64-bit arithmetic (`check-exact`) found neither of the two nearer to the exact result; over the 24,564 positions of the gate, Elbowroom is 9 to 13% nearer to it than llama.cpp b13144, by KL divergence. That comes from the mixes, the small matrices that join the residual streams before every part of a layer: their inputs go into the product in 16 bits, where llama.cpp and our other products round to 8. Of all rounding on the way, that of the mixes cost the most ([findings](FINDINGS.md#where-the-rounding-costs-accuracy)). The figures and limits are in [CONTRIBUTING.md](../CONTRIBUTING.md#the-accuracy-gate).
 
+## One engine, several models
+
+What is the same for every model stands on one side of a line, and each model on the other, in a folder of its own.
+
+- **Shared:** the server, the reply loop with its drafts, sampling, the card memory, the expert bank, the products and the other wrappers around the card.
+- **The line** is two traits in `src/forward.rs`. `Forward` is one sequence: step, read, draft, take tokens back, keep a copy and return to it. `OnCard` adds what the card brings along: sharing its memory, images, and a look at the state for checks.
+- **Of the model:** its weights, layers and state, the kernels it launches and in which order, how it reads a long prompt, and the exact pass its results are measured by.
+
+The line goes around the whole model, not around its layers. Kernels are launched together across the parts of a layer and from one layer to the next, and a common "layer" would forbid that. It is crossed once per step, so it costs nothing that can be measured.
+
+Two models share code where the arithmetic is the same: one source, compiled for each shape. Where sharing would put a choice into a hot loop, or would change the kernels of a model that is done, the code is copied instead.
+
+`src/models.rs` picks the model by the file's architecture. Qwen4 is the only one that runs so far, and its prompt format and the taking apart of its replies (`template.rs`, `output.rs`, the names of its special tokens in `server.rs`) still sit on the shared side. The shared side can be tested without a card or a model: the tests in `src/generate.rs` run the reply loop on a rule that stands in for one.
+
 ## The source
 
 | file | what is in it |
@@ -47,13 +61,17 @@ The reference is the exact result: a pass in 64-bit arithmetic over the weights 
 | `src/hip/` | the only place that calls the HIP runtime: the card in `mod.rs`, buffers in `memory.rs`, argument checks in `args.rs`, and a typed wrapper per kernel in files named as those of `kernels/` |
 | `src/system/` | what the engine asks of the operating system and the graphics driver: the room on the card in `card.rs`, the mapping of the model file in `file.rs` (with `hip/` the only place with `unsafe` code), printed figures in `process.rs`. `simulated.rs` has drivers that are not there, for tests |
 | `kernels/` | the kernels, a file per kind of layer; `kernels.hip` includes them all, `common.hip` has what they share |
-| `src/qwen4/forward.rs` | the forward pass: steps, reads, rollback, elastic memory |
+| `src/forward.rs`, `models.rs` | what the engine asks of a model, and which model a file is |
+| `src/generate.rs` | the reply loop: a prompt read, tokens drafted, checked and taken back |
+| `src/memory.rs` | card memory shared out between the attention caches and the bank |
 | `src/draft_list.rs` | which tokens a draft may pick from |
 | `src/bank.rs` | the expert bank, one per size of expert |
 | `src/give_back.rs` | the rule for giving card memory to other programs: the room on the card in, a size out |
 | `src/quant.rs` | the formats of the weights, unpacked on the host |
-| `src/qwen4/gpu_*.rs` | the layers on the card |
-| `src/qwen4/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels |
+| `src/math64.rs` | 64-bit arithmetic for the exact passes |
+| `src/qwen4/forward.rs` | Qwen4's forward pass on the card: steps, reads, rollback |
+| `src/qwen4/gpu_*.rs` | its layers on the card |
+| `src/qwen4/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels; `host.rs` is the pass over them |
 | `src/qwen4/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
 | `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

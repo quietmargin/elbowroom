@@ -271,6 +271,12 @@ impl Gpu {
         }
     }
 
+    /// Prints the kernel profile per `per` (rounds, say) and starts it over, with the call times.
+    pub fn take_profile(&self, per: f64) {
+        self.print_profile(per);
+        self.reset_profile();
+    }
+
     /// Prints the profile, if one was taken: per kernel the launches and milliseconds per `per` (tokens, say).
     pub fn print_profile(&self, per: f64) {
         let Some(profile) = &self.profile else { return };

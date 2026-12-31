@@ -1,6 +1,7 @@
 mod bank;
 mod check;
 mod draft_list;
+mod forward;
 mod gate;
 mod generate;
 mod gguf;
@@ -9,6 +10,9 @@ mod give_back_replay;
 mod hip;
 mod image;
 mod json;
+mod math64;
+mod memory;
+mod models;
 mod nano;
 mod output;
 mod quant;
@@ -24,7 +28,7 @@ mod unicode;
 #[rustfmt::skip] // generated
 mod unicode_data;
 
-use qwen4::{exact, forward, vision};
+use qwen4::vision;
 use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
@@ -346,7 +350,7 @@ fn main() -> ExitCode {
                 sample: sample.clone(),
                 mmproj: args.iter().find_map(|a| a.strip_prefix("--mmproj=")).map(str::to_string),
                 copies: value("--copies").unwrap_or(16),
-                read: value("--read").unwrap_or(forward::LONG_MAX),
+                read: value("--read"),
                 effort: args.iter().find_map(|a| a.strip_prefix("--reasoning-effort=")).unwrap_or("high").to_string(),
                 budget_message: args.iter().find_map(|a| a.strip_prefix("--reasoning-budget-message=")).unwrap_or("").to_string(),
                 warm_up: !flag("--no-warm-up"),
@@ -382,14 +386,14 @@ fn main() -> ExitCode {
         ["same-text", model, trace, other] => generate::same_text(model, trace, other),
         ["base-kl", a, b] => gate::base_kl(a, b).map(|_| ()),
         ["write-exact", model, like, out] => {
-            let rounding = if flag("--llama-rounding") { exact::Rounding::Llama } else { exact::Rounding::None };
+            let rounding = if flag("--llama-rounding") { math64::Rounding::Llama } else { math64::Rounding::None };
             gate::write_exact(model, like, out, rounding, value("--at-once").unwrap_or(2), value("--chunks"))
         }
         ["nano-exact", model, ids, out] => nano::run(
             model,
             ids,
             out,
-            if flag("--llama-rounding") { exact::Rounding::Llama } else { exact::Rounding::None },
+            if flag("--llama-rounding") { math64::Rounding::Llama } else { math64::Rounding::None },
             value("--layers"),
             value("--top-k"),
         ),

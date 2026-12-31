@@ -4,8 +4,8 @@
 //! product and the kept keys and values as llama.cpp's processor code does.
 
 use crate::gguf::{Gguf, Value};
+use crate::math64::{dot, layer_norm, par_map, rms_norm, sigmoid, stream_norm, Math, Rounding};
 use crate::quant::{Format, Matrix};
-use crate::qwen4::exact::{dot, layer_norm, par_map, rms_norm, sigmoid, stream_norm, Math, Rounding};
 
 const ARCH: &str = "nemochonk";
 /// Updates of the recurrent state per token.

@@ -18,6 +18,12 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Rounds to the nearest BF16 value, ties to even.
+pub fn to_bf16(x: f32) -> f32 {
+    let i = x.to_bits();
+    f32::from_bits((i.wrapping_add(0x7fff + ((i >> 16) & 1)) >> 16) << 16)
+}
+
 /// Round to nearest, ties to even, as the F16C instruction does.
 pub fn f32_to_f16(f: f32) -> u16 {
     let x = f.to_bits();

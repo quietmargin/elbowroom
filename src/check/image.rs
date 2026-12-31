@@ -1,12 +1,14 @@
 //! The image encoder, and prompts with an image.
 
 use super::{argmax, softmax64, Worst};
+use crate::forward::{Forward, OnCard};
 use crate::gguf::Gguf;
 use crate::hip::Gpu;
 use crate::quant::matvec_q8_0;
 use crate::qwen4::attn::{self, AttnState};
 use crate::qwen4::engram::{self, EngramState};
-use crate::qwen4::forward::{Forward, GpuForward, HostForward};
+use crate::qwen4::forward::GpuForward;
+use crate::qwen4::host::HostForward;
 use crate::qwen4::model::Model;
 use crate::refdump::Dump;
 use std::path::Path;
@@ -261,7 +263,7 @@ fn check_image_pass(
                     } else {
                         f.read_image(&rows, nx, ny)?;
                     }
-                    f.finish()?;
+                    f.gpu().sync()?;
                     if timed {
                         let s = start.elapsed().as_secs_f64();
                         println!("the image's {} rows through the trunk in {:.2} s, {:.0} rows/s (32 expert slots a layer, experts not page-locked: not the server's settings)", nx * ny, s, (nx * ny) as f64 / s);
@@ -438,7 +440,7 @@ pub fn check_image_attn(model_path: &str, dump_dir: &str) -> Result<(), String> 
             let pooled = dmp.load(&file("indexer_pool_k_new"), di)?;
             let mut n_pooled = 0;
             for r in 0..count {
-                let at = if image { crate::qwen4::forward::row_pos(p, nx, r) } else { [p; 3] };
+                let at = if image { crate::qwen4::host::row_pos(p, nx, r) } else { [p; 3] };
                 let out = attn::step_at(hp, &w, &mut st, x.col(r), at);
                 let ws = &mut worst[part];
                 ws[0].add(&out.q, q.col(r));

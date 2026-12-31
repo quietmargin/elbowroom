@@ -1,16 +1,13 @@
 //! The chat server: `/v1/chat/completions` with and without `stream`, `/v1/models` and `/health`, on 127.0.0.1.
 //! One connection at a time and one request per connection: while a reply is written, the next client waits.
 
-use crate::generate::{end_tokens, feed, reply, Budget, Fed, VRAM_NOT_BUFFERS_MIB};
+use crate::forward::{Forward, Kept, OnCard, ROW};
+use crate::generate::{end_tokens, feed, reply, Budget, Fed};
 use crate::gguf::Gguf;
 use crate::image::{self, Prep, Rgb};
 use crate::json::{obj, Json};
+use crate::models::{CardOpts, Room, Weights};
 use crate::output::{Output, Part, Tok};
-use crate::qwen4::forward::{Forward, GpuForward, Kept};
-use crate::qwen4::gpu_hc::ROW;
-use crate::qwen4::gpu_vision::GpuVision;
-use crate::qwen4::model::Model;
-use crate::qwen4::vision::Vision;
 use crate::sample::{SampleOpts, Sampler};
 use crate::template::Chat;
 use crate::tokenizer::Tokenizer;
@@ -40,7 +37,7 @@ pub struct ServeOpts {
     /// the most copies of the carried state the server keeps, see `Copies`; 0 for none
     pub copies: usize,
     /// the most tokens of a prompt read at a time, see `READ_LEAST`
-    pub read: usize,
+    pub read: Option<usize>,
     /// text the reasoning gets before its end when a request's budget is spent, unless the request has its own
     pub budget_message: String,
     /// the reasoning effort of a request that names none: xhigh, high, low or off
@@ -74,7 +71,7 @@ impl Copies {
 
     /// A copy of the trunk as it is. When there are too many, the one that leaves the smallest gap goes, of the
     /// older ones if there are more than the `COPY_NEWEST` newest, and never one of the last two.
-    fn add(&mut self, fwd: &GpuForward) -> Result<(), String> {
+    fn add(&mut self, fwd: &dyn Forward) -> Result<(), String> {
         if self.most == 0 {
             return Ok(());
         }
@@ -116,10 +113,8 @@ struct Picture {
 }
 
 /// What the server reads images with.
-struct Eye<'a> {
-    file: &'a Gguf,
+struct Eye {
     prep: Prep,
-    vision: Vision,
     /// the images the trunk holds
     held: Vec<Picture>,
 }
@@ -132,7 +127,7 @@ struct Eye<'a> {
 /// tokens and before the prompt's last token.
 /// Returns also the images encoded, the seconds that took, and the place of the copy the reading went on from.
 fn feed_pictures(
-    fwd: &mut GpuForward,
+    fwd: &mut dyn OnCard,
     ctx: &mut Vec<u32>,
     copies: &mut Copies,
     prompt: &[u32],
@@ -191,10 +186,7 @@ fn feed_pictures(
             };
             px.push((eye.prep.normalize(&img), w, h));
         }
-        let work = px.iter().map(|(_, w, h)| GpuVision::work_bytes(&eye.vision, *w, *h)).max().unwrap_or(0);
-        let (out, _) = fwd.with_vision(eye.file, &eye.vision, work, |gpu, gv, look| {
-            px.iter().map(|(px, w, h)| gv.encode(gpu, &eye.vision, px, *w, *h, look, None)).collect::<Result<Vec<_>, String>>()
-        })?;
+        let out = fwd.encode(&px)?;
         for (p, o) in fresh.iter().zip(out) {
             let r = Rc::new(o);
             *p.rows.borrow_mut() = Some(r.clone());
@@ -440,7 +432,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, (u16, String)> {
 }
 
 struct Engine<'a> {
-    fwd: GpuForward<'a>,
+    fwd: Box<dyn OnCard + 'a>,
     /// the tokens the trunk holds
     ctx: Vec<u32>,
     copies: Copies,
@@ -461,7 +453,7 @@ struct Engine<'a> {
     requests: u64,
     /// the fields the last request had that are not read, to say so once
     ignored: String,
-    eye: Option<Eye<'a>>,
+    eye: Option<Eye>,
 }
 
 fn now() -> i64 {
@@ -605,7 +597,7 @@ impl Engine<'_> {
             prompt.iter().enumerate().filter(|(i, t)| **t == self.im_start && *i > 0).map(|(i, _)| i).rev().skip(1).take(COPY_MESSAGES).collect();
         marks.reverse();
         let fed =
-            feed_pictures(&mut self.fwd, &mut self.ctx, &mut self.copies, &prompt, &marks, self.eye.as_ref(), &pictures, &decoded, &mut || connected(stream));
+            feed_pictures(&mut *self.fwd, &mut self.ctx, &mut self.copies, &prompt, &marks, self.eye.as_ref(), &pictures, &decoded, &mut || connected(stream));
         // the images the trunk holds now, whatever came of the request
         if let Some(eye) = self.eye.as_mut() {
             let ctx = &self.ctx;
@@ -622,8 +614,8 @@ impl Engine<'_> {
         // ELBOW_SERVE_HASH: a digest of the trunk's state and of the logits after the prompt and after the reply,
         // to find where two runs of the same requests part
         let hashing = std::env::var_os("ELBOW_SERVE_HASH").is_some();
-        let digest = |fwd: &GpuForward, more: &[f32]| -> Result<String, String> {
-            fwd.finish()?;
+        let digest = |fwd: &dyn OnCard, more: &[f32]| -> Result<String, String> {
+            fwd.gpu().sync()?;
             let mut h = 0xcbf2_9ce4_8422_2325u64;
             let mut bad = 0usize;
             for v in fwd.state()?.iter().map(|(_, v)| v.as_slice()).chain([more]) {
@@ -642,7 +634,7 @@ impl Engine<'_> {
             Ok(format!("{h:016x}{}{parts}", if bad > 0 { format!(" ({bad} values not finite)") } else { String::new() }))
         };
         if hashing {
-            println!("request {}: after the prompt {}", self.requests, digest(&self.fwd, &fed.logits).map_err(Fail::Engine)?);
+            println!("request {}: after the prompt {}", self.requests, digest(&*self.fwd, &fed.logits).map_err(Fail::Engine)?);
         }
         // ELBOW_MEM: the most the engine's buffers took while the prompt was read, by its own count
         let mem = std::env::var_os("ELBOW_MEM").is_some();
@@ -652,7 +644,7 @@ impl Engine<'_> {
                 self.requests,
                 crate::hip::take_peak() >> 20,
                 crate::hip::allocated() >> 20,
-                self.fwd.expert_uploads()
+                self.fwd.memory().banks.uploads()
             );
         }
         match (differs, from_copy) {
@@ -776,7 +768,7 @@ impl Engine<'_> {
             message: tok.tokenize(budget_message.as_deref().unwrap_or(self.budget_message).as_bytes(), false, true),
             at: Default::default(),
         });
-        let r = reply(&mut self.fwd, fed.logits, n_predict, self.draft, end, &mut self.ctx, &mut sampler, budget.as_ref(), &mut on).map_err(Fail::Engine)?;
+        let r = reply(&mut *self.fwd, fed.logits, n_predict, self.draft, end, &mut self.ctx, &mut sampler, budget.as_ref(), &mut on).map_err(Fail::Engine)?;
         if !r.stopped {
             emit(output.finish(), stream, true);
         }
@@ -785,11 +777,11 @@ impl Engine<'_> {
 
         if hashing {
             let ids: Vec<f32> = r.tokens.iter().map(|t| *t as f32).collect();
-            println!("request {}: after the reply {}", self.requests, digest(&self.fwd, &ids).map_err(Fail::Engine)?);
+            println!("request {}: after the reply {}", self.requests, digest(&*self.fwd, &ids).map_err(Fail::Engine)?);
         }
         if mem {
             let (waits, seconds) = crate::hip::free_waits();
-            println!("request {}: buffers at most {} MiB in the reply, {} MiB now; {waits} waits for freed memory so far, {:.1} ms; {} experts copied into the bank so far", self.requests, crate::hip::take_peak() >> 20, crate::hip::allocated() >> 20, 1e3 * seconds, self.fwd.expert_uploads());
+            println!("request {}: buffers at most {} MiB in the reply, {} MiB now; {waits} waits for freed memory so far, {:.1} ms; {} experts copied into the bank so far", self.requests, crate::hip::take_peak() >> 20, crate::hip::allocated() >> 20, 1e3 * seconds, self.fwd.memory().banks.uploads());
         }
         let rounds = (r.tokens.len() - r.accepted).max(1);
         println!(
@@ -976,7 +968,7 @@ const WARM_UP: usize = 32;
 /// Reads a short prompt and writes a reply that goes nowhere, so that the first request does not pay for what the
 /// first tokens after a start cost: kernels and buffers used for the first time, the slots of the expert bank.
 /// The trunk holds nothing afterwards, as after a start; no request number, seed or kept copy is used.
-fn warm_up(fwd: &mut GpuForward, tok: &Tokenizer, draft: usize) -> Result<(), String> {
+fn warm_up(fwd: &mut dyn OnCard, tok: &Tokenizer, draft: usize) -> Result<(), String> {
     let prompt = tok.tokenize(b"<|im_start|>user\nList some common tools and what they are used for.<|im_end|>\n<|im_start|>assistant\n", true, true);
     let mut ctx = Vec::new();
     // ELBOW_WARM_UP_TEST=<n>: fails after n tokens, to try what a failure leaves
@@ -997,7 +989,7 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     let mut sample = o.sample.clone();
     sample.on = true;
     let sampler = Sampler::from_opts(&sample, &g);
-    let m = Model::new(&g)?;
+    let m = Weights::open(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let end = end_tokens(&g, &tok);
     let id = |name: &str| tok.tokens.iter().position(|t| t == name.as_bytes()).map(|i| i as u32).ok_or_else(|| format!("no {name} token"));
@@ -1005,30 +997,23 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     // the port is taken before the model is loaded, so a second server stops at once
     let listener = TcpListener::bind(("127.0.0.1", o.port)).map_err(|e| format!("127.0.0.1:{}: {e}", o.port))?;
     let mmproj = o.mmproj.as_ref().map(|path| Gguf::open(Path::new(path))).transpose()?;
-    let eye = match &mmproj {
-        Some(_) if !m.hp.rope_axes => return Err("the model's rotary sections do not take an image's rows".to_string()),
-        Some(file) => Some(Eye { file, prep: Prep::from_gguf(file)?, vision: Vision::for_card(file)?, held: Vec::new() }),
-        None => None,
-    };
-    let mut fwd = match o.vram {
-        Some(mib) => GpuForward::new_elastic(&m, o.n_ctx, mib.saturating_sub(VRAM_NOT_BUFFERS_MIB) << 20, o.pin)?,
-        None => GpuForward::new(&m, o.n_ctx, o.n_slots, o.pin)?,
-    };
+    let eye = mmproj.as_ref().map(|file| Prep::from_gguf(file).map(|prep| Eye { prep, held: Vec::new() })).transpose()?;
+    let mut fwd = m.on_card(&CardOpts { n_ctx: o.n_ctx, room: Room::of(o.vram, o.n_slots), pin: o.pin, encoder: mmproj.as_ref() })?;
     let shares = match o.give_back {
         Some(mib) => fwd.share_card(mib << 20)?,
         None => false,
     };
     if o.draft > 0 {
-        fwd.enable_mtp(o.n_ctx)?;
-        fwd.set_draft_vocab(o.draft_vocab)?;
+        fwd.load_draft(o.n_ctx, o.draft_vocab)?;
     }
-    if !(READ_LEAST..=crate::qwen4::forward::LONG_MAX).contains(&o.read) {
-        return Err(format!("--read must be {READ_LEAST} to {}", crate::qwen4::forward::LONG_MAX));
+    let read = o.read.unwrap_or(fwd.long());
+    if !(READ_LEAST..=fwd.long()).contains(&read) {
+        return Err(format!("--read must be {READ_LEAST} to {}", fwd.long()));
     }
-    fwd.set_long(o.read);
+    fwd.set_long(read);
     if o.warm_up && o.n_ctx >= 256 {
         let start = Instant::now();
-        match warm_up(&mut fwd, &tok, o.draft) {
+        match warm_up(&mut *fwd, &tok, o.draft) {
             Ok(()) => println!("warm-up: {WARM_UP} tokens in {:.2} s", start.elapsed().as_secs_f64()),
             // the requests find out by themselves whether the device works
             Err(e) => eprintln!("warm-up: {e}; going on without it"),
@@ -1038,7 +1023,7 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     println!("sampling: {}", sampler.describe());
     println!(
         "listening on http://127.0.0.1:{} as {}, context {} tokens, at most {} kept copies of the carried state, a prompt read {} tokens at a time",
-        o.port, o.name, o.n_ctx, o.copies, o.read
+        o.port, o.name, o.n_ctx, o.copies, read
     );
     let mut engine = Engine {
         fwd,

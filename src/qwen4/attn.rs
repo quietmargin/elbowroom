@@ -51,14 +51,9 @@ pub struct AttnOut {
     pub out: Vec<f32>,
 }
 
-pub(crate) fn to_bf16(x: f32) -> f32 {
-    let i = x.to_bits();
-    f32::from_bits((i.wrapping_add(0x7fff + ((i >> 16) & 1)) >> 16) << 16)
-}
-
 /// y = W x for a matrix stored as BF16: ggml rounds x to BF16 first.
 pub fn matvec_bf16(w: &[f32], x: &[f32], y: &mut [f32]) {
-    let xr: Vec<f32> = x.iter().map(|v| to_bf16(*v)).collect();
+    let xr: Vec<f32> = x.iter().map(|v| crate::quant::to_bf16(*v)).collect();
     for (out, row) in y.iter_mut().zip(w.chunks_exact(x.len())) {
         *out = row.iter().zip(&xr).map(|(a, b)| a * b).sum();
     }
@@ -248,8 +243,8 @@ mod tests {
 
     #[test]
     fn bf16_rounds_to_nearest_even() {
-        assert_eq!(to_bf16(1.0), 1.0);
-        assert_eq!(to_bf16(f32::from_bits(0x3f80_8000)), 1.0);
-        assert_eq!(to_bf16(f32::from_bits(0x3f81_8000)).to_bits(), 0x3f82_0000);
+        assert_eq!(crate::quant::to_bf16(1.0), 1.0);
+        assert_eq!(crate::quant::to_bf16(f32::from_bits(0x3f80_8000)), 1.0);
+        assert_eq!(crate::quant::to_bf16(f32::from_bits(0x3f81_8000)).to_bits(), 0x3f82_0000);
     }
 }

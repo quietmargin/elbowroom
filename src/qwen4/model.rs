@@ -82,7 +82,11 @@ pub struct FfnWeights<'a> {
     pub gate_inp_sh: Vec<f32>,
 }
 
-impl FfnWeights<'_> {
+impl<'a> FfnWeights<'a> {
+    pub fn all_experts(&self) -> crate::bank::Experts<'a> {
+        [self.gate_exps, self.up_exps, self.down_exps]
+    }
+
     pub fn q8_experts(&self) -> bool {
         self.fmt.0 == Format::Q8_0
     }

@@ -8,9 +8,12 @@
 //! per vocabulary entry (padded to an even count); log p = scale * u16 + lowest.
 //! Every chunk starts from an empty context.
 
+use crate::forward::{Forward, OnCard};
 use crate::gguf::Gguf;
-use crate::qwen4::exact::{Exact, Rounding};
-use crate::qwen4::forward::{Forward, GpuForward, HostForward};
+use crate::math64::Rounding;
+use crate::models::{CardOpts, Room, Weights};
+use crate::qwen4::exact::Exact;
+use crate::qwen4::forward::GpuForward;
 use crate::qwen4::model::Model;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -87,8 +90,8 @@ fn read_i32(r: &mut impl Read) -> Result<i32, String> {
     Ok(i32::from_le_bytes(b))
 }
 
-fn forward<'a>(m: &'a Model<'a>, n_ctx: usize, on_gpu: bool, n_slots: usize) -> Result<Box<dyn Forward + 'a>, String> {
-    Ok(if on_gpu { Box::new(GpuForward::new(m, n_ctx, n_slots, false)?) } else { Box::new(HostForward::new(m)?) })
+fn forward<'a>(m: &'a Weights<'a>, n_ctx: usize, on_gpu: bool, n_slots: usize) -> Result<Box<dyn Forward + 'a>, String> {
+    Ok(if on_gpu { m.on_card(&CardOpts { n_ctx, room: Room::Slots(n_slots), pin: false, encoder: None })? } else { m.on_host()? })
 }
 
 /// Token ids separated by anything that is no digit, as `elbowroom tokenize` prints them.
@@ -101,7 +104,7 @@ fn read_ids(path: &str) -> Result<Vec<i32>, String> {
 /// `tokens_path`: token ids separated by white space, as `elbowroom tokenize` prints them.
 pub fn write_base(model_path: &str, tokens_path: &str, out_path: &str, n_ctx: usize, on_gpu: bool) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
-    let m = Model::new(&g)?;
+    let m = Weights::open(&g)?;
     let tokens = read_ids(tokens_path)?;
     let n_chunk = tokens.len() / n_ctx.max(1);
     if n_ctx < 4 || n_chunk == 0 {
@@ -110,7 +113,7 @@ pub fn write_base(model_path: &str, tokens_path: &str, out_path: &str, n_ctx: us
     let mut out = BufWriter::new(std::fs::File::create(out_path).map_err(|e| format!("{out_path}: {e}"))?);
     let mut put = |b: &[u8]| out.write_all(b).map_err(|e| format!("{out_path}: {e}"));
     put(MAGIC)?;
-    for v in [n_ctx as i32, m.hp.n_vocab as i32, n_chunk as i32] {
+    for v in [n_ctx as i32, m.n_vocab() as i32, n_chunk as i32] {
         put(&v.to_le_bytes())?;
     }
     for t in &tokens[..n_chunk * n_ctx] {
@@ -205,8 +208,7 @@ pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Round
 pub fn gate(model_path: &str, base_path: &str, rounded: Option<&str>, on_gpu: bool, n_slots: usize, max_chunks: Option<usize>) -> Result<(), String> {
     let limits = rounded.map(|r| base_kl(base_path, r)).transpose()?.map(|(kl, top)| (kl * KL_ROOM, top - TOP_ROOM));
     let g = Gguf::open(Path::new(model_path))?;
-    let m = Model::new(&g)?;
-    let hp = &m.hp;
+    let m = Weights::open(&g)?;
     let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(base_path).map_err(|e| format!("{base_path}: {e}"))?);
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).map_err(|e| format!("{base_path}: {e}"))?;
@@ -214,14 +216,14 @@ pub fn gate(model_path: &str, base_path: &str, rounded: Option<&str>, on_gpu: bo
         return Err(format!("{base_path} is not a file from llama-perplexity --kl-divergence-base"));
     }
     let (n_ctx, n_vocab, n_chunk) = (read_i32(&mut r)?, read_i32(&mut r)?, read_i32(&mut r)?);
-    if n_ctx < 4 || n_chunk < 1 || n_vocab as usize != hp.n_vocab {
+    if n_ctx < 4 || n_chunk < 1 || n_vocab as usize != m.n_vocab() {
         return Err(format!("{base_path}: n_ctx {n_ctx}, n_vocab {n_vocab}, {n_chunk} chunks do not fit this model"));
     }
     let (n_ctx, n_chunk) = (n_ctx as usize, n_chunk as usize);
     let mut tokens = Vec::with_capacity(n_ctx * n_chunk);
     for _ in 0..n_ctx * n_chunk {
         let t = read_i32(&mut r)?;
-        if t < 0 || t as usize >= hp.n_vocab {
+        if t < 0 || t as usize >= m.n_vocab() {
             return Err(format!("{base_path}: token {t} is outside the vocabulary"));
         }
         tokens.push(t as u32);
@@ -230,8 +232,8 @@ pub fn gate(model_path: &str, base_path: &str, rounded: Option<&str>, on_gpu: bo
     let first = n_ctx / 2;
     println!("{n_run} of {n_chunk} chunks of {n_ctx} tokens; positions {first} to {} of each are compared", n_ctx - 2);
 
-    let mut rec_bytes = vec![0u8; 2 * record_len(hp.n_vocab)];
-    let mut rec = vec![0u16; record_len(hp.n_vocab)];
+    let mut rec_bytes = vec![0u8; 2 * record_len(m.n_vocab())];
+    let mut rec = vec![0u16; record_len(m.n_vocab())];
     let mut kls: Vec<f64> = Vec::new();
     let (mut same, mut nll, mut nll_base) = (0usize, 0f64, 0f64);
     let start = Instant::now();
@@ -297,7 +299,8 @@ pub fn bench(model_path: &str, tokens_path: &str, n: usize, n_slots: usize, per_
     // the first half without logits, as in a prompt; the second half with them, as in generation
     let half = tokens.len() / 2;
     for (name, part, logits) in [("without logits", &tokens[..half], false), ("with logits", &tokens[half..], true)] {
-        let (start, up0, l0, p0, sp0) = (Instant::now(), fwd.expert_uploads(), fwd.launches(), fwd.expert_pins(), fwd.spent());
+        let (start, up0, l0, p0, sp0) =
+            (Instant::now(), fwd.memory().banks.uploads(), fwd.gpu().launches.get(), fwd.memory().banks.pinned(), fwd.gpu().spent.get());
         // more than `T_MAX` tokens a step: wide steps, which give no logits
         let per_step = if logits { per_step.min(crate::hip::T_MAX) } else { per_step };
         for chunk in part.chunks(per_step) {
@@ -308,11 +311,11 @@ pub fn bench(model_path: &str, tokens_path: &str, n: usize, n_slots: usize, per_
             }
         }
         // a step that asks for no logits returns before its kernels are done
-        fwd.finish()?;
+        fwd.gpu().sync()?;
         let s = start.elapsed().as_secs_f64();
-        let ups = (fwd.expert_uploads() - up0) as f64 / part.len() as f64;
+        let ups = (fwd.memory().banks.uploads() - up0) as f64 / part.len() as f64;
         let steps = part.len().div_ceil(per_step) as f64;
-        let sp = fwd.spent();
+        let sp = fwd.gpu().spent.get();
         let mut known = 0.0;
         let split: Vec<String> = (0..sp.len())
             .map(|i| {
@@ -326,14 +329,17 @@ pub fn bench(model_path: &str, tokens_path: &str, n: usize, n_slots: usize, per_
             part.len(),
             part.len() as f64 / s,
             1e3 * s / part.len() as f64,
-            (fwd.expert_pins() - p0) as f64 / part.len() as f64,
-            (fwd.launches() - l0) / part.len() as u64
+            (fwd.memory().banks.pinned() - p0) as f64 / part.len() as f64,
+            (fwd.gpu().launches.get() - l0) / part.len() as u64
         );
     }
-    fwd.print_profile();
+    fwd.gpu().print_profile(tokens.len() as f64);
     if pin {
         for n in [1, 3, 8, 32] {
-            let row: Vec<String> = [4, 16, 64, 256].iter().map(|&b| fwd.fetch_cost(b, n).map(|us| format!("{b} blocks {us:.0}"))).collect::<Result<_, _>>()?;
+            let row: Vec<String> = [4, 16, 64, 256]
+                .iter()
+                .map(|&b| fwd.memory().banks.fetch_cost(fwd.gpu(), b, n).map(|us| format!("{b} blocks {us:.0}")))
+                .collect::<Result<_, _>>()?;
             println!("fetch of {n} experts at a time, microseconds per expert: {}", row.join(", "));
         }
     }
@@ -358,56 +364,53 @@ pub fn check_copies(
 ) -> Result<(), String> {
     const AFTER: usize = 8;
     let g = Gguf::open(Path::new(model_path))?;
-    let m = Model::new(&g)?;
+    let m = Weights::open(&g)?;
     let text = std::fs::read_to_string(tokens_path).map_err(|e| format!("{tokens_path}: {e}"))?;
     let tokens: Vec<u32> = text.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).filter_map(|t| t.parse().ok()).take(n + AFTER).collect();
     if tokens.len() < n + AFTER || at == 0 || at >= n {
         return Err(format!("the file has fewer than {} tokens, or --at is not inside them", n + AFTER));
     }
-    let mut fwd = match vram {
-        Some(mib) => GpuForward::new_elastic(&m, tokens.len() + 16, mib.saturating_sub(crate::generate::VRAM_NOT_BUFFERS_MIB) << 20, pin)?,
-        None => GpuForward::new(&m, tokens.len() + 16, n_slots, pin)?,
-    };
+    let mut fwd = m.on_card(&CardOpts { n_ctx: tokens.len() + 16, room: Room::of(vram, n_slots), pin, encoder: None })?;
     if draft > 0 {
-        fwd.enable_mtp(tokens.len() + 16)?;
+        fwd.load_draft(tokens.len() + 16, 0)?;
     }
-    let read = |fwd: &mut GpuForward, part: &[u32]| {
+    let read = |fwd: &mut dyn OnCard, part: &[u32]| {
         let per_step = fwd.long();
         part.chunks(per_step).try_for_each(|c| fwd.read(c))
     };
-    let after = |fwd: &mut GpuForward| -> Result<Vec<(String, Vec<f32>)>, String> {
-        fwd.finish()?;
+    let after = |fwd: &mut dyn OnCard| -> Result<Vec<(String, Vec<f32>)>, String> {
+        fwd.gpu().sync()?;
         let mut left = fwd.state()?;
         if draft > 0 {
             left.push(("drafts".to_string(), fwd.draft(tokens[n], draft)?.iter().map(|t| *t as f32).collect()));
         }
         for (i, &token) in tokens[n..].iter().enumerate() {
-            left.push((format!("logits of token {}", n + i), fwd.step_batch(&[token], true)?.0.remove(0)));
+            left.push((format!("logits of token {}", n + i), fwd.step_batch(&[token], true)?.remove(0)));
         }
         Ok(left)
     };
     let mut runs = Vec::new();
     fwd.reset()?;
-    read(&mut fwd, &tokens[..n])?;
-    runs.push(("in one go", after(&mut fwd)?));
+    read(&mut *fwd, &tokens[..n])?;
+    runs.push(("in one go", after(&mut *fwd)?));
     fwd.reset()?;
-    read(&mut fwd, &tokens[..at])?;
-    read(&mut fwd, &tokens[at..n])?;
-    runs.push(("in two parts", after(&mut fwd)?));
+    read(&mut *fwd, &tokens[..at])?;
+    read(&mut *fwd, &tokens[at..n])?;
+    runs.push(("in two parts", after(&mut *fwd)?));
     fwd.reset()?;
-    read(&mut fwd, &tokens[..at])?;
+    read(&mut *fwd, &tokens[..at])?;
     let start = Instant::now();
     let kept = fwd.keep()?;
     let t_keep = start.elapsed().as_secs_f64();
-    read(&mut fwd, &tokens[at..n])?;
-    after(&mut fwd)?;
+    read(&mut *fwd, &tokens[at..n])?;
+    after(&mut *fwd)?;
     fwd.restore(&kept)?;
-    read(&mut fwd, &tokens[..n - at])?;
+    read(&mut *fwd, &tokens[..n - at])?;
     let start = Instant::now();
     fwd.restore(&kept)?;
     let t_restore = start.elapsed().as_secs_f64();
-    read(&mut fwd, &tokens[at..n])?;
-    runs.push(("from a kept copy", after(&mut fwd)?));
+    read(&mut *fwd, &tokens[at..n])?;
+    runs.push(("from a kept copy", after(&mut *fwd)?));
     println!("{n} tokens, a copy at {at}: {:.1} ms to keep, {:.1} ms to restore", 1e3 * t_keep, 1e3 * t_restore);
     let mut failed = 0;
     for (what, run) in &runs[1..] {
@@ -471,21 +474,21 @@ pub fn check_wide(
     // the second reading: wide steps, or with `long` layer by layer
     for per_step in [crate::hip::T_MAX, long.max(wide)] {
         fwd.reset()?;
-        fwd.reset_profile();
+        fwd.gpu().reset_profile();
         let start = Instant::now();
         for chunk in tokens[..n].chunks(per_step) {
             fwd.read(chunk)?;
         }
-        fwd.finish()?;
+        fwd.gpu().sync()?;
         let s = start.elapsed().as_secs_f64();
         // with ELBOW_PROFILE: the kernels of this reading alone, per token
-        fwd.take_profile(n as f64);
+        fwd.gpu().take_profile(n as f64);
         let mut left = fwd.state()?;
         if draft > 0 {
             left.push(("drafts".to_string(), fwd.draft(tokens[n], draft)?.iter().map(|t| *t as f32).collect()));
         }
         for (i, &token) in tokens[n..].iter().enumerate() {
-            left.push((format!("logits of token {}", n + i), fwd.step_batch(&[token], true)?.0.remove(0)));
+            left.push((format!("logits of token {}", n + i), fwd.step_batch(&[token], true)?.remove(0)));
         }
         println!("{per_step} tokens a step: {n} tokens in {s:.2} s, {:.1} tokens/s", n as f64 / s);
         runs.push(left);

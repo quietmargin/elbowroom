@@ -1,9 +1,10 @@
 //! The engine against itself: the same prompt read again, and the image encoder fetched on demand.
 
 use super::argmax;
+use crate::forward::{Forward, OnCard};
 use crate::gguf::Gguf;
 use crate::hip::Gpu;
-use crate::qwen4::forward::{Forward, GpuForward};
+use crate::qwen4::forward::GpuForward;
 use crate::qwen4::model::Model;
 use std::path::Path;
 
@@ -52,7 +53,7 @@ fn ondemand_session(
         for _ in 0..count {
             let start = std::time::Instant::now();
             let logits = f.step(*next, true)?.logits.ok_or("no logits")?;
-            f.finish()?;
+            f.gpu().sync()?;
             at.push(start.elapsed().as_secs_f64());
             s.bits.push(*next);
             s.bits.extend(logits.iter().map(|v| v.to_bits()));
@@ -66,8 +67,8 @@ fn ondemand_session(
 
     // the second turn: the images, then a question
     f.read(&special("<|im_end|>\n<|im_start|>user\n"))?;
-    f.finish()?;
-    (s.slots[0], s.mem[0]) = (f.slots(), crate::hip::allocated());
+    f.gpu().sync()?;
+    (s.slots[0], s.mem[0]) = (f.memory().slots(), crate::hip::allocated());
     crate::hip::take_peak();
     let encode = |gpu: &Gpu, gv: &GpuVision, look: &mut dyn FnMut() -> Result<(), String>| {
         images.iter().map(|(px, w, h)| gv.encode(gpu, &vis, px, *w, *h, look, None)).collect::<Result<Vec<_>, String>>()
@@ -77,7 +78,7 @@ fn ondemand_session(
         Some(gv) => {
             let r = encode(f.gpu(), gv, &mut || Ok(()))?;
             s.secs[2] = start.elapsed().as_secs_f64();
-            s.slots[1] = f.slots();
+            s.slots[1] = f.memory().slots();
             r
         }
         None => {
@@ -87,8 +88,8 @@ fn ondemand_session(
         }
     };
     s.mem[1] = crate::hip::take_peak();
-    (s.slots[2], s.mem[2]) = (f.slots(), crate::hip::allocated());
-    let copied = f.expert_uploads();
+    (s.slots[2], s.mem[2]) = (f.memory().slots(), crate::hip::allocated());
+    let copied = f.memory().banks.uploads();
     let start = std::time::Instant::now();
     for (r, (_, w, h)) in rows.iter().zip(images) {
         s.bits.extend(r.iter().map(|v| v.to_bits()));
@@ -99,13 +100,13 @@ fn ondemand_session(
     let ask = special("What is in the picture? Answer in two sentences.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
     f.read(&ask[..ask.len() - 1])?;
     next = argmax(&f.step(ask[ask.len() - 1], true)?.logits.ok_or("no logits")?) as u32;
-    f.finish()?;
+    f.gpu().sync()?;
     s.secs[4] = start.elapsed().as_secs_f64();
-    s.copied[0] = f.expert_uploads() - copied;
+    s.copied[0] = f.memory().banks.uploads() - copied;
     let at = reply(&mut f, &mut next, &mut s, n)?;
     s.secs[5] = at.iter().take(16).sum();
     s.secs[6] = at.iter().skip(16).sum();
-    s.copied[1] = f.expert_uploads() - copied - s.copied[0];
+    s.copied[1] = f.memory().banks.uploads() - copied - s.copied[0];
     Ok(s)
 }
 
@@ -170,13 +171,13 @@ pub fn check_repeat(
                 fwd.read_image(r, nx, ny)?;
             }
         }
-        fwd.finish()?;
+        fwd.gpu().sync()?;
         let mut state = fwd.state()?;
         if n_reply > 0 {
             // a reply at the largest logit, with drafts as the server makes it
-            let logits = fwd.step_batch(&tokens[..1], true)?.0.remove(0);
+            let logits = fwd.step_batch(&tokens[..1], true)?.remove(0);
             let r = crate::generate::reply(&mut fwd, logits, n_reply, draft, &[], &mut Vec::new(), &mut crate::sample::Sampler::greedy(), None, &mut |_| true)?;
-            fwd.finish()?;
+            fwd.gpu().sync()?;
             state.push(("the reply's tokens".to_string(), r.tokens.iter().map(|t| *t as f32).collect()));
             state.extend(fwd.state()?.into_iter().map(|(name, v)| (format!("after the reply, {name}"), v)));
         }

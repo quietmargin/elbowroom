@@ -126,7 +126,7 @@ tools/check.sh gate base.bin
 ## Good first jobs
 
 - **R9700 or another 32 GB RDNA 4 card:** run it and tell us. The order we would try things in is at the end of [FINDINGS.md](docs/FINDINGS.md).
-- **Stop the bank at 256 slots per layer.** Given more memory than all experts need (above 32 GB), it goes on reserving slots nothing will use. `GpuForward::settle` in `src/qwen4/forward.rs`.
+- **Stop the bank at 256 slots per layer.** Given more memory than all experts need (above 32 GB), it goes on reserving slots nothing will use. `Memory::settle` in `src/memory.rs`.
 - **Give back the RAM copy** of the experts once every one of them is on the card.
 - **RDNA 3 and RDNA 2:** see [PORTING.md](docs/PORTING.md).
 

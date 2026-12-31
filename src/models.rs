@@ -1,0 +1,75 @@
+//! The models the engine knows: a file's architecture decides which one reads it. The only place outside a model's
+//! own folder, the checks and the command line that names one.
+
+use crate::forward::{Forward, OnCard};
+use crate::generate::VRAM_NOT_BUFFERS_MIB;
+use crate::gguf::{Gguf, Value};
+use crate::qwen4;
+
+/// The experts' room on the card.
+#[derive(Clone, Copy)]
+pub enum Room {
+    /// slots per layer, for good
+    Slots(usize),
+    /// as many as fit in so many bytes of device buffers next to the context so far
+    Bytes(usize),
+}
+
+impl Room {
+    /// `vram`: the card memory the whole process may take, in MiB; without it `n_slots` per layer.
+    pub fn of(vram: Option<usize>, n_slots: usize) -> Room {
+        vram.map_or(Room::Slots(n_slots), |mib| Room::Bytes(mib.saturating_sub(VRAM_NOT_BUFFERS_MIB) << 20))
+    }
+}
+
+pub struct CardOpts<'a> {
+    /// the most tokens the context may reach
+    pub n_ctx: usize,
+    pub room: Room,
+    /// keep the experts in page-locked host memory (as large as all of them), so the card fetches misses itself
+    pub pin: bool,
+    /// the image encoder's file
+    pub encoder: Option<&'a Gguf>,
+}
+
+/// A model's weights in their file.
+pub enum Weights<'a> {
+    Qwen4(qwen4::model::Model<'a>),
+}
+
+impl<'a> Weights<'a> {
+    pub fn open(g: &'a Gguf) -> Result<Weights<'a>, String> {
+        match g.meta.get("general.architecture").and_then(Value::as_str).unwrap_or("") {
+            "qwen4exp" => Ok(Weights::Qwen4(qwen4::model::Model::new(g)?)),
+            other => Err(format!("unsupported architecture {other:?}")),
+        }
+    }
+
+    pub fn n_vocab(&self) -> usize {
+        match self {
+            Weights::Qwen4(m) => m.hp.n_vocab,
+        }
+    }
+
+    pub fn on_card<'s>(&'s self, o: &CardOpts<'s>) -> Result<Box<dyn OnCard + 's>, String> {
+        match self {
+            Weights::Qwen4(m) => {
+                let mut fwd = match o.room {
+                    Room::Slots(n) => qwen4::forward::GpuForward::new(m, o.n_ctx, n, o.pin)?,
+                    Room::Bytes(b) => qwen4::forward::GpuForward::new_elastic(m, o.n_ctx, b, o.pin)?,
+                };
+                if let Some(file) = o.encoder {
+                    fwd.set_encoder(file)?;
+                }
+                Ok(Box::new(fwd))
+            }
+        }
+    }
+
+    /// The slow, plain pass on the host.
+    pub fn on_host(&self) -> Result<Box<dyn Forward + '_>, String> {
+        match self {
+            Weights::Qwen4(m) => Ok(Box::new(qwen4::host::HostForward::new(m)?)),
+        }
+    }
+}

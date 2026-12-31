@@ -1,8 +1,8 @@
 //! Text generation at temperature 0 on the GPU, and the comparison of its text with another engine's.
 
+use crate::forward::Forward;
 use crate::gguf::{Gguf, Value};
-use crate::qwen4::forward::{Forward, GpuForward};
-use crate::qwen4::model::Model;
+use crate::models::{CardOpts, Room, Weights};
 use crate::sample::{SampleOpts, Sampler};
 use crate::tokenizer::Tokenizer;
 use std::io::Write;
@@ -64,7 +64,7 @@ pub fn generate(
     draft_vocab: usize,
 ) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
-    let m = Model::new(&g)?;
+    let m = Weights::open(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let text = std::fs::read(prompt_path).map_err(|e| format!("{prompt_path}: {e}"))?;
     let prompt = tok.tokenize(&text, true, true);
@@ -72,10 +72,9 @@ pub fn generate(
         return Err("the prompt has no tokens".into());
     }
     let end = end_tokens(&g, &tok);
-    let mut fwd = GpuForward::new(&m, prompt.len() + n_predict, n_slots, pin)?;
+    let mut fwd = m.on_card(&CardOpts { n_ctx: prompt.len() + n_predict, room: Room::Slots(n_slots), pin, encoder: None })?;
     if draft > 0 {
-        fwd.enable_mtp(prompt.len() + n_predict + draft)?;
-        fwd.set_draft_vocab(draft_vocab)?;
+        fwd.load_draft(prompt.len() + n_predict + draft, draft_vocab)?;
     }
 
     let start = Instant::now();
@@ -85,7 +84,7 @@ pub fn generate(
     }
     let mut logits = fwd.step(*last, true)?.logits.expect("the step was asked for them");
     let t_prompt = start.elapsed().as_secs_f64();
-    fwd.reset_profile();
+    fwd.gpu().reset_profile();
 
     let start = Instant::now();
     let mut picks = Vec::new();
@@ -113,7 +112,7 @@ pub fn generate(
         let mut batch = vec![a.0];
         batch.extend(&drafted);
         let t = Instant::now();
-        let mut outs = fwd.step_batch(&batch, true)?.0;
+        let mut outs = fwd.step_batch(&batch, true)?;
         t_verify += t.elapsed().as_secs_f64();
         // a drafted token holds if the trunk chose it after the token before
         matched = 0;
@@ -181,7 +180,7 @@ pub fn generate(
             1e3 * t_verify / rounds as f64
         );
     }
-    fwd.take_profile(rounds.max(1) as f64);
+    fwd.gpu().take_profile(rounds.max(1) as f64);
     if let Some(path) = trace {
         let mut f = std::io::BufWriter::new(std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?);
         for p in &picks {
@@ -286,7 +285,7 @@ pub struct Fed {
 /// with, if it can take back the others: a template that trims the last answer changes its last tokens.
 /// `go_on` is asked now and then while the prompt is read; if it says false the reading ends there, the trunk
 /// and `ctx` hold what was read, and there is no result.
-pub fn feed(fwd: &mut GpuForward, ctx: &mut Vec<u32>, prompt: &[u32], go_on: &mut dyn FnMut() -> bool) -> Result<Option<Fed>, String> {
+pub fn feed(fwd: &mut dyn Forward, ctx: &mut Vec<u32>, prompt: &[u32], go_on: &mut dyn FnMut() -> bool) -> Result<Option<Fed>, String> {
     let held = ctx.len();
     let same = ctx.iter().zip(prompt).take_while(|(a, b)| a == b).count();
     let keep = if same < prompt.len() && held - same <= fwd.undo() { same } else { 0 };
@@ -359,7 +358,7 @@ pub const DRAFT_MAX: usize = crate::hip::T_MAX - 1;
 /// `on` gets the tokens as they become final, each once, and ends the reply by returning false.
 /// `think`: the reply begins inside the reasoning, which gets a budget.
 pub fn reply(
-    fwd: &mut GpuForward,
+    fwd: &mut dyn Forward,
     mut logits: Vec<f32>,
     n_predict: usize,
     draft: usize,
@@ -423,7 +422,7 @@ pub fn reply(
         r.drafted += drafted.len();
         let mut batch = vec![a];
         batch.extend(&drafted);
-        let mut outs = fwd.step_batch(&batch, true)?.0;
+        let mut outs = fwd.step_batch(&batch, true)?;
         // a drafted token holds if the trunk chooses it after the token before: one choice per position,
         // as without drafts
         let mut matched = 0;
@@ -514,7 +513,7 @@ pub const VRAM_NOT_BUFFERS_MIB: usize = 950;
 /// Runs conversations as a chat server would: every turn is a request with the whole conversation so far,
 /// and the tokens the trunk already holds are not processed again. A conversation file has `think` or
 /// `nothink` on its first line, then the user turns, separated by lines that hold only `<<<turn>>>`.
-/// `draft_vocab`: see `GpuForward::set_draft_vocab`.
+/// `draft_vocab`: see `OnCard::load_draft`.
 /// `vram`: MiB of device memory the engine may take; then the slots are what fits next to the context so far,
 /// and `n_slots` is not used. `give_back`: see `ServeOpts::give_back`.
 pub fn converse(
@@ -535,20 +534,16 @@ pub fn converse(
     if !sampler.is_greedy() {
         println!("sampling: {}", sampler.describe());
     }
-    let m = Model::new(&g)?;
+    let m = Weights::open(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let end = end_tokens(&g, &tok);
     let think_end = tok.tokens.iter().position(|t| t == b"</think>").ok_or("no </think> token")? as u32;
-    let mut fwd = match vram {
-        Some(mib) => GpuForward::new_elastic(&m, n_ctx, mib.saturating_sub(VRAM_NOT_BUFFERS_MIB) << 20, pin)?,
-        None => GpuForward::new(&m, n_ctx, n_slots, pin)?,
-    };
+    let mut fwd = m.on_card(&CardOpts { n_ctx, room: Room::of(vram, n_slots), pin, encoder: None })?;
     if let Some(mib) = give_back {
         fwd.share_card(mib << 20)?;
     }
     if draft > 0 {
-        fwd.enable_mtp(n_ctx)?;
-        fwd.set_draft_vocab(draft_vocab)?;
+        fwd.load_draft(n_ctx, draft_vocab)?;
     }
     let mut ctx: Vec<u32> = Vec::new();
     let mut request = 0;
@@ -572,15 +567,15 @@ pub fn converse(
             }
             let start = Instant::now();
             let undo = fwd.undo();
-            let Fed { logits, keep, same, held } = feed(&mut fwd, &mut ctx, &prompt, &mut || true)?.expect("a result, as nothing stops the read");
+            let Fed { logits, keep, same, held } = feed(&mut *fwd, &mut ctx, &prompt, &mut || true)?.expect("a result, as nothing stops the read");
             if keep == 0 && i > 0 {
                 println!("   the prompt parts from the {held} tokens held after {same}, {} more than can be taken back", (held - same).saturating_sub(undo));
             }
             let t_prompt = start.elapsed().as_secs_f64();
 
-            fwd.take_profile(1.0);
+            fwd.gpu().take_profile(1.0);
             let faults = crate::system::process::disk_faults();
-            let r = reply(&mut fwd, logits, n_predict, draft, &end, &mut ctx, &mut sampler, None, &mut |_| true)?;
+            let r = reply(&mut *fwd, logits, n_predict, draft, &end, &mut ctx, &mut sampler, None, &mut |_| true)?;
             // what a client gets: the text after the reasoning, without the end token
             let shown = &r.tokens[..r.tokens.len() - r.ended as usize];
             let content = if think { shown.iter().position(|t| *t == think_end).map_or(&shown[..0], |p| &shown[p + 1..]) } else { shown };
@@ -606,12 +601,12 @@ pub fn converse(
             if vram.is_some() {
                 println!(
                     "   {} slots per layer, {} MiB in device buffers, {} experts copied into the bank so far",
-                    fwd.slots(),
+                    fwd.memory().slots(),
                     crate::hip::allocated() >> 20,
-                    fwd.expert_uploads()
+                    fwd.memory().banks.uploads()
                 );
             }
-            let spent = fwd.spent();
+            let spent = fwd.gpu().spent.get();
             let per = steps.max(1) as f64;
             println!(
                 "   per round: {}, outside device calls {:.2} ms, {:.1} reads from disk on page faults",
@@ -624,7 +619,7 @@ pub fn converse(
                 1e3 * (r.seconds - spent.iter().map(|s| s.0).sum::<f64>()) / per,
                 (crate::system::process::disk_faults() - faults) as f64 / per
             );
-            fwd.take_profile(steps.max(1) as f64);
+            fwd.gpu().take_profile(steps.max(1) as f64);
             conv_tokens += r.tokens.len();
             conv_seconds += r.seconds;
             conv_drafted += r.drafted;
@@ -642,8 +637,8 @@ pub fn converse(
     }
     println!("== all: {:.1} t/s", all_tokens as f64 / all_seconds);
     println!("device buffers at the end: {} MiB", crate::hip::allocated() >> 20);
-    if fwd.late_ids() > 0 {
-        println!("router results that needed a device wait: {}", fwd.late_ids());
+    if fwd.gpu().late_ids.get() > 0 {
+        println!("router results that needed a device wait: {}", fwd.gpu().late_ids.get());
     }
     Ok(())
 }
@@ -698,5 +693,122 @@ mod budget_tests {
     fn reasoning_that_ended_gets_nothing() {
         let b = Budget { end: 1, tokens: 3, open: &|_| false, message: vec![4], at: Default::default() };
         assert_eq!(b.force(&[7, 1, 7, 7], &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::forward::Step;
+
+    const VOCAB: usize = 50;
+
+    /// A model that is a rule: the token after a text follows from all of it. It drafts right, except that every
+    /// third draft is wrong, and holds itself to what `Forward` promises.
+    struct Rule {
+        held: Vec<u32>,
+        undo: usize,
+        drafts: usize,
+        /// the tokens that were read and stepped, those taken back too
+        taken: usize,
+    }
+
+    impl Rule {
+        fn new() -> Rule {
+            Rule { held: Vec::new(), undo: 0, drafts: 0, taken: 0 }
+        }
+
+        fn next(text: &[u32]) -> u32 {
+            text.iter().fold(7u32, |h, t| h.wrapping_mul(31).wrapping_add(*t)) % VOCAB as u32
+        }
+    }
+
+    impl Forward for Rule {
+        fn step(&mut self, token: u32, want_logits: bool) -> Result<Step, String> {
+            self.held.push(token);
+            self.taken += 1;
+            self.undo = 0;
+            let logits = want_logits.then(|| (0..VOCAB as u32).map(|t| if t == Rule::next(&self.held) { 1.0 } else { 0.0 }).collect());
+            Ok(Step { layers: Vec::new(), head: Vec::new(), logits })
+        }
+
+        fn step_batch(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<Vec<f32>>, String> {
+            let out = tokens.iter().map(|&t| self.step(t, want_logits).map(|s| s.logits.unwrap_or_default())).collect();
+            self.undo = tokens.len() - 1;
+            out
+        }
+
+        fn long(&self) -> usize {
+            4
+        }
+
+        fn undo(&self) -> usize {
+            self.undo
+        }
+
+        fn rollback(&mut self, n: usize) -> Result<(), String> {
+            assert!(n <= self.undo);
+            self.undo -= n;
+            self.held.truncate(self.held.len() - n);
+            Ok(())
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            (self.held, self.undo) = (Vec::new(), 0);
+            Ok(())
+        }
+
+        fn draft(&mut self, token: u32, depth: usize) -> Result<Vec<u32>, String> {
+            let mut text = self.held.clone();
+            text.push(token);
+            let from = text.len();
+            for _ in 0..depth {
+                self.drafts += 1;
+                text.push((Rule::next(&text) + u32::from(self.drafts.is_multiple_of(3))) % VOCAB as u32);
+            }
+            Ok(text.split_off(from))
+        }
+    }
+
+    fn run(m: &mut Rule, ctx: &mut Vec<u32>, prompt: &[u32], n: usize, draft: usize, end: &[u32]) -> Reply {
+        let fed = feed(m, ctx, prompt, &mut || true).unwrap().unwrap();
+        let r = reply(m, fed.logits, n, draft, end, ctx, &mut Sampler::greedy(), None, &mut |_| true).unwrap();
+        assert_eq!(&m.held, ctx, "the trunk holds what `ctx` says");
+        r
+    }
+
+    #[test]
+    fn drafts_do_not_change_a_reply() {
+        let prompt: Vec<u32> = (0..11).collect();
+        let plain = run(&mut Rule::new(), &mut Vec::new(), &prompt, 100, 0, &[]).tokens;
+        for draft in 1..=3 {
+            let r = run(&mut Rule::new(), &mut Vec::new(), &prompt, 100, draft, &[]);
+            assert_eq!(r.tokens, plain);
+            assert!(r.accepted > 0 && r.accepted < r.drafted);
+        }
+    }
+
+    #[test]
+    fn an_end_token_ends_a_reply_also_among_drafts() {
+        let plain = run(&mut Rule::new(), &mut Vec::new(), &[1, 2, 3], 60, 0, &[]).tokens;
+        for end in plain.iter().copied() {
+            let at = plain.iter().position(|t| *t == end).unwrap();
+            let r = run(&mut Rule::new(), &mut Vec::new(), &[1, 2, 3], 60, 3, &[end]);
+            assert_eq!((r.tokens.as_slice(), r.ended), (&plain[..=at], true));
+        }
+    }
+
+    #[test]
+    fn a_prompt_that_goes_on_is_not_read_again() {
+        let (mut m, mut ctx) = (Rule::new(), Vec::new());
+        let r = run(&mut m, &mut ctx, &[5, 6, 7, 8, 9], 20, 3, &[]);
+        let (mut prompt, before) = (ctx.clone(), m.taken);
+        prompt.extend([1, 2, 3]);
+        let fed = feed(&mut m, &mut ctx, &prompt, &mut || true).unwrap().unwrap();
+        assert_eq!((fed.keep, m.taken - before), (prompt.len() - 3, 3));
+        assert_eq!(r.tokens.len(), 20);
+        // one that parts from it early is read from the start
+        let fed = feed(&mut m, &mut ctx, &[5, 6, 1], &mut || true).unwrap().unwrap();
+        assert_eq!((fed.keep, fed.same, m.held.as_slice()), (0, 2, &[5, 6, 1][..]));
     }
 }
