@@ -4,9 +4,9 @@
 //! `Rounding::Llama` rounds those as llama.cpp does and sums in f64.
 //! The same steps as attn.rs, engram.rs, ffn.rs, gdn.rs, hc.rs and `HostForward`.
 
-use crate::engram;
-use crate::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Hparams, Model};
 use crate::quant::{f16_to_f32, f32_to_f16, Format, Matrix, K_BLOCK, Q8_BLOCK, Q8_BLOCK_BYTES};
+use crate::qwen4::engram;
+use crate::qwen4::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Hparams, Model};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Rounding {
@@ -265,7 +265,8 @@ impl Math {
     /// A product with a matrix of floats; llama.cpp rounds the input of a BF16 matrix to BF16.
     pub fn mv_f(&self, w: &[f32], x: &[f64], bf16: bool) -> Vec<f64> {
         let n = x.len();
-        let x: Vec<f64> = if bf16 && self.rounding != Rounding::None { x.iter().map(|v| crate::attn::to_bf16(*v as f32) as f64).collect() } else { x.to_vec() };
+        let x: Vec<f64> =
+            if bf16 && self.rounding != Rounding::None { x.iter().map(|v| crate::qwen4::attn::to_bf16(*v as f32) as f64).collect() } else { x.to_vec() };
         par(w.len() / n, self.spread, |r| sum_of(&w[r * n..(r + 1) * n], &x, |v| v as f64))
     }
 }
@@ -390,7 +391,7 @@ fn attn_read(hp: &Hparams, math: Math, w: &AttnWeights, st: &AttnState, x: &[f64
         .take((pos + 1) / st.ratio)
         .map(|key| (idx_q.chunks_exact(di).map(|q| dot(q, key).max(0.0)).sum::<f64>() / (di as f64).sqrt()) as f32)
         .collect();
-    let cells = crate::attn::select(&scores, pos, st.ratio, hp.idx_top_k);
+    let cells = crate::qwen4::attn::select(&scores, pos, st.ratio, hp.idx_top_k);
 
     let q_full = math.mv_q8(&w.q, x);
     let mut q: Vec<f64> = q_full.chunks_exact(2 * d).flat_map(|h| h[..d].iter().copied()).collect();
@@ -745,7 +746,8 @@ impl<'a> Exact<'a> {
             return Err("an image's rows do not fit the model".into());
         }
         let p0 = self.pos;
-        let steps = rows.chunks_exact(hp.n_embd).enumerate().map(|(i, row)| self.row(row, hp.ple_image, crate::forward::row_pos(p0, nx, i), false)).collect();
+        let steps =
+            rows.chunks_exact(hp.n_embd).enumerate().map(|(i, row)| self.row(row, hp.ple_image, crate::qwen4::forward::row_pos(p0, nx, i), false)).collect();
         self.pos = p0 + nx.max(ny) as u32;
         steps
     }

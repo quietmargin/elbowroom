@@ -6,25 +6,25 @@
 //! the host uploads the engram's table rows, reads each layer's expert choice back to fill the expert bank,
 //! picks the attention cells once a sequence is past the cell limit, and downloads the logits when asked.
 
-use crate::attn::{self, AttnState};
 use crate::bank::Banks;
 use crate::draft_list::{self, DraftList};
-use crate::engram::{self, EngramState};
-use crate::ffn;
-use crate::gdn::{self, GdnState};
 use crate::gguf::Gguf;
 use crate::give_back::{GiveBack, Rule, LOOK_EVERY};
-use crate::gpu_attn::{AttnKernels, AttnWide, GpuAttn};
-use crate::gpu_engram::{EngramKernels, GpuEngram};
-use crate::gpu_ffn::{FfnKernels, FfnWide, GpuFfn};
-use crate::gpu_gdn::{GdnKernels, GdnWide, GpuGdn};
-use crate::gpu_hc::{GpuHc, ROW};
-use crate::gpu_vision::GpuVision;
-use crate::hc;
 use crate::hip::{DevBuf, Gpu, LayerOut, T_MAX, WIDE_MAX};
-use crate::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Model};
 use crate::quant::matvec_q8_0;
-use crate::vision::Vision;
+use crate::qwen4::attn::{self, AttnState};
+use crate::qwen4::engram::{self, EngramState};
+use crate::qwen4::ffn;
+use crate::qwen4::gdn::{self, GdnState};
+use crate::qwen4::gpu_attn::{AttnKernels, AttnWide, GpuAttn};
+use crate::qwen4::gpu_engram::{EngramKernels, GpuEngram};
+use crate::qwen4::gpu_ffn::{FfnKernels, FfnWide, GpuFfn};
+use crate::qwen4::gpu_gdn::{GdnKernels, GdnWide, GpuGdn};
+use crate::qwen4::gpu_hc::{GpuHc, ROW};
+use crate::qwen4::gpu_vision::GpuVision;
+use crate::qwen4::hc;
+use crate::qwen4::model::{AttnWeights, EngramWeights, FfnWeights, GdnWeights, HcWeights, Model};
+use crate::qwen4::vision::Vision;
 
 /// What one token produced.
 pub struct Step {

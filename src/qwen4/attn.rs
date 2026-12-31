@@ -5,8 +5,8 @@
 //! Cells are grouped in blocks of `ratio` consecutive positions. A complete block has one pooled indexer key.
 //! A token reads the cells of its best-scoring complete blocks and the cells of its own, still incomplete, block.
 
-use crate::model::{AttnWeights, Hparams};
 use crate::quant::{f16_to_f32, f32_to_f16, matvec_q8_0};
+use crate::qwen4::model::{AttnWeights, Hparams};
 
 /// What the earlier tokens left behind. All rows are f16, as llama.cpp keeps them.
 pub struct AttnState {

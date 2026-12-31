@@ -1,19 +1,19 @@
 //! The chat server: `/v1/chat/completions` with and without `stream`, `/v1/models` and `/health`, on 127.0.0.1.
 //! One connection at a time and one request per connection: while a reply is written, the next client waits.
 
-use crate::forward::{Forward, GpuForward, Kept};
 use crate::generate::{end_tokens, feed, reply, Budget, Fed, VRAM_NOT_BUFFERS_MIB};
 use crate::gguf::Gguf;
-use crate::gpu_hc::ROW;
-use crate::gpu_vision::GpuVision;
 use crate::image::{self, Prep, Rgb};
 use crate::json::{obj, Json};
-use crate::model::Model;
 use crate::output::{Output, Part, Tok};
+use crate::qwen4::forward::{Forward, GpuForward, Kept};
+use crate::qwen4::gpu_hc::ROW;
+use crate::qwen4::gpu_vision::GpuVision;
+use crate::qwen4::model::Model;
+use crate::qwen4::vision::Vision;
 use crate::sample::{SampleOpts, Sampler};
 use crate::template::Chat;
 use crate::tokenizer::Tokenizer;
-use crate::vision::Vision;
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -1022,8 +1022,8 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
         fwd.enable_mtp(o.n_ctx)?;
         fwd.set_draft_vocab(o.draft_vocab)?;
     }
-    if !(READ_LEAST..=crate::forward::LONG_MAX).contains(&o.read) {
-        return Err(format!("--read must be {READ_LEAST} to {}", crate::forward::LONG_MAX));
+    if !(READ_LEAST..=crate::qwen4::forward::LONG_MAX).contains(&o.read) {
+        return Err(format!("--read must be {READ_LEAST} to {}", crate::qwen4::forward::LONG_MAX));
     }
     fwd.set_long(o.read);
     if o.warm_up && o.n_ctx >= 256 {

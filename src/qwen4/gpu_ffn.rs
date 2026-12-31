@@ -3,11 +3,11 @@
 //! slots on first use, see `bank.rs`. The host reads the router's choice back to do that, as llama.cpp does today.
 
 use crate::bank::ExpertBank;
-use crate::ffn::FfnOut;
-use crate::gpu_hc::MixedQ;
 use crate::hip::{mvw_q6_name, DevBuf, Gpu, Kernel, LayerOut, Shared, MVS_MIN, T_MAX};
-use crate::model::{FfnWeights, Model};
 use crate::quant::Format;
+use crate::qwen4::ffn::FfnOut;
+use crate::qwen4::gpu_hc::MixedQ;
+use crate::qwen4::model::{FfnWeights, Model};
 use std::cell::RefCell;
 use std::rc::Rc;
 

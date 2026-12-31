@@ -2,10 +2,10 @@
 //! The `_dev` calls keep every value on the device; the others upload their input and download their
 //! result, for checks. The weights of every mixer used stay on the device.
 
-use crate::hc::HcMix;
 use crate::hip::{DevBuf, Gpu, Kernel, LayerOut, T_MAX};
-use crate::model::Model;
 use crate::quant::Format;
+use crate::qwen4::hc::HcMix;
+use crate::qwen4::model::Model;
 use std::collections::HashMap;
 
 /// A layer input ([t][n_embd]) quantized on the device: for a Q8_0 product (q0, d0) and for a Q6_K product (qk, dk).

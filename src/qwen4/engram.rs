@@ -3,8 +3,8 @@
 //! convolution over the values of earlier tokens.
 //! Mirrors llm_graph_input_qwen4exp_ple::set_input() and build_ple() in llama.cpp's src/models/qwen4exp.cpp.
 
-use crate::attn::matvec_bf16;
-use crate::model::{EngramWeights, Hparams};
+use crate::qwen4::attn::matvec_bf16;
+use crate::qwen4::model::{EngramWeights, Hparams};
 
 /// What the earlier tokens left behind.
 pub struct EngramState {

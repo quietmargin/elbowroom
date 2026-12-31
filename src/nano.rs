@@ -1,11 +1,11 @@
 //! Mistral 5 Nano (`nemochonk`): its sizes, its weights as views of the GGUF, and its forward pass in f64 on
-//! the host. The pass is the description the kernels are to be built from and checked against, as exact.rs is for Qwen4.
+//! the host. The pass is the description the kernels are to be built from and checked against, as qwen4/exact.rs is for Qwen4.
 //! `Rounding::None` leaves out what llama.cpp rounds on the way; `Rounding::Llama` rounds the input of a quantized
 //! product and the kept keys and values as llama.cpp's processor code does.
 
-use crate::exact::{dot, layer_norm, par_map, rms_norm, sigmoid, stream_norm, Math, Rounding};
 use crate::gguf::{Gguf, Value};
 use crate::quant::{Format, Matrix};
+use crate::qwen4::exact::{dot, layer_norm, par_map, rms_norm, sigmoid, stream_norm, Math, Rounding};
 
 const ARCH: &str = "nemochonk";
 /// Updates of the recurrent state per token.

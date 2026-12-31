@@ -1,8 +1,8 @@
 //! Text generation at temperature 0 on the GPU, and the comparison of its text with another engine's.
 
-use crate::forward::{Forward, GpuForward};
 use crate::gguf::{Gguf, Value};
-use crate::model::Model;
+use crate::qwen4::forward::{Forward, GpuForward};
+use crate::qwen4::model::Model;
 use crate::sample::{SampleOpts, Sampler};
 use crate::tokenizer::Tokenizer;
 use std::io::Write;

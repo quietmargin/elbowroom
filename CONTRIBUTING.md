@@ -55,7 +55,7 @@ target/dump-ref "$MODEL" ref/prompt.txt ref/batch --names all
 target/release/elbowroom check-hc "$MODEL" ref/batch --gpu
 ```
 
-`exact` checks single layers without a dump, against our own exact pass (`check-parts`). The checks above remain as the comparison with code that is not ours, for a port to another model. For whole passes `exact` does without llama.cpp because `tests/exact/` keeps how far llama.cpp was from the exact result on one prompt. If `src/exact.rs` changes its results or a quant is added, write the file anew, from a dump with less in it:
+`exact` checks single layers without a dump, against our own exact pass (`check-parts`). The checks above remain as the comparison with code that is not ours, for a port to another model. For whole passes `exact` does without llama.cpp because `tests/exact/` keeps how far llama.cpp was from the exact result on one prompt. If `src/qwen4/exact.rs` changes its results or a quant is added, write the file anew, from a dump with less in it:
 
 ```sh
 target/dump-ref "$MODEL" tests/exact/prompt.txt ref/exact --steps --names l_last,result_norm
@@ -126,7 +126,7 @@ tools/check.sh gate base.bin
 ## Good first jobs
 
 - **R9700 or another 32 GB RDNA 4 card:** run it and tell us. The order we would try things in is at the end of [FINDINGS.md](docs/FINDINGS.md).
-- **Stop the bank at 256 slots per layer.** Given more memory than all experts need (above 32 GB), it goes on reserving slots nothing will use. `GpuForward::settle` in `src/forward.rs`.
+- **Stop the bank at 256 slots per layer.** Given more memory than all experts need (above 32 GB), it goes on reserving slots nothing will use. `GpuForward::settle` in `src/qwen4/forward.rs`.
 - **Give back the RAM copy** of the experts once every one of them is on the card.
 - **RDNA 3 and RDNA 2:** see [PORTING.md](docs/PORTING.md).
 

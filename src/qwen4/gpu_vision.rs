@@ -4,7 +4,7 @@
 
 use crate::gguf::Gguf;
 use crate::hip::{DevBuf, Gpu, Kernel};
-use crate::vision::{patch_order, rope_table, Linear, Norm, Vision};
+use crate::qwen4::vision::{patch_order, rope_table, Linear, Norm, Vision};
 
 struct Lin {
     w: DevBuf<u16>,

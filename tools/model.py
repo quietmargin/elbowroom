@@ -139,7 +139,7 @@ def find_first(where, quants):
 
 
 def quant_of(tensors):
-    """Which of QUANTS has these types; the engine's own rule is in `experts` of src/model.rs."""
+    """Which of QUANTS has these types; the engine's own rule is in `experts` of src/qwen4/model.rs."""
     named = lambda types: ', '.join(sorted(TYPES.get(t, f'type {t}') for t in types))
     part = lambda name: {tensors.get(f'blk.{il}.ffn_{name}_exps.weight') for il in range(LAYERS)}
     gate_up, down = part('gate') | part('up'), part('down')

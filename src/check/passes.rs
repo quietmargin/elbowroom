@@ -1,10 +1,10 @@
 //! The whole pass: against llama.cpp's logits, and both against a pass in 64-bit arithmetic.
 
 use super::{argmax, softmax64, step_tokens, Worst};
-use crate::forward::{Forward, GpuForward, HostForward};
 use crate::gguf::Gguf;
-use crate::model::Model;
 use crate::quant::matvec_q8_0;
+use crate::qwen4::forward::{Forward, GpuForward, HostForward};
+use crate::qwen4::model::Model;
 use crate::refdump::Dump;
 use std::path::Path;
 
@@ -159,7 +159,7 @@ impl Reference {
 /// the f64 pass than llama.cpp, see `MAX_FIRST`. In place of the dump it takes a file of `Reference`, which `save`
 /// writes from a dump of text.
 pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, save: Option<&str>, llama_rounding: bool, on_gpu: bool) -> Result<(), String> {
-    use crate::exact::{Exact, Rounding};
+    use crate::qwen4::exact::{Exact, Rounding};
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
     let hp = &m.hp;
@@ -350,7 +350,7 @@ pub fn check_exact(model_path: &str, dump_dir: &str, batch_dir: Option<&str>, sa
     let theirs: Vec<Vec<Option<f64>>> = match &reference {
         Some(r) => r.distances.iter().map(|d| d.iter().map(|x| Some(*x)).collect()).collect(),
         None => {
-            let of_cell = |(got, want): (&Got, &crate::exact::ExactStep)| {
+            let of_cell = |(got, want): (&Got, &crate::qwen4::exact::ExactStep)| {
                 got.layers.iter().zip(&want.layers).map(|(g, w)| (g.len() == wide).then(|| rel(g, w).max(1e-12))).collect()
             };
             all[0].1.iter().zip(&want).map(of_cell).collect()

@@ -1,20 +1,20 @@
 //! One kind of layer at a time against a dump from llama.cpp, and the choice of attention blocks, card against host.
 
 use super::{argmax, step_tokens, Worst, COARSE, FINE, PIECES};
-use crate::attn::{self, AttnState};
-use crate::engram::{self, EngramState};
-use crate::ffn;
-use crate::gdn::{self, GdnState};
 use crate::gguf::Gguf;
-use crate::gpu_attn::{AttnKernels, GpuAttn};
-use crate::gpu_engram::{EngramKernels, GpuEngram};
-use crate::gpu_ffn::{FfnKernels, GpuFfn};
-use crate::gpu_gdn::{GdnKernels, GpuGdn};
-use crate::gpu_hc::GpuHc;
-use crate::hc::{self, HcMix};
 use crate::hip::Gpu;
-use crate::model::{HcWeights, Model};
 use crate::quant::matvec_q8_0;
+use crate::qwen4::attn::{self, AttnState};
+use crate::qwen4::engram::{self, EngramState};
+use crate::qwen4::ffn;
+use crate::qwen4::gdn::{self, GdnState};
+use crate::qwen4::gpu_attn::{AttnKernels, GpuAttn};
+use crate::qwen4::gpu_engram::{EngramKernels, GpuEngram};
+use crate::qwen4::gpu_ffn::{FfnKernels, GpuFfn};
+use crate::qwen4::gpu_gdn::{GdnKernels, GpuGdn};
+use crate::qwen4::gpu_hc::GpuHc;
+use crate::qwen4::hc::{self, HcMix};
+use crate::qwen4::model::{HcWeights, Model};
 use crate::refdump::Dump;
 use std::path::Path;
 
@@ -457,7 +457,7 @@ pub fn check_pick() -> Result<(), String> {
                     let pos = n_pools * ratio - 1 + (next() as usize % ratio);
                     // the kernel takes -0 and +0 as equal, `select` orders them
                     let plain: Vec<f32> = scores.iter().map(|s| s + 0.0).collect();
-                    let want = crate::attn::select(&plain, pos, ratio, n_keep * ratio);
+                    let want = crate::qwen4::attn::select(&plain, pos, ratio, n_keep * ratio);
                     let (dev, cells) = (gpu.upload(&scores)?, gpu.alloc::<i32>(want.len())?);
                     let n = gpu.idx_cells(&k, &dev, n_keep, ratio, pos, &cells)?;
                     gpu.sync()?;

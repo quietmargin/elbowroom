@@ -1,9 +1,9 @@
 //! The engram lookup on the GPU with the plain kernels. The table is far too large for the card:
 //! the host hashes the tokens, reads the rows from the mapped file and uploads them.
 
-use crate::engram::{rows, EngramOut, EngramState};
 use crate::hip::{DevBuf, Gpu, Kernel, Ring, T_MAX};
-use crate::model::{EngramWeights, Model};
+use crate::qwen4::engram::{rows, EngramOut, EngramState};
+use crate::qwen4::model::{EngramWeights, Model};
 
 pub struct EngramKernels {
     mv_bf16: Kernel,

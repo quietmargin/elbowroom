@@ -1,21 +1,22 @@
 //! The image encoder, and prompts with an image.
 
 use super::{argmax, softmax64, Worst};
-use crate::attn::{self, AttnState};
-use crate::engram::{self, EngramState};
-use crate::forward::{Forward, GpuForward, HostForward};
 use crate::gguf::Gguf;
 use crate::hip::Gpu;
-use crate::model::Model;
 use crate::quant::matvec_q8_0;
+use crate::qwen4::attn::{self, AttnState};
+use crate::qwen4::engram::{self, EngramState};
+use crate::qwen4::forward::{Forward, GpuForward, HostForward};
+use crate::qwen4::model::Model;
 use crate::refdump::Dump;
 use std::path::Path;
 
 /// The vision encoder on the host against a dump of llama.cpp's (`tools/dump-vision.cpp`), tensor by tensor.
 /// Each tensor is the encoder's own, so an error early on shows in all that follow; with `from_dump` every
 /// tensor is replaced by the dump's after it is compared, so each line is one piece alone.
-pub fn check_vision(mmproj: &str, image: &str, dump_dir: &str, rounding: crate::vision::Rounding, from_dump: bool) -> Result<(), String> {
-    use crate::{image, vision};
+pub fn check_vision(mmproj: &str, image: &str, dump_dir: &str, rounding: crate::qwen4::vision::Rounding, from_dump: bool) -> Result<(), String> {
+    use crate::image;
+    use crate::qwen4::vision;
     let g = Gguf::open(Path::new(mmproj))?;
     let prep = image::Prep::from_gguf(&g)?;
     let vis = vision::Vision::from_gguf(&g)?;
@@ -69,7 +70,8 @@ const VISION_MAX_RMS: f64 = 0.03;
 
 /// The vision encoder on the GPU against the host's with the kernels' rounding, tensor by tensor, and its time.
 pub fn check_vision_gpu(mmproj: &str, image: &str, dumps: &[String]) -> Result<(), String> {
-    use crate::{gpu_vision::GpuVision, image, vision};
+    use crate::image;
+    use crate::qwen4::{gpu_vision::GpuVision, vision};
     let g = Gpu::new()?;
     let file = Gguf::open(Path::new(mmproj))?;
     let prep = image::Prep::from_gguf(&file)?;
@@ -144,7 +146,8 @@ pub fn check_vision_gpu(mmproj: &str, image: &str, dumps: &[String]) -> Result<(
 
 /// The rows the engine's own encoder makes of an image file, with their grid: columns and rows.
 pub fn encode_image(mmproj: &str, image: &str) -> Result<(Vec<f32>, usize, usize), String> {
-    use crate::{gpu_vision::GpuVision, image, vision};
+    use crate::image;
+    use crate::qwen4::{gpu_vision::GpuVision, vision};
     let g = Gpu::new()?;
     let file = Gguf::open(Path::new(mmproj))?;
     let prep = image::Prep::from_gguf(&file)?;
@@ -435,7 +438,7 @@ pub fn check_image_attn(model_path: &str, dump_dir: &str) -> Result<(), String> 
             let pooled = dmp.load(&file("indexer_pool_k_new"), di)?;
             let mut n_pooled = 0;
             for r in 0..count {
-                let at = if image { crate::forward::row_pos(p, nx, r) } else { [p; 3] };
+                let at = if image { crate::qwen4::forward::row_pos(p, nx, r) } else { [p; 3] };
                 let out = attn::step_at(hp, &w, &mut st, x.col(r), at);
                 let ws = &mut worst[part];
                 ws[0].add(&out.q, q.col(r));

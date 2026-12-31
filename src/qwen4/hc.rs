@@ -3,8 +3,8 @@
 //! scatter weights; the combine step adds the layer's output back to every stream with its own weight.
 //! Mirrors build_hc_mix() and build_hc_combine() in llama.cpp's src/models/qwen4exp.cpp.
 
-use crate::model::{HcWeights, Hparams};
 use crate::quant::matvec_q8_0;
+use crate::qwen4::model::{HcWeights, Hparams};
 
 /// What a mixer makes of the streams.
 pub struct HcMix {

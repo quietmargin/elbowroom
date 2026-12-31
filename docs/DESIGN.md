@@ -47,13 +47,13 @@ The reference is the exact result: a pass in 64-bit arithmetic over the weights 
 | `src/hip/` | the only place that calls the HIP runtime: the card in `mod.rs`, buffers in `memory.rs`, argument checks in `args.rs`, and a typed wrapper per kernel in files named as those of `kernels/` |
 | `src/system/` | what the engine asks of the operating system and the graphics driver: the room on the card in `card.rs`, the mapping of the model file in `file.rs` (with `hip/` the only place with `unsafe` code), printed figures in `process.rs`. `simulated.rs` has drivers that are not there, for tests |
 | `kernels/` | the kernels, a file per kind of layer; `kernels.hip` includes them all, `common.hip` has what they share |
-| `src/forward.rs` | the forward pass: steps, reads, rollback, elastic memory |
+| `src/qwen4/forward.rs` | the forward pass: steps, reads, rollback, elastic memory |
 | `src/draft_list.rs` | which tokens a draft may pick from |
 | `src/bank.rs` | the expert bank, one per size of expert |
 | `src/give_back.rs` | the rule for giving card memory to other programs: the room on the card in, a size out |
 | `src/quant.rs` | the formats of the weights, unpacked on the host |
-| `src/gpu_*.rs` | the layers on the card |
-| `src/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels |
-| `src/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
+| `src/qwen4/gpu_*.rs` | the layers on the card |
+| `src/qwen4/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels |
+| `src/qwen4/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
 | `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

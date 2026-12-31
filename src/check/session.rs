@@ -1,10 +1,10 @@
 //! The engine against itself: the same prompt read again, and the image encoder fetched on demand.
 
 use super::argmax;
-use crate::forward::{Forward, GpuForward};
 use crate::gguf::Gguf;
 use crate::hip::Gpu;
-use crate::model::Model;
+use crate::qwen4::forward::{Forward, GpuForward};
+use crate::qwen4::model::Model;
 use std::path::Path;
 
 /// What one run of `check_ondemand` leaves to compare.
@@ -36,7 +36,7 @@ fn ondemand_session(
     hold: bool,
     n: usize,
 ) -> Result<Session, String> {
-    use crate::{gpu_vision::GpuVision, vision::Vision};
+    use crate::qwen4::{gpu_vision::GpuVision, vision::Vision};
     let vis = Vision::for_card(file)?;
     let work = images.iter().map(|(_, w, h)| GpuVision::work_bytes(&vis, *w, *h)).max().unwrap_or(0);
     let mut f = GpuForward::new_elastic(m, 16384, budget + if hold { GpuVision::weight_bytes(file, &vis)? + work } else { 0 }, pin)?;
@@ -126,7 +126,8 @@ pub fn check_repeat(
     n_reply: usize,
     n_ctx: usize,
 ) -> Result<(), String> {
-    use crate::{gpu_vision::GpuVision, image, vision::Vision};
+    use crate::image;
+    use crate::qwen4::{gpu_vision::GpuVision, vision::Vision};
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
     let text = std::fs::read_to_string(tokens_path).map_err(|e| format!("{tokens_path}: {e}"))?;
@@ -232,7 +233,8 @@ pub fn check_repeat(
 /// the same session with the encoder on the card throughout and the budget raised by what it takes
 /// (`alone`: without that second session, which needs the memory for both).
 pub fn check_ondemand(model_path: &str, mmproj: &str, prompt: &str, images: &[String], vram: usize, pin: bool, n: usize, alone: bool) -> Result<(), String> {
-    use crate::{gpu_vision::GpuVision, image, vision::Vision};
+    use crate::image;
+    use crate::qwen4::{gpu_vision::GpuVision, vision::Vision};
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
     let tok = crate::tokenizer::Tokenizer::from_gguf(&g)?;

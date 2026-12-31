@@ -5,7 +5,7 @@
 //! the one with the largest age / 2^class. Experts of the current step are never victims.
 
 use crate::hip::{DevBuf, Gpu, Kernel, Pinned, Shared};
-use crate::model::FfnWeights;
+use crate::qwen4::model::FfnWeights;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;

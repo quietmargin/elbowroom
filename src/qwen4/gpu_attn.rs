@@ -2,10 +2,10 @@
 //! intermediate value stay on the device. While all complete blocks fit under the limit, the layer reads
 //! every cell and the host is not involved; past it, the host reads the block scores back and picks the cells.
 
-use crate::attn::AttnOut;
-use crate::gpu_hc::MixedQ;
 use crate::hip::{DevBuf, Gpu, Kernel, T_MAX};
-use crate::model::Model;
+use crate::qwen4::attn::AttnOut;
+use crate::qwen4::gpu_hc::MixedQ;
+use crate::qwen4::model::Model;
 
 pub struct AttnKernels {
     mv_bf16: Kernel,

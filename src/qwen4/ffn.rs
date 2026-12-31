@@ -2,8 +2,8 @@
 //! each is a gated two-matrix network, and one shared expert with its own gate runs for every token.
 //! Mirrors build_layer_ffn() in llama.cpp's src/models/qwen4exp.cpp and build_moe_ffn() in src/llama-graph.cpp.
 
-use crate::model::{FfnWeights, Hparams};
 use crate::quant::{matvec_k, matvec_q8_0, Matrix};
+use crate::qwen4::model::{FfnWeights, Hparams};
 
 /// The layer's output and the intermediate values a check compares.
 pub struct FfnOut {

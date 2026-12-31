@@ -2,15 +2,15 @@
 //! exact pass had, so what the layers before did to it hides nothing. No dump and no llama.cpp needed.
 
 use super::{argmax, COARSE, FINE, PIECES};
-use crate::exact::{Exact, LayerIo, LongRead, Rounding};
 use crate::gguf::Gguf;
-use crate::gpu_attn::{AttnKernels, AttnWide, GpuAttn};
-use crate::gpu_engram::{EngramKernels, GpuEngram};
-use crate::gpu_ffn::{FfnKernels, GpuFfn};
-use crate::gpu_gdn::{GdnKernels, GpuGdn};
-use crate::gpu_hc::GpuHc;
 use crate::hip::Gpu;
-use crate::model::Model;
+use crate::qwen4::exact::{Exact, LayerIo, LongRead, Rounding};
+use crate::qwen4::gpu_attn::{AttnKernels, AttnWide, GpuAttn};
+use crate::qwen4::gpu_engram::{EngramKernels, GpuEngram};
+use crate::qwen4::gpu_ffn::{FfnKernels, GpuFfn};
+use crate::qwen4::gpu_gdn::{GdnKernels, GpuGdn};
+use crate::qwen4::gpu_hc::GpuHc;
+use crate::qwen4::model::Model;
 use std::path::Path;
 
 /// The relative RMS distance of `got` from `want`.
@@ -276,7 +276,7 @@ fn long_attention(gpu: &Gpu, m: &Model, io: &[Vec<LayerIo>], other_choice: &mut 
             xs.extend(row(a).iter().zip(row(b)).map(|(x, y)| x * part + y * (1.0 - part)));
         }
         let image = nth % 2 == 1;
-        let at: Vec<[u32; 3]> = (0..n).map(|i| if image { crate::forward::row_pos(5, 48, i) } else { [i as u32; 3] }).collect();
+        let at: Vec<[u32; 3]> = (0..n).map(|i| if image { crate::qwen4::forward::row_pos(5, 48, i) } else { [i as u32; 3] }).collect();
         let want = Exact::long_attention(m, Rounding::Engine, il, &xs, &at, LONG_READS)?;
 
         let mut dev = GpuAttn::new(gpu, m, il, n, n)?;

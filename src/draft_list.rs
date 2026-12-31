@@ -6,7 +6,8 @@
 
 use std::collections::HashSet;
 
-use crate::{model::Model, tokenizer::Tokenizer};
+use crate::qwen4::model::Model;
+use crate::tokenizer::Tokenizer;
 
 /// The scripts that get their tokens added, by the codepoints of their letters. Latin is not among them: the
 /// first tokens have the common words, and measured on German and French the rest cost more than they gained.

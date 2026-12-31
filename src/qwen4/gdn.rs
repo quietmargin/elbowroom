@@ -2,8 +2,8 @@
 //! It has no KV cache: what it remembers is a short convolution history and one matrix per head.
 //! Mirrors build_layer_attn_linear() in llama.cpp's src/models/qwen4exp.cpp and ggml's gated_delta_net op.
 
-use crate::model::{GdnWeights, Hparams};
 use crate::quant::matvec_q8_0;
+use crate::qwen4::model::{GdnWeights, Hparams};
 
 /// What one layer carries from token to token.
 pub struct GdnState {

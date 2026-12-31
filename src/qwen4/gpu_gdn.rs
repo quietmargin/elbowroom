@@ -1,10 +1,10 @@
 //! One delta-net layer on the GPU with the plain kernels. The convolution history, the state matrices and
 //! every intermediate value stay on the device; `step` downloads them for a check.
 
-use crate::gdn::GdnOut;
-use crate::gpu_hc::MixedQ;
 use crate::hip::{DevBuf, Gpu, Kernel, Ring, T_MAX};
-use crate::model::Model;
+use crate::qwen4::gdn::GdnOut;
+use crate::qwen4::gpu_hc::MixedQ;
+use crate::qwen4::model::Model;
 
 pub struct GdnKernels {
     quant: Kernel,

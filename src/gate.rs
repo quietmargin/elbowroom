@@ -8,10 +8,10 @@
 //! per vocabulary entry (padded to an even count); log p = scale * u16 + lowest.
 //! Every chunk starts from an empty context.
 
-use crate::exact::{Exact, Rounding};
-use crate::forward::{Forward, GpuForward, HostForward};
 use crate::gguf::Gguf;
-use crate::model::Model;
+use crate::qwen4::exact::{Exact, Rounding};
+use crate::qwen4::forward::{Forward, GpuForward, HostForward};
+use crate::qwen4::model::Model;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
