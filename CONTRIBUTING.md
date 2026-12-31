@@ -10,7 +10,7 @@ If replies look wrong, add the lines the server printed for that request. **Read
 
 ## The three rules
 
-1. **Accuracy is not traded for speed.** llama.cpp is the reference. A change that alters results must pass the accuracy gate, and the change of text is stated in the pull request.
+1. **Accuracy is not traded for speed.** The exact result, a pass in 64-bit arithmetic over the stored weights, is the reference. A change that alters results must pass the accuracy gate, and the change of text is stated in the pull request.
 2. **Reading in one piece and going token by token give the same bits.** `check-wide` says whether they do.
 3. **Room for the desktop is the point.** Nothing may go over the memory limit the user set, not even for a moment.
 
@@ -24,8 +24,8 @@ tools/check.sh quick                     # about two minutes: unit tests, the ca
 tools/check.sh exact                     # about two minutes: is every part of every layer right, and the engine as near to the exact result as llama.cpp? Needs no llama.cpp
 tools/check.sh speed [llama.cpp folder]  # gdepth: tokens/s over code, prose and reasoning
 tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
-tools/check.sh gate <base file>          # accuracy against llama.cpp, see below
-tools/check.sh gate-exact <exact> <rounded>  # the same without llama.cpp
+tools/check.sh gate-exact <exact> <rounded>  # the accuracy gate, see below
+tools/check.sh gate <base file>          # the same figures against llama.cpp, for information
 ```
 
 Run `quick` before every pull request, and `exact` and `speed` as well if you touched the forward pass or a kernel. Stop the server first: two copies do not fit on one card.
@@ -64,44 +64,7 @@ target/release/elbowroom check-exact "$MODEL" ref/exact --save=tests/exact/q6.tx
 
 ### The accuracy gate
 
-It compares the engine with llama.cpp on 24,564 positions of `tests/gate-text.txt`.
-
-| limit, for this text at Q6 only | to pass |
-|---|--:|
-| mean KL divergence | at most 0.045 |
-| same top token | at least 94% |
-
-First llama.cpp writes its side, on any card or backend it supports, or on the CPU: the build of `tools/setup-llama.sh` took about 20 seconds for each of the 12 chunks on a 16-core processor. Then the gate runs, about 20 minutes on an RX 9070 XT:
-
-```sh
-. ./elbowroom.conf
-"$LLAMA_BIN"/llama-perplexity -m "$MODEL" -f tests/gate-text.txt -c 4096 --chunks 12 -b 4096 -ub 1024 \
-  -ngl 99 -cmoe -ot per_layer_token_embd=CPU --kl-divergence-base base.bin
-tools/check.sh gate base.bin
-```
-
-`base.bin` is 12 GB. `-cmoe` and `-ot` keep the experts and the lookup table in RAM, so this fits a small card. The gate goes one token at a time, so run `quick` first: it shows that prompt reading gives the same bits.
-
-**What to expect.** The same measure on this text:
-
-| compared | mean KL | same top token |
-|---|--:|--:|
-| llama.cpp with `-ub 1024` and with `-ub 256` | 0.038 | 95.1% |
-| llama.cpp and Elbowroom, by llama.cpp build and `-ub` | 0.041 to 0.043 | 94.9 to 95.0% |
-| the same with Q5 | 0.041 | 94.9% |
-| the same with Q5 and the lookup table of Q6 | 0.042 | 95.1% |
-| the same with Q4 | 0.043 | 94.7% |
-| the same with Q4 and the lookup table of Q6 | 0.043 | 94.8% |
-
-Harmless changes, such as another order of sums, have moved the engine's figure by up to 0.001, and the choice of llama.cpp file by up to 0.002. A port that lands just above the limit is not wrong for that alone: make both files on your own hardware, and say in the pull request where the difference comes from.
-
-**For another text or quant,** make a second file with `-ub 256` and give both. The limits then come from the two files: 1.17 times their KL divergence, and one point less than their share of same top tokens.
-
-```sh
-tools/check.sh gate base.bin base-256.bin
-```
-
-**Without llama.cpp.** `write-exact` makes files of the same kind from the pass in 64-bit arithmetic. In the first nothing is rounded but the stored weights; in the second, with `--llama-rounding`, also what the engine and llama.cpp round on the way. The gate then says how wrong the engine is, not how far from another program that rounds too. The rounded pass shows what an engine without faults would reach, and gives the limits: 1.09 times its distance from the exact result, and 0.7 points less than its share of same top tokens.
+It asks how far the engine is from the exact result, on 24,564 positions of `tests/gate-text.txt`. `write-exact` makes the two files it takes, from a pass in 64-bit arithmetic. In the first nothing is rounded but the stored weights; in the second, with `--llama-rounding`, also what llama.cpp rounds on the way. The second shows what an engine that rounds like llama.cpp and has no faults would reach, and gives the limits: 1.09 times its distance from the exact result, and 0.7 points less than its share of same top tokens.
 
 ```sh
 . ./elbowroom.conf
@@ -111,15 +74,34 @@ target/release/elbowroom write-exact "$MODEL" gate.ids rounded.bin --chunks=12 -
 tools/check.sh gate-exact exact.bin rounded.bin
 ```
 
-The files are made once per model file, without the card: about 50 minutes each on a 16-core processor, 12 GB each. **Run nothing else that reads a model meanwhile, the gate least of all.** With 60 GB of RAM the two files pushed each other out of memory, and the card stood still for 28 minutes until the writer was done.
+The gate goes one token at a time, so run `quick` first: it shows that prompt reading gives the same bits. The files are made once per model file and text, without the card: about 50 minutes each on a 16-core processor, 12 GB each. **Run nothing else that reads a model meanwhile, the gate least of all.** With 60 GB of RAM the two files pushed each other out of memory, and the card stood still for 28 minutes until the writer was done.
 
-| distance from the exact result | rounded pass | Elbowroom | llama.cpp, `-ub 1024` | llama.cpp, `-ub 256` | limits |
+| distance from the exact result | rounded pass | Elbowroom | llama.cpp b13144, `-ub 1024` | llama.cpp b13144, `-ub 256` | limits |
 |---|--:|--:|--:|--:|--:|
-| Q6 | 0.0452, 94.8% | 0.0442, 94.9% | 0.0431, 95.0% | 0.0421, 94.9% | 0.0493, 94.1% |
-| Q5 | 0.0445, 94.8% | 0.0441, 94.6% | 0.0422, 94.9% | 0.0429, 94.8% | 0.0485, 94.1% |
-| Q4 | 0.0460, 94.6% | 0.0453, 94.8% | 0.0430, 94.9% | 0.0431, 94.9% | 0.0501, 93.9% |
+| Q6 | 0.0452, 94.8% | 0.0382, 95.2% | 0.0431, 95.0% | 0.0421, 94.9% | 0.0493, 94.1% |
+| Q5 | 0.0445, 94.8% | 0.0373, 95.1% | 0.0422, 94.9% | 0.0429, 94.8% | 0.0485, 94.1% |
+| Q4 | 0.0460, 94.6% | 0.0386, 95.0% | 0.0430, 94.9% | 0.0431, 94.9% | 0.0501, 93.9% |
 
-The standard error of the engine's KL is 0.001. This gate is no sharper than the one above: a small fault in one kind of layer passes both, and `check-parts` is for those.
+The standard error of the engine's KL is 0.001. The engine is below its rounded pass because it gives the mixes 16-bit inputs, so a fault has to use up that lead first. A small fault in one kind of layer can pass the gate; `check-parts` is for those.
+
+**Beside llama.cpp.** The gate was once the distance from llama.cpp, and that was a mistake: it rewards rounding the way llama.cpp does, right or wrong. The 16-bit inputs of the mixes brought the engine nearer to the exact result and further from llama.cpp:
+
+| KL from llama.cpp b13144, `-ub 1024` | Elbowroom before | Elbowroom now | exact result | old limit |
+|---|--:|--:|--:|--:|
+| Q6 | 0.041 to 0.043 | 0.0470 | 0.0439 | 0.0450 |
+| Q5 | 0.041 | 0.0466 | 0.0419 | 0.0439 |
+| Q4 | 0.043 | 0.0484 | 0.0434 | 0.0449 |
+
+The comparison is still worth having for a new model: a misreading of the model that the engine and our exact pass share shows only beside code that is not ours. It gives figures and no verdict. llama.cpp writes its side on any backend, or on the CPU, where the build of `tools/setup-llama.sh` took about 20 seconds for each of the 12 chunks:
+
+```sh
+. ./elbowroom.conf
+"$LLAMA_BIN"/llama-perplexity -m "$MODEL" -f tests/gate-text.txt -c 4096 --chunks 12 -b 4096 -ub 1024 \
+  -ngl 99 -cmoe -ot per_layer_token_embd=CPU --kl-divergence-base base.bin
+tools/check.sh gate base.bin
+```
+
+`base.bin` is 12 GB. `-cmoe` and `-ot` keep the experts and the lookup table in RAM, so this fits a small card. `elbowroom base-kl exact.bin base.bin` says how far llama.cpp itself is from the exact result.
 
 ### Other tools
 
@@ -134,7 +116,7 @@ The standard error of the engine's KL is 0.001. This gate is no sharper than the
 | `ELBOW_ROUTE_LOG=<file>`, then `bank-replay <file>` | what another number of slots or another cache rule would copy, without running the model |
 | `check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram` | one kind of layer against a dump from llama.cpp (`tools/dump-ref.cpp`) |
 | `tools/compare-kernels.py <commit>` | which kernels compile to other machine code than at a commit; for moved code and ports. Needs no card |
-| `check-parts` | the first half of `tools/check.sh exact`: every part of every layer alone, card against 64-bit arithmetic, each given the exact input, so that a small fault in any layer shows. With attention past 2,048 tokens, where the card chooses what to read. Not the image encoder, not the draft block |
+| `check-parts` | the first half of `tools/check.sh exact`: every part of every layer alone, card against 64-bit arithmetic, each given the exact input, so that a small fault in any layer shows. With attention past 2,048 tokens, where the card chooses what to read. Of the draft block only its mixes; not the image encoder |
 | `check-exact` | the second half of `tools/check.sh exact`: the engine and llama.cpp against a pass in 64-bit arithmetic, on a file of `tests/exact/` or on a dump of a prompt with 30 tokens of text or more; fewer give no verdict. Fails if the engine is clearly further from it than llama.cpp. A small fault in a later layer, such as attention, does not show here: `check-parts` is for those |
 | `check-forward`, `check-image` | the whole pass, or a prompt with an image, beside llama.cpp's. They only report the distance, but `check-image --gpu` fails if an image read at once and in steps leaves different bits |
 | `bench-launch`, `bench-merge`, `bench-overlap`, `bench-free` | what the card itself costs: a launch, a merge, a copy beside a product, a freed buffer. No model needed |

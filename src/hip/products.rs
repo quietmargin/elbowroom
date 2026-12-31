@@ -10,6 +10,7 @@ use crate::quant::{half, q45k_values, q6k_values, Format, Matrix, K_BLOCK};
 pub(super) struct Mvg {
     plain: [Kernel; 3],
     glu: [Kernel; 3],
+    wide: [Kernel; 3],
     parts: Kernel,
 }
 
@@ -20,6 +21,14 @@ pub(super) const Q8G_REC: usize = 544;
 const Q6G_REC: usize = 640;
 
 const Q5G_REC: usize = 608;
+
+/// The products on regrouped weights: plain, a gate and an up matrix in one, or with x in 16 bits.
+#[derive(Clone, Copy, PartialEq)]
+enum MvgKind {
+    Plain,
+    Glu,
+    Wide,
+}
 
 /// The records of the three formats; their sizes differ, which tells them apart.
 const RECORDS: [(usize, &str); 3] = [(Q8G_REC, "q8_0"), (Q6G_REC, "q6_k"), (Q5G_REC, "q5_k")];
@@ -256,7 +265,33 @@ impl Gpu {
         y_stride: usize,
     ) -> Result<(), String> {
         need(y_stride >= n_out && n_tok >= 1 && y.len >= (n_tok - 1) * y_stride + n_out, "mvg_q8_0: output too small")?;
-        self.mvg_launch(false, w, n_in, n_out, xq, xd, y, scale, silu_rows, n_tok, x_stride, y_stride)
+        self.mvg_launch(MvgKind::Plain, w, n_in, n_out, xq, xd, y, scale, silu_rows, n_tok, x_stride, y_stride)
+    }
+
+    /// Activations in 16 bits for `mvg_q16`: `q` has two bytes a value.
+    pub fn quant_q16(&self, k: &Kernel, x: &DevBuf<f32>, n: usize, q: &DevBuf<i8>, d: &DevBuf<f32>) -> Result<(), String> {
+        need(n.is_multiple_of(32) && n <= x.len && 2 * n <= q.len && n / 32 <= d.len, "quant_q16: size mismatch")?;
+        // SAFETY: the parameters of elb_quant_q16 in order, sizes checked above.
+        unsafe { self.launch(k, (n as u32).div_ceil(256), 256, &args![x.arg(), (n / 32) as i32, q.arg(), d.arg()]) }
+    }
+
+    /// `mvg_q8_0` for x as `quant_q16` writes it: more exact, and dearer when many tokens are read at once.
+    pub fn mvg_q16(
+        &self,
+        w: &DevBuf<u8>,
+        n_in: usize,
+        n_out: usize,
+        xq: &DevBuf<i8>,
+        xd: &DevBuf<f32>,
+        y: &DevBuf<f32>,
+        scale: f32,
+        silu_rows: usize,
+        n_tok: usize,
+        x_stride: usize,
+        y_stride: usize,
+    ) -> Result<(), String> {
+        need(y_stride >= n_out && n_tok >= 1 && y.len >= (n_tok - 1) * y_stride + n_out, "mvg_q16: output too small")?;
+        self.mvg_launch(MvgKind::Wide, w, n_in, n_out, xq, xd, y, scale, silu_rows, n_tok, x_stride, y_stride)
     }
 
     /// `mvg_q8_0` with scale 1 for two or three matrices of one x that lie end to end in `w`: `parts` has each
@@ -330,7 +365,7 @@ impl Gpu {
         x_stride: usize,
     ) -> Result<(), String> {
         need(n_ff.is_multiple_of(8) && out.len >= n_tok * n_ff, "mvg_glu_q8_0: output too small")?;
-        self.mvg_launch(true, w, n_in, 2 * n_ff, xq, xd, out, 1.0, 0, n_tok, x_stride, n_ff)
+        self.mvg_launch(MvgKind::Glu, w, n_in, 2 * n_ff, xq, xd, out, 1.0, 0, n_tok, x_stride, n_ff)
     }
 
     /// The kernels for records of `bytes`, see `regrouped`.
@@ -346,14 +381,14 @@ impl Gpu {
                     self.kernel(&format!("elb_mvgs{tag}_{fmt}"))?,
                 ])
             };
-            *held = Some(Mvg { plain: three("")?, glu: three("_glu")?, parts: self.kernel(&format!("elb_mvgsp_{fmt}"))? });
+            *held = Some(Mvg { plain: three("")?, glu: three("_glu")?, wide: three("_wide")?, parts: self.kernel(&format!("elb_mvgsp_{fmt}"))? });
         }
         Ok(held)
     }
 
     fn mvg_launch(
         &self,
-        glu: bool,
+        kind: MvgKind,
         w: &DevBuf<u8>,
         n_in: usize,
         n_out: usize,
@@ -371,14 +406,19 @@ impl Gpu {
         let bytes = regrouped(w.len, n_rg * n_blk)?;
         need(n_tok >= 1 && x_stride.is_multiple_of(32) && x_stride >= n_in, "mvg_q8_0: bad stride")?;
         let last = n_tok - 1;
-        need(xq.len >= last * x_stride + n_in && xd.len >= (last * x_stride + n_in) / 32, "mvg_q8_0: vector size mismatch")?;
+        let per_value = if kind == MvgKind::Wide { 2 } else { 1 };
+        need(xq.len >= per_value * (last * x_stride + n_in) && xd.len >= (last * x_stride + n_in) / 32, "mvg_q8_0: vector size mismatch")?;
         let held = self.mvg_held(bytes)?;
         let k = held.as_ref().expect("`mvg_held` fills it");
-        let k = if glu { &k.glu } else { &k.plain };
+        let k = match kind {
+            MvgKind::Plain => &k.plain,
+            MvgKind::Glu => &k.glu,
+            MvgKind::Wide => &k.wide,
+        };
         let (ni, no, silu, nt, xs, ys) = (n_in as i32, n_out as i32, silu_rows as i32, n_tok as i32, x_stride as i32, y_stride as i32);
         let a = args![w.arg(), xq.arg(), xd.arg(), y.arg(), ni, no, scale, silu, nt, xs, ys];
         if n_tok <= 16 {
-            // SAFETY: the parameters of elb_mvgs_* and elb_mvgs_glu_* in order, sizes checked above.
+            // SAFETY: the parameters of elb_mvgs*_* in order, sizes checked above.
             return unsafe { self.launch(&k[2], n_rg as u32, (n_in / Q8G_SEG) as u32, &a) };
         }
         // two groups of tokens a wave where that leaves the device 32 blocks (timed on gfx1201)

@@ -107,7 +107,7 @@ The checks go through the engine and not around it, so they run on any backend o
 | the two known texts | may differ after a near tie |
 | the accuracy gate | must pass. It decides |
 
-The gate's file from llama.cpp can come from any of its backends. If you doubt the limits on your hardware, make two files there with different batch sizes and give the gate both, or use `gate-exact`, whose files need neither card nor llama.cpp; see [CONTRIBUTING.md](../CONTRIBUTING.md).
+The gate's two files need neither card nor llama.cpp and are the same for every backend; see [CONTRIBUTING.md](../CONTRIBUTING.md#the-accuracy-gate).
 
 **What is for AMD only outside the engine:** `build.rs` (compiles the kernels) and the ROCm part and card check of `install.sh`. A port brings its own. `run.sh` and `tools/check.sh` read the size of the card from AMD's driver; set `VRAM_MIB` in `elbowroom.conf` and they do not.
 

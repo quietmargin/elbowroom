@@ -48,17 +48,13 @@ extern "C" __global__ void elb_hc_norm(const float * __restrict__ res, const flo
     }
     const float scale = 1.0f / sqrtf(block_sum(acc, part) / (float) n_embd + eps);
     const float * g = gain + (size_t) (blockIdx.x % gain_streams) * n_embd;
-    // q, dq, if given: also written as elb_quant_q8_0 writes it; the lanes of a wave hold 32 values in a row
+    // q, dq, if given: also written as elb_quant_q16 writes it; the lanes of a wave hold 32 values in a row
     const size_t base = (size_t) blockIdx.x * n_embd;
     for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
         const float v = x[i] * scale * g[i];
         xn[base + i] = v;
         if (q) {
-            const float amax = wave_max(fabsf(v));
-            q[base + i] = (int8_t) __builtin_rintf(amax > 0.0f ? v * (127.0f / amax) : 0.0f);
-            if ((threadIdx.x & 31) == 0) {
-                dq[(base + i) >> 5] = (float) (_Float16) (amax / 127.0f);
-            }
+            put_q16(v, threadIdx.x & 31, q + ((base + i) >> 5) * 64, dq + ((base + i) >> 5));
         }
     }
 }
@@ -104,11 +100,7 @@ extern "C" __global__ void elb_hc_combine_norm(float * __restrict__ res, const f
     for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
         const float v = xs[i] * scale * g[i];
         xn[base + i] = v;
-        const float amax = wave_max(fabsf(v));
-        q[base + i] = (int8_t) __builtin_rintf(amax > 0.0f ? v * (127.0f / amax) : 0.0f);
-        if ((threadIdx.x & 31) == 0) {
-            dq[(base + i) >> 5] = (float) (_Float16) (amax / 127.0f);
-        }
+        put_q16(v, threadIdx.x & 31, q + ((base + i) >> 5) * 64, dq + ((base + i) >> 5));
     }
 }
 

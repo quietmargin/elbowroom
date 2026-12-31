@@ -21,7 +21,7 @@ Built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM and PCIe 5 
 | Context | up to 131,072 tokens |
 | Card memory | at most 14,256 MiB of 16,304 by default, less while other programs need it |
 | RAM | held in place while it runs: 24.6 GiB for the experts of Q6, 22.5 for those of Q5, 19.9 for those of Q4. The server needs up to 1.6 GiB more |
-| Accuracy | close to llama.cpp on the same files: with Q6 the same top token on 95.0% of 24,564 positions, where two batch sizes of llama.cpp agree on 95.1%; with Q5 94.9 and 95.2%, with Q4 94.7 and 95.1% |
+| Accuracy | closer than llama.cpp (b13144) to a pass in 64-bit arithmetic over the same files: with Q6 the same top token on 95.2% of 24,564 positions, llama.cpp on 95.0%; with Q5 95.1 and 94.9%, with Q4 95.0 and 94.9%. By KL divergence it is 9 to 13% closer. [How it is measured](CONTRIBUTING.md#the-accuracy-gate) |
 
 Speeds are from the machine above, with drafting on.
 

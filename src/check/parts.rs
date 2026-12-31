@@ -101,9 +101,9 @@ pub fn check_parts(model_path: &str, ids: &str) -> Result<(), String> {
     }
 
     let start = std::time::Instant::now();
-    let io = Exact::trace(&m, Rounding::Llama, &tokens)?;
+    let io = Exact::trace(&m, Rounding::Engine, &tokens)?;
     let last: Vec<Vec<f32>> = io[hp.n_layer - 1].iter().rev().take(8).map(|t| t.parts[1].sum.clone()).collect();
-    let head = Exact::head(&m, Rounding::Llama, &last)?;
+    let head = Exact::head(&m, Rounding::Engine, &last)?;
     println!("{} tokens through the exact pass, rounded where the engine rounds: {:.0} s", tokens.len(), start.elapsed().as_secs_f64());
 
     let mut pieces = hyper_connections(&m, &tokens, &io, &last, &head)?;
@@ -163,8 +163,22 @@ fn hyper_connections(m: &Model, tokens: &[u32], io: &[Vec<LayerIo>], last: &[Vec
             return Err("check-parts FAILED: another top token from the same input of the output matrix".into());
         }
     }
+    // the draft block's mixes, whose weights have another format in some files
+    let mut draft = Piece::new("mix of the draft block");
+    for name in ["hc_attn", "hc_ffn", "nextn.hc_head"] {
+        let prefix = format!("blk.{}.{name}", hp.n_layer);
+        let mut v = Vec::new();
+        for (res, (mixed, inject)) in last.iter().zip(Exact::mixes(m, Rounding::Engine, &prefix, last)?) {
+            let got = hc.mix(&prefix, res)?;
+            v.push(rel(&got.mixed, &mixed));
+            if !inject.is_empty() {
+                v.push(rel(&got.inject, &inject));
+            }
+        }
+        draft.layers.push((hp.n_layer, v));
+    }
     let at = |name, v| Piece { name, layers: vec![(hp.n_layer, v)] };
-    Ok(vec![embd, mixed, inject, sum, at("mix of the output head", out), at("logits", logits)])
+    Ok(vec![embd, mixed, inject, sum, at("mix of the output head", out), draft, at("logits", logits)])
 }
 
 fn engram(gpu: &Gpu, m: &Model, tokens: &[u32], io: &[LayerIo]) -> Result<Piece, String> {
@@ -263,7 +277,7 @@ fn long_attention(gpu: &Gpu, m: &Model, io: &[Vec<LayerIo>], other_choice: &mut 
         }
         let image = nth % 2 == 1;
         let at: Vec<[u32; 3]> = (0..n).map(|i| if image { crate::forward::row_pos(5, 48, i) } else { [i as u32; 3] }).collect();
-        let want = Exact::long_attention(m, Rounding::Llama, il, &xs, &at, LONG_READS)?;
+        let want = Exact::long_attention(m, Rounding::Engine, il, &xs, &at, LONG_READS)?;
 
         let mut dev = GpuAttn::new(gpu, m, il, n, n)?;
         if image {

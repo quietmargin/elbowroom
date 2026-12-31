@@ -12,6 +12,8 @@ use crate::quant::{f16_to_f32, f32_to_f16, Format, Matrix, K_BLOCK, Q8_BLOCK, Q8
 pub enum Rounding {
     None,
     Llama,
+    /// as `Llama`, but the mixes get their inputs in 16 bits, as the kernels do
+    Engine,
 }
 
 /// What one token produced.
@@ -180,13 +182,35 @@ impl Math {
     fn kept(&self, x: f64) -> f64 {
         match self.rounding {
             Rounding::None => x,
-            Rounding::Llama => f16_to_f32(f32_to_f16(x as f32)) as f64,
+            Rounding::Llama | Rounding::Engine => f16_to_f32(f32_to_f16(x as f32)) as f64,
         }
     }
 
     fn mv_q8(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
         assert!(x.len() == w.n_in && w.fmt == Format::Q8_0);
-        let x = self.act(x, Q8_BLOCK);
+        self.product_q8(w, &self.act(x, Q8_BLOCK))
+    }
+
+    /// The product in a mix. Those of the draft block are not Q8_0 in every file.
+    fn mv_mix(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
+        let q8 = w.fmt == Format::Q8_0;
+        if self.rounding != Rounding::Engine {
+            return if q8 { self.mv_q8(w, x) } else { self.mv_k(w, x) };
+        }
+        let mut rounded = Vec::with_capacity(x.len());
+        for b in x.as_chunks::<Q8_BLOCK>().0 {
+            let step = b.iter().fold(0f64, |m, v| m.max(v.abs())) / 32639.0;
+            rounded.extend(b.iter().map(|v| if step > 0.0 { step * (v / step).round_ties_even() } else { 0.0 }));
+        }
+        if q8 {
+            self.product_q8(w, &rounded)
+        } else {
+            self.product_k(w, &rounded)
+        }
+    }
+
+    fn product_q8(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
+        assert!(x.len() == w.n_in && w.fmt == Format::Q8_0);
         par(w.n_out, self.spread, |r| {
             let mut sum = 0f64;
             for (block, xb) in w.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().zip(x.as_chunks::<Q8_BLOCK>().0) {
@@ -198,8 +222,11 @@ impl Math {
     }
 
     fn mv_k(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
+        self.product_k(w, &self.act(x, K_BLOCK))
+    }
+
+    fn product_k(&self, w: &Matrix, x: &[f64]) -> Vec<f64> {
         assert!(x.len() == w.n_in);
-        let x = self.act(x, K_BLOCK);
         // for the minimums, one per 32 values
         let sums: Vec<f64> = x.as_chunks::<32>().0.iter().map(|b| b.iter().sum()).collect();
         par(w.n_out, self.spread, |r| {
@@ -215,8 +242,7 @@ impl Math {
     /// A product with a matrix of floats; llama.cpp rounds the input of a BF16 matrix to BF16.
     fn mv_f(&self, w: &[f32], x: &[f64], bf16: bool) -> Vec<f64> {
         let n = x.len();
-        let x: Vec<f64> =
-            if bf16 && self.rounding == Rounding::Llama { x.iter().map(|v| crate::attn::to_bf16(*v as f32) as f64).collect() } else { x.to_vec() };
+        let x: Vec<f64> = if bf16 && self.rounding != Rounding::None { x.iter().map(|v| crate::attn::to_bf16(*v as f32) as f64).collect() } else { x.to_vec() };
         par(w.len() / n, self.spread, |r| sum_of(&w[r * n..(r + 1) * n], &x, |v| v as f64))
     }
 }
@@ -273,11 +299,11 @@ pub struct Exact<'a> {
 fn mix(hp: &Hparams, math: Math, w: &HcWeights, res: &[f64]) -> (Vec<f64>, Vec<f64>) {
     let (n, hc) = (hp.n_embd, hp.hc);
     let xn = stream_norm(res, &w.norm, n, hp.rms_eps as f64);
-    let mut lo = math.mv_q8(&w.down, &xn);
+    let mut lo = math.mv_mix(&w.down, &xn);
     lo.iter_mut().for_each(|v| *v /= hc as f64);
     let inject = lo.split_off(hp.hc_rank);
     lo.iter_mut().for_each(|v| *v *= sigmoid(*v));
-    let gate = math.mv_q8(&w.up, &lo);
+    let gate = math.mv_mix(&w.up, &lo);
     let mut mixed = vec![0f64; n];
     for s in 0..hc {
         for i in 0..n {
@@ -661,6 +687,16 @@ impl<'a> Exact<'a> {
             let mut mixed = mix(&m.hp, math, &w, &res).0;
             let x = round_f32(&mut mixed);
             (x, to_f32(&math.mv_q8(&output, &mixed)))
+        }))
+    }
+
+    /// The mix named `prefix` alone, see `Model::hc`: its values and scatter weights for each of `streams`.
+    pub fn mixes(m: &Model, rounding: Rounding, prefix: &str, streams: &[Vec<f32>]) -> Result<Vec<(Vec<f32>, Vec<f32>)>, String> {
+        let (w, math) = (m.hc(prefix)?, Math { rounding, spread: false });
+        Ok(par_map(streams.len(), |i| {
+            let res: Vec<f64> = streams[i].iter().map(|v| *v as f64).collect();
+            let (mixed, inject) = mix(&m.hp, math, &w, &res);
+            (to_f32(&mixed), to_f32(&inject))
         }))
     }
 

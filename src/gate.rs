@@ -20,14 +20,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 const MAGIC: &[u8; 8] = b"_logits_";
-// when the limits come from two reference files: 1.17 times their KL (0.0384 on tests/gate-text.txt at Q6, so 0.045),
-// and a point of same top tokens. Q5 in place of Q6 is well outside
-const KL_ROOM: f64 = 1.17;
-const TOP_ROOM: f64 = 1.0;
-// when they come from the exact result and the same pass with our rounding. That pass is further from the exact result
-// than llama.cpp is, so less room gives about the same limits as llama.cpp's distance with the room above
-const KL_ROOM_ROUNDED: f64 = 1.09;
-const TOP_ROOM_ROUNDED: f64 = 0.7;
+// the limits, from how far the pass with llama.cpp's rounding is from the exact result: so many times its KL, and so
+// many points less than its share of same top tokens
+const KL_ROOM: f64 = 1.09;
+const TOP_ROOM: f64 = 0.7;
 /// The chunk length of the gate's reference files.
 const EXACT_CTX: i32 = 4096;
 
@@ -204,30 +200,10 @@ pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Round
     Ok(())
 }
 
-/// The fixed limits are for tests/gate-text.txt at Q6. With `other`, a second reference file made with another batch
-/// size, they are taken from the two files, so another text or quant can be used. `rounded`: `base_path` is the exact
-/// result and `other` the same pass with `Rounding::Llama`.
-pub fn gate(
-    model_path: &str,
-    base_path: &str,
-    other: Option<&str>,
-    rounded: bool,
-    on_gpu: bool,
-    n_slots: usize,
-    max_chunks: Option<usize>,
-) -> Result<(), String> {
-    let (max_kl, min_top) = match other {
-        Some(o) => {
-            let (kl, top) = base_kl(base_path, o)?;
-            if rounded {
-                (kl * KL_ROOM_ROUNDED, top - TOP_ROOM_ROUNDED)
-            } else {
-                (kl * KL_ROOM, top - TOP_ROOM)
-            }
-        }
-        None if rounded => return Err("--rounded needs both files: the exact result and the rounded pass".into()),
-        None => (0.045, 94.0),
-    };
+/// With `rounded`, the exact pass with `Rounding::Llama`, `base_path` is the exact result and the two give the limits.
+/// Without it the figures are only reported: how far the engine is from llama.cpp says little about which is right.
+pub fn gate(model_path: &str, base_path: &str, rounded: Option<&str>, on_gpu: bool, n_slots: usize, max_chunks: Option<usize>) -> Result<(), String> {
+    let limits = rounded.map(|r| base_kl(base_path, r)).transpose()?.map(|(kl, top)| (kl * KL_ROOM, top - TOP_ROOM));
     let g = Gguf::open(Path::new(model_path))?;
     let m = Model::new(&g)?;
     let hp = &m.hp;
@@ -295,6 +271,9 @@ pub fn gate(
     println!("KL median {:.4}, 99% {:.4}, largest {:.4}", pct(0.5), pct(0.99), pct(1.0));
     println!("same top token: {top:.1}%");
     println!("perplexity: engine {:.4}, reference {:.4}", (nll / n).exp(), (nll_base / n).exp());
+    let Some((max_kl, min_top)) = limits else {
+        return Ok(());
+    };
     let limits = format!("mean KL at most {max_kl:.4} and same top token at least {min_top:.1}%");
     if mean > max_kl || top < min_top {
         return Err(format!("gate NOT passed: it takes {limits}"));

@@ -58,6 +58,7 @@ pub struct GpuHc<'a> {
     k_embd: Kernel,
     k_norm: Kernel,
     k_quant: Kernel,
+    k_quant16: Kernel,
     k_mv: Kernel,
     k_mv_rows: Kernel,
     k_embd_n: Kernel,
@@ -116,6 +117,7 @@ impl<'a> GpuHc<'a> {
             k_embd: gpu.kernel(embd[0])?,
             k_norm: gpu.kernel("elb_hc_norm")?,
             k_quant: gpu.kernel("elb_quant_q8_0")?,
+            k_quant16: gpu.kernel("elb_quant_q16")?,
             k_mv: gpu.kernel("elb_mv_q8_0")?,
             k_mv_rows: gpu.kernel("elb_mv_q8_0_rows")?,
             k_embd_n: gpu.kernel(embd[1])?,
@@ -134,11 +136,11 @@ impl<'a> GpuHc<'a> {
             tok_embd: None,
             output: None,
             xn: gpu.alloc(T_MAX * wide)?,
-            xq: gpu.alloc(T_MAX * wide)?,
+            xq: gpu.alloc(2 * T_MAX * wide)?,
             xd: gpu.alloc(T_MAX * wide / 32)?,
             lo,
             lo_stride,
-            lq: gpu.alloc(T_MAX * lo_stride)?,
+            lq: gpu.alloc(2 * T_MAX * lo_stride)?,
             ld: gpu.alloc(T_MAX * lo_stride / 32)?,
             gate: gpu.alloc(T_MAX * wide)?,
             mixed: gpu.alloc(T_MAX * n)?,
@@ -171,11 +173,11 @@ impl<'a> GpuHc<'a> {
         // kernels of the step before may still read the old buffers
         g.sync()?;
         self.xn = g.alloc(cap * wide)?;
-        self.xq = g.alloc(cap * wide)?;
+        self.xq = g.alloc(2 * cap * wide)?;
         self.xd = g.alloc(cap * wide / 32)?;
         self.lo = g.alloc(cap * ls)?;
         g.zero(&self.lo)?;
-        self.lq = g.alloc(cap * ls)?;
+        self.lq = g.alloc(2 * cap * ls)?;
         self.ld = g.alloc(cap * ls / 32)?;
         self.gate = g.alloc(cap * wide)?;
         self.mixed = g.alloc(cap * n)?;
@@ -323,9 +325,9 @@ impl<'a> GpuHc<'a> {
         let (g, ls) = (&self.gpu, self.lo_stride);
         let xn = self.xn.slice(0, t * wide);
         // a head's mixer has no scatter rows; the gate reads only the first hc_rank rows of each token
-        g.mvg_q8_0(&w.down, wide, w.n_down, &self.xq, &self.xd, &self.lo, 1.0 / hp.hc as f32, hp.hc_rank, t, wide, ls)?;
-        g.quant_q8_0(&self.k_quant, &self.lo, t * ls, &self.lq, &self.ld)?;
-        g.mvg_q8_0(&w.up, hp.hc_rank, wide, &self.lq, &self.ld, &self.gate, 1.0, 0, t, ls, wide)?;
+        g.mvg_q16(&w.down, wide, w.n_down, &self.xq, &self.xd, &self.lo, 1.0 / hp.hc as f32, hp.hc_rank, t, wide, ls)?;
+        g.quant_q16(&self.k_quant16, &self.lo, t * ls, &self.lq, &self.ld)?;
+        g.mvg_q16(&w.up, hp.hc_rank, wide, &self.lq, &self.ld, &self.gate, 1.0, 0, t, ls, wide)?;
         g.hc_mixed(&self.k_mixed, &xn, &self.gate.slice(0, t * wide), n, hp.hc, &self.mixed.slice(0, t * n), &self.mq, &self.md, &self.mkq, &self.mkd)
     }
 

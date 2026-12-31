@@ -69,7 +69,7 @@ impl Gpu {
     }
 
     /// elb_hc_norm(const float * res, const float * gain, int n_embd, float eps, float * xn)
-    /// `q`: the output also quantized for a Q8_0 product.
+    /// `q`: the output also in 16 bits for `mvg_q16`.
     pub fn hc_norm(
         &self,
         k: &Kernel,
@@ -82,7 +82,7 @@ impl Gpu {
     ) -> Result<(), String> {
         need(gain.len.is_multiple_of(n_embd) && gain.len > 0 && res.len.is_multiple_of(gain.len) && xn.len == res.len, "hc_norm: size mismatch")?;
         if let Some((q, dq)) = q {
-            need(n_embd.is_multiple_of(256) && q.len >= res.len && dq.len >= res.len / 32, "hc_norm: quantized output too small")?;
+            need(n_embd.is_multiple_of(256) && q.len >= 2 * res.len && dq.len >= res.len / 32, "hc_norm: quantized output too small")?;
         }
         let (qp, dp) = q.map_or((NULL, NULL), |(q, d)| (q.arg(), d.arg()));
         let (n, gs) = (n_embd as i32, (gain.len / n_embd) as i32);
@@ -110,7 +110,7 @@ impl Gpu {
         need(n_tok >= 1 && res.len == n_tok * n_embd * hc && inject.len >= (n_tok - 1) * stride + hc, "hc_combine_norm: size mismatch")?;
         need(gain.len.is_multiple_of(n_embd) && gain.len > 0 && res.len.is_multiple_of(gain.len) && xn.len == res.len, "hc_combine_norm: gain size mismatch")?;
         need(
-            n_embd.is_multiple_of(1024) && n_embd <= 4096 && q.len >= res.len && dq.len >= res.len / 32,
+            n_embd.is_multiple_of(1024) && n_embd <= 4096 && q.len >= 2 * res.len && dq.len >= res.len / 32,
             "hc_combine_norm: bad width or quantized output too small",
         )?;
         let (n, h, st, gs) = (n_embd as i32, hc as i32, stride as i32, (gain.len / n_embd) as i32);

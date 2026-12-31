@@ -25,6 +25,15 @@ extern "C" __global__ void elb_quant_q8_0(const float * __restrict__ x, int n_bl
     }
 }
 
+// Activations in 16 bits, for the products named _wide: 64 bytes per block of 32, see put_q16
+extern "C" __global__ void elb_quant_q16(const float * __restrict__ x, int n_blk, int8_t * __restrict__ q, float * __restrict__ d) {
+    const int b = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (b < n_blk) {
+        const int lane = threadIdx.x & 31;
+        put_q16(x[(size_t) b * 32 + lane], lane, q + (size_t) b * 64, d + b);
+    }
+}
+
 // y[t][r] = scale * (W[r, :] . x[t]) for n_tok tokens, W is Q8_0 with n_in values per row, x is Q8_0 activations
 // (xq, xd). Token t reads x at t * x_stride values and writes y at t * y_stride. Rows below silu_rows get SiLU
 // after the scale. One wave per row and group of 4 tokens, which reads the row once; the block size must be 1024.
@@ -499,6 +508,8 @@ extern "C" __global__ void elb_mvm4_bf16(const uint16_t * W, const uint16_t * xb
 // A record has per row the block of 256's f16 scale and f16 scale of the minimums, then the 6-bit scale and minimum of
 // the 32, a byte each, then the values. The minimums meet the sum of the 32 activations, which the matrix instruction
 // gives for a row of ones.
+// WIDE: x in 16 bits as elb_quant_q16 writes it, for the mixes. The high and the low bytes meet the same weights; the sum
+// of a block stays below 2^28, so it is exact.
 // GLU: the rows are in groups of 4 gate rows, then the 4 up rows of the same indices; n_out counts both, and
 // y[t][n_out / 2] is silu(gate) * up.
 static constexpr int Q8G_REC = 544;
@@ -549,36 +560,61 @@ struct elb_mvg_w<G5> {
 };
 
 // The 16 activations a lane brings to a block, for the values `elb_mvg_w` loads
+template <elb_mvg_fmt F, bool WIDE>
+struct elb_mvg_x {
+    static constexpr int PER_VALUE = 1;  // bytes
+    elb_v2i a0, a1;
+    __device__ __attribute__((always_inline)) void load(const int8_t * p, int half) {
+        __builtin_memcpy(&a0, p + half * (F == G6 ? 8 : 16), 8);
+        __builtin_memcpy(&a1, p + half * (F == G6 ? 8 : 16) + (F == G6 ? 16 : 8), 8);
+    }
+};
 template <elb_mvg_fmt F>
-__device__ __attribute__((always_inline)) inline void mvg_load_x(const int8_t * p, int half, elb_v2i & a0, elb_v2i & a1) {
-    __builtin_memcpy(&a0, p + half * (F == G6 ? 8 : 16), 8);
-    __builtin_memcpy(&a1, p + half * (F == G6 ? 8 : 16) + (F == G6 ? 16 : 8), 8);
+struct elb_mvg_x<F, true> {
+    static constexpr int PER_VALUE = 2;
+    elb_mvg_x<F, false> high, low;
+    __device__ __attribute__((always_inline)) void load(const int8_t * p, int half) {
+        high.load(p, half);
+        low.load(p + 32, half);
+    }
+};
+
+// Per row the integer sum of the products of w0 with a0 of x, or of w1 with a1, or of both
+template <bool FIRST, bool SECOND, elb_mvg_fmt F>
+__device__ __attribute__((always_inline)) inline elb_v8i mvg_sum(elb_v2i w0, elb_v2i w1, const elb_mvg_x<F, false> & x, elb_v8i c = {0, 0, 0, 0, 0, 0, 0, 0}) {
+    if constexpr (FIRST) {
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w0, true, x.a0, c, false);
+    }
+    if constexpr (SECOND) {
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w1, true, x.a1, c, false);
+    }
+    return c;
+}
+template <bool FIRST, bool SECOND, elb_mvg_fmt F>
+__device__ __attribute__((always_inline)) inline elb_v8i mvg_sum(elb_v2i w0, elb_v2i w1, const elb_mvg_x<F, true> & x) {
+    return mvg_sum<FIRST, SECOND, F>(w0, w1, x.low, mvg_sum<FIRST, SECOND, F>(w0, w1, x.high) * 256);
 }
 
 // Adds a block's products to the sums of 8 rows. ud: the scale of the activations
-template <elb_mvg_fmt F>
-__device__ __attribute__((always_inline)) inline void mvg_add(const elb_mvg_w<F> & w, elb_v2i a0, elb_v2i a1, float ud, float (&seg)[8]) {
-    elb_v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
-    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w.w0, true, a0, c, false);
+template <elb_mvg_fmt F, bool WIDE>
+__device__ __attribute__((always_inline)) inline void mvg_add(const elb_mvg_w<F> & w, const elb_mvg_x<F, WIDE> & x, float ud, float (&seg)[8]) {
     if constexpr (F == G6) {
-        elb_v8i e = {0, 0, 0, 0, 0, 0, 0, 0};
-        e = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w.w1, true, a1, e, false);
+        const elb_v8i c = mvg_sum<true, false, F>(w.w0, w.w1, x);
+        const elb_v8i e = mvg_sum<false, true, F>(w.w0, w.w1, x);
         for (int q = 0; q < 8; ++q) {
             seg[q] = __builtin_fmaf(w.d0[q] * ud, (float) c[q], seg[q]);
             seg[q] = __builtin_fmaf(w.d1[q] * ud, (float) e[q], seg[q]);
         }
     } else if constexpr (F == G5) {
         const elb_v2i ones = {0x01010101, 0x01010101};
-        elb_v8i e = {0, 0, 0, 0, 0, 0, 0, 0};
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w.w1, true, a1, c, false);
-        e = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, ones, true, a0, e, false);
-        e = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, ones, true, a1, e, false);
+        const elb_v8i c = mvg_sum<true, true, F>(w.w0, w.w1, x);
+        const elb_v8i e = mvg_sum<true, true, F>(ones, ones, x);
         for (int q = 0; q < 8; ++q) {
             const float low = ((float) w.dmin[q] * (float) w.mn[q]) * (float) e[q];
             seg[q] = __builtin_fmaf(__builtin_fmaf((float) w.d[q] * (float) w.sc[q], (float) c[q], -low), ud, seg[q]);
         }
     } else {
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, w.w1, true, a1, c, false);
+        const elb_v8i c = mvg_sum<true, true, F>(w.w0, w.w1, x);
         for (int q = 0; q < 8; ++q) {
             seg[q] = __builtin_fmaf((float) w.d[q] * ud, (float) c[q], seg[q]);
         }
@@ -608,7 +644,7 @@ __device__ __attribute__((always_inline)) inline void q8g_write(const float (&to
 
 // Many tokens: a wave has 16 rows and NG groups of 16 tokens. The block size must be 1024; the grid is
 // ceil(ceil(n_tok / 16) / NG) * ceil(n_out / 512).
-template <elb_mvg_fmt F, int NG, bool GLU>
+template <elb_mvg_fmt F, int NG, bool GLU, bool WIDE = false>
 __device__ inline void mvg_g(const uint8_t * __restrict__ W, const int8_t * __restrict__ xq, const float * __restrict__ xd, float * __restrict__ y,
                                 int n_in, int n_out, float scale, int silu_rows, int n_tok, int x_stride, int y_stride) {
     const int lane = threadIdx.x & 31, half = lane >> 4, col = lane & 15;
@@ -627,7 +663,7 @@ __device__ inline void mvg_g(const uint8_t * __restrict__ W, const int8_t * __re
         // a token past the last is the last
         const int t = (tg0 + g) * 16 + col;
         const size_t tt = t < n_tok ? t : n_tok - 1;
-        xp[g] = xq + tt * x_stride;
+        xp[g] = xq + tt * x_stride * elb_mvg_x<F, WIDE>::PER_VALUE;
         dp[g] = xd + tt * (x_stride / 32);
     }
     float tot[NG][8];
@@ -645,9 +681,9 @@ __device__ inline void mvg_g(const uint8_t * __restrict__ W, const int8_t * __re
         }
         for (int i = 0; i < Q8G_SEG; ++i) {
             for (int g = 0; g < NG; ++g) {
-                elb_v2i a0, a1;
-                mvg_load_x<F>(xp[g] + (size_t) (b0 + i) * 32, half, a0, a1);
-                mvg_add<F>(w[i], a0, a1, dp[g][b0 + i], seg[g]);
+                elb_mvg_x<F, WIDE> x;
+                x.load(xp[g] + (size_t) (b0 + i) * 32 * elb_mvg_x<F, WIDE>::PER_VALUE, half);
+                mvg_add<F, WIDE>(w[i], x, dp[g][b0 + i], seg[g]);
             }
         }
         for (int g = 0; g < NG; ++g) {
@@ -666,7 +702,7 @@ __device__ inline void mvg_g(const uint8_t * __restrict__ W, const int8_t * __re
 
 // At most 16 tokens: a block has 16 rows, a wave of it one segment. The block size must be n_in / Q8G_SEG, at
 // most 1024; the grid is ceil(n_out / 16).
-template <elb_mvg_fmt F, bool GLU>
+template <elb_mvg_fmt F, bool GLU, bool WIDE = false>
 __device__ inline void mvgs_g(const uint8_t * __restrict__ W, const int8_t * __restrict__ xq, const float * __restrict__ xd, float * __restrict__ y,
                                  int n_in, int n_out, float scale, int silu_rows, int n_tok, int x_stride, int y_stride) {
     __shared__ float sh[32][32][8];
@@ -676,19 +712,19 @@ __device__ inline void mvgs_g(const uint8_t * __restrict__ W, const int8_t * __r
     const size_t tt = col < n_tok ? col : n_tok - 1;
     constexpr int REC = elb_mvg_w<F>::REC;
     const uint8_t * wp = W + ((size_t) rg * n_blk + s * Q8G_SEG) * REC;
-    const int8_t * xp = xq + tt * x_stride + (size_t) s * Q8G_SEG * 32;
+    const int8_t * xp = xq + tt * x_stride * elb_mvg_x<F, WIDE>::PER_VALUE + (size_t) s * Q8G_SEG * 32 * elb_mvg_x<F, WIDE>::PER_VALUE;
     const float * dp = xd + tt * (x_stride / 32) + s * Q8G_SEG;
     elb_mvg_w<F> w[Q8G_SEG];
-    elb_v2i a0[Q8G_SEG], a1[Q8G_SEG];
+    elb_mvg_x<F, WIDE> x[Q8G_SEG];
     float ud[Q8G_SEG];
     for (int i = 0; i < Q8G_SEG; ++i) {
         w[i].load(wp + (size_t) i * REC, col, half);
         ud[i] = dp[i];
-        mvg_load_x<F>(xp + i * 32, half, a0[i], a1[i]);
+        x[i].load(xp + i * 32 * elb_mvg_x<F, WIDE>::PER_VALUE, half);
     }
     float seg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int i = 0; i < Q8G_SEG; ++i) {
-        mvg_add<F>(w[i], a0[i], a1[i], ud[i], seg);
+        mvg_add<F, WIDE>(w[i], x[i], ud[i], seg);
     }
     if (n_seg > 1) {
         for (int q = 0; q < 8; ++q) {
@@ -724,19 +760,19 @@ __device__ inline void mvgsp_g(const uint8_t * __restrict__ W, const int8_t * __
     const size_t tt = col < n_tok ? col : n_tok - 1;
     constexpr int REC = elb_mvg_w<F>::REC;
     const uint8_t * wp = W + ((size_t) rg * n_blk + s * Q8G_SEG) * REC;
-    const int8_t * xp = xq + tt * x_stride + (size_t) s * Q8G_SEG * 32;
+    const int8_t * xp = xq + tt * x_stride * elb_mvg_x<F, false>::PER_VALUE + (size_t) s * Q8G_SEG * 32 * elb_mvg_x<F, false>::PER_VALUE;
     const float * dp = xd + tt * (x_stride / 32) + s * Q8G_SEG;
     elb_mvg_w<F> w[Q8G_SEG];
-    elb_v2i a0[Q8G_SEG], a1[Q8G_SEG];
+    elb_mvg_x<F, false> x[Q8G_SEG];
     float ud[Q8G_SEG];
     for (int i = 0; i < Q8G_SEG; ++i) {
         w[i].load(wp + (size_t) i * REC, col, half);
         ud[i] = dp[i];
-        mvg_load_x<F>(xp + i * 32, half, a0[i], a1[i]);
+        x[i].load(xp + i * 32 * elb_mvg_x<F, false>::PER_VALUE, half);
     }
     float seg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     for (int i = 0; i < Q8G_SEG; ++i) {
-        mvg_add<F>(w[i], a0[i], a1[i], ud[i], seg);
+        mvg_add<F, false>(w[i], x[i], ud[i], seg);
     }
     if (n_seg > 1) {
         for (int q = 0; q < 8; ++q) {
@@ -780,6 +816,9 @@ ELBOW_MVG(elb_mvg1_q6_k, (mvg_g<G6, 1, false>)) ELBOW_MVG(elb_mvg2_q6_k, (mvg_g<
 ELBOW_MVG(elb_mvg1_glu_q6_k, (mvg_g<G6, 1, true>)) ELBOW_MVG(elb_mvg2_glu_q6_k, (mvg_g<G6, 2, true>)) ELBOW_MVG(elb_mvgs_glu_q6_k, (mvgs_g<G6, true>))
 ELBOW_MVG(elb_mvg1_q5_k, (mvg_g<G5, 1, false>)) ELBOW_MVG(elb_mvg2_q5_k, (mvg_g<G5, 2, false>)) ELBOW_MVG(elb_mvgs_q5_k, (mvgs_g<G5, false>))
 ELBOW_MVG(elb_mvg1_glu_q5_k, (mvg_g<G5, 1, true>)) ELBOW_MVG(elb_mvg2_glu_q5_k, (mvg_g<G5, 2, true>)) ELBOW_MVG(elb_mvgs_glu_q5_k, (mvgs_g<G5, true>))
+ELBOW_MVG(elb_mvg1_wide_q8_0, (mvg_g<G8, 1, false, true>)) ELBOW_MVG(elb_mvg2_wide_q8_0, (mvg_g<G8, 2, false, true>)) ELBOW_MVG(elb_mvgs_wide_q8_0, (mvgs_g<G8, false, true>))
+ELBOW_MVG(elb_mvg1_wide_q6_k, (mvg_g<G6, 1, false, true>)) ELBOW_MVG(elb_mvg2_wide_q6_k, (mvg_g<G6, 2, false, true>)) ELBOW_MVG(elb_mvgs_wide_q6_k, (mvgs_g<G6, false, true>))
+ELBOW_MVG(elb_mvg1_wide_q5_k, (mvg_g<G5, 1, false, true>)) ELBOW_MVG(elb_mvg2_wide_q5_k, (mvg_g<G5, 2, false, true>)) ELBOW_MVG(elb_mvgs_wide_q5_k, (mvgs_g<G5, false, true>))
 #undef ELBOW_MVG
 
 #define ELBOW_MVGSP(name, fmt)                                                                                                                   \

@@ -132,7 +132,7 @@ Faults put into the kernels on purpose, and which check noticed. `check-exact` c
 | delta-net decay 0.1% off; 0.001% | 1.7e-7 | 4.7e-3; 4.8e-5 |
 | attention scores 5% off; 0.01% | 1.1e-6 | 2.0e-2; 4.2e-5 |
 | gate of attention 0.1% off (seen in the output) | 1.7e-7 | 1.2e-3 |
-| one stream's gate in the mix 0.1% off | 7.6e-8 | 3.1e-4 |
+| one stream's gate in the mix 0.1% off (measured when mixes still took 8-bit inputs) | 7.6e-8 | 3.1e-4 |
 | a layer's output added to the streams 0.1% off | 1.4e-8 | 1.7e-4 |
 | engram gate 0.1% off | 7.9e-7 | 2.4e-3 |
 | shared expert 0.1% off | 2.1e-7 | 3.5e-4 |
@@ -140,7 +140,7 @@ Faults put into the kernels on purpose, and which check noticed. `check-exact` c
 | rotation of attention's positions 1% off; 0.01% | | other blocks chosen |
 | a block's key rotated to its second cell; the indexer's scores without their floor at 0 | | other blocks chosen |
 
-All of them fail. The limit is 5e-6 for the median over all layers; unbroken builds of Q6, Q5 and Q4 stay below 1.5e-6.
+All of them fail. The limit is 5e-6 for the median over all layers; unbroken builds of Q6, Q5 and Q4 stay below 3e-6. The highest is the draft block's mixes: 16-bit inputs leave no steps for the card and the host to agree on, so what shows is the f32 of the kernels.
 
 - **One token proves nothing.** Where a value lies next to an 8-bit step, card and host may round it to different sides, and that token is off by up to 6e-3 in an unbroken build. So medians are held tightly, single tokens only to 2e-2. A fault that touches few tokens, or one layer by less than 2e-4 before its last product, can still pass.
 - **`check-parts` runs the kernels of single tokens**, and those of reads for the long attention run only. `check-wide` ties the others to them, bit for bit.
@@ -161,6 +161,27 @@ All of them fail. The limit is 5e-6 for the median over all layers; unbroken bui
 
   `check-parts` sees every one of them. The gate is for the sum of all errors, not for finding one.
 - **Few tokens mislead.** 20 tokens of text around an image gave a mean ratio of 1.33 over the layers, 68 and 92 around the same image 1.01.
+
+## Where the rounding costs accuracy
+
+The pass in 64-bit arithmetic with llama.cpp's rounding, and the same with one kind of it left out. Q4, the 24,564 positions of the gate, KL from the exact result. The standard error between two rows is about 0.001.
+
+| left out | mean KL | same top token |
+|---|--:|--:|
+| nothing | 0.0460 | 94.6% |
+| 8-bit inputs of the mixes | 0.0378 | 95.1% |
+| 8-bit inputs of everything but the experts | 0.0359 | 95.3% |
+| 8-bit inputs of the experts | 0.0430 | 94.8% |
+| 8-bit inputs of the delta-net | 0.0453 | 94.6% |
+| 8-bit inputs of attention | 0.0464 | 94.5% |
+| keys and values kept as f16 | 0.0456 | 94.6% |
+| scales of 8-bit inputs as f16 | 0.0462 | 94.8% |
+| BF16 inputs | 0.0463 | 94.8% |
+| as llama.cpp's card code: f32 scales, and one per 32 values for the experts too | 0.0436 | 94.9% |
+
+- **The mixes were the largest source, and cheap to mend.** Their inputs are 16-bit now, taken as two bytes that meet the same weights in two integer products. KL from the exact result, before and after: Q6 0.0442 and 0.0382, Q5 0.0441 and 0.0373, Q4 0.0453 and 0.0386; llama.cpp has 0.0431, 0.0422 and 0.0430.
+- **What it costs:** nothing that shows in replies, where the product waits for the weights and not for the arithmetic. A read of 51,516 tokens takes 20.8 s in place of 20.4.
+- **Other parts in 16 bits** would gain less each, and most of them have far larger matrices. Not tried.
 
 ## Traps in measuring
 

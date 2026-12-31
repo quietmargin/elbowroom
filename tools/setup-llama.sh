@@ -2,7 +2,7 @@
 # For contributors: sets up llama.cpp to compare the engine with, one part at a time.
 #   tools/setup-llama.sh             go through the parts
 #   tools/setup-llama.sh --dry-run   the same questions, nothing is changed
-# Only the accuracy gate and the checks that read a dump need it. Running Elbowroom does not, nor does `tools/check.sh quick`.
+# Only the comparison with llama.cpp and the checks that read a dump need it. Running Elbowroom does not, nor does `tools/check.sh quick`.
 # Nothing here uses sudo. Stop at any point and run it again: what is there already is found.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -112,7 +112,7 @@ else
   run cmake --build "$build" -j "$(nproc)" --target llama mtmd llama-perplexity || stop "The build of llama.cpp failed."
   bin=$build/bin
 fi
-[ -x "$bin/llama-perplexity" ] || note "this build has no llama-perplexity, which writes the accuracy gate's file. The rest works without."
+[ -x "$bin/llama-perplexity" ] || note "this build has no llama-perplexity, which writes the file for \`tools/check.sh gate\`. The rest works without."
 
 bold "3 of 4: the tools that write dumps"
 echo "  Builds dump-ref, dump-image and dump-vision in target/, against that llama.cpp."

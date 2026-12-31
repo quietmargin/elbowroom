@@ -83,3 +83,16 @@ __device__ inline void st_f16(uint16_t * p, float v) {
     const _Float16 h = (_Float16) v;
     __builtin_memcpy(p, &h, 2);
 }
+
+// A wave's 32 activations in 16 bits, 256 * high + low with both from -128 to 127: q gets the 32 high bytes, then the 32 low
+// ones, d the scale
+__device__ __attribute__((always_inline)) inline void put_q16(float v, int lane, int8_t * __restrict__ q, float * __restrict__ d) {
+    const float amax = wave_max(fabsf(v));
+    const int i = (int) __builtin_rintf(amax > 0.0f ? v * (32639.0f / amax) : 0.0f);
+    const int low = (int8_t) (i & 255);
+    q[lane] = (int8_t) ((i - low) >> 8);
+    q[32 + lane] = (int8_t) low;
+    if (lane == 0) {
+        *d = amax / 32639.0f;
+    }
+}
