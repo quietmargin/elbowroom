@@ -53,6 +53,8 @@ pub struct Read {
 pub struct Nano<'a> {
     pub g: &'a Gguf,
     pub s: Sizes,
+    /// the file holds the draft block alone, as the last layer: its parts read and write a single stream
+    pub is_draft: bool,
 }
 
 /// Sizes without the ones at the end: this file names four for every tensor.
@@ -117,7 +119,8 @@ impl<'a> Nano<'a> {
         {
             return Err("sizes this pass does not know".into());
         }
-        Ok(Nano { g, s })
+        let is_draft = g.tensor(&format!("blk.{}.nextn.eh_proj.weight", n_layer.saturating_sub(1))).is_some();
+        Ok(Nano { g, s, is_draft })
     }
 
     pub fn f32s(&self, name: &str, n: usize) -> Result<Vec<f32>, String> {
@@ -145,6 +148,9 @@ impl<'a> Nano<'a> {
     }
 
     pub fn write(&self, prefix: &str) -> Result<Write, String> {
+        if self.is_draft {
+            return Ok(Write { keep: vec![1.0], share: vec![1.0] });
+        }
         let hc = self.s.hc;
         let mix = self.f32s(&format!("{prefix}_mix.weight"), hc * hc)?;
         if mix.iter().enumerate().any(|(i, v)| i % (hc + 1) != 0 && *v != 0.0) {
@@ -154,6 +160,7 @@ impl<'a> Nano<'a> {
     }
 
     pub fn read(&self, weights: &str, norm: &str) -> Result<Read, String> {
-        Ok(Read { weights: self.f32s(&format!("{weights}.weight"), self.s.hc)?, norm: self.f32s(&format!("{norm}.weight"), self.s.n_embd)? })
+        let weights = if self.is_draft { vec![1.0] } else { self.f32s(&format!("{weights}.weight"), self.s.hc)? };
+        Ok(Read { weights, norm: self.f32s(&format!("{norm}.weight"), self.s.n_embd)? })
     }
 }

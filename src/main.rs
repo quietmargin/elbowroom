@@ -165,6 +165,9 @@ const USAGE: &str = "usage:
                                           its whole pass on the card against that pass, then N more tokens;
                                           --ram: up to so much of the experts in page-locked RAM, given back
                                           while other programs need it
+  elbowroom nano-draft-probe <model.gguf> <draft block.gguf> <requests.json> <out.jsonl> [--slots=N | --vram=MiB]
+                                          Mistral 5 Nano answers requests on the card; then its draft block, in 64-bit
+                                          arithmetic, guesses after every token of the replies
   elbowroom bench-nano-streams <model.gguf>        times its residual streams and its token table
   elbowroom bench-nano-gdp <model.gguf>            times its recurrent layers
   elbowroom bench-nano-attention <model.gguf>      times its attention layers
@@ -413,6 +416,9 @@ fn main() -> ExitCode {
             value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
             !flag("--no-exact"),
         ),
+        ["nano-draft-probe", model, draft, requests, out] => {
+            check::probe_nano_draft(model, draft, requests, out, models::Room::of(value("--vram"), value("--slots").unwrap_or(64)))
+        }
         ["bench-nano-streams", model] => check::bench_nano_streams(model),
         ["bench-nano-ffn", model] => check::bench_nano_ffn(model),
         ["bench-nano-attention", model] => check::bench_nano_attention(model),

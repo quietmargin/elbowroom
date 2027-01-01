@@ -11,8 +11,14 @@ bin=target/release/elbowroom
 [ -x "$bin" ] || die "the engine is not built. Run ./install.sh, or cargo build --release."
 [ -n "$MODEL" ] || die "MODEL is empty in elbowroom.conf."
 [ -f "$MODEL" ] || die "no such model file: $MODEL"
-[ -z "$MMPROJ" ] || [ -f "$MMPROJ" ] || die "no such image encoder file: $MMPROJ"
 for v in ${VRAM_MIB:+VRAM_MIB} LEAVE_MIB GIVE_BACK CTX DRAFT COPIES PORT; do [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number, not '${!v}'."; done
+
+# Mistral 5 Nano runs without drafts and images so far; the start of the file names its architecture
+note=''
+if LC_ALL=C grep -qa nemochonk <(head -c 4096 "$MODEL"); then
+  [ "$DRAFT" = 0 ] && [ -z "$MMPROJ" ] || note="Mistral 5 Nano: started without drafts and images, which the engine does not have for it yet"
+  DRAFT=0 MMPROJ=''
+fi
 
 # the card with the most memory, as an integrated GPU has little of its own
 total=${VRAM_MIB:-0}
@@ -28,9 +34,11 @@ vram=$(( total - LEAVE_MIB ))
 # the engine takes the first of two equal flags, so the ones given here go before those of the file
 show=0; if [ "${1:-}" = --show ]; then show=1; shift; fi
 args=(serve "$MODEL" "$@" --port="$PORT" --ctx="$CTX" --vram="$vram" --pin --draft="$DRAFT" --draft-vocab=65536 --copies="$COPIES" --give-back="$GIVE_BACK")
+[ -z "$MMPROJ" ] || [ -f "$MMPROJ" ] || die "no such image encoder file: $MMPROJ"
 [ -z "$MMPROJ" ] || args+=(--mmproj="$MMPROJ")
 if (( show )); then printf '%q ' "$bin" "${args[@]}"; echo; exit 0; fi
 shared=", more when other programs need it"
 case " ${args[*]} " in *' --give-back=0 '*) shared='' ;; esac
+[ -z "$note" ] || echo "$note"
 echo "card: $total MiB, $vram for the engine, $LEAVE_MIB left for everything else$shared"
 exec "$bin" "${args[@]}"

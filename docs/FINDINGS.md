@@ -305,6 +305,7 @@ The whole pass, text only, without drafts, 400 tokens after a prompt of 60. Miss
 | 64 | 10.1 GiB | 24.4 ms | 25.7 ms | 104 of 280 |
 | 100 | 13.2 GiB | 19.8 ms | 20.2 ms | 73 of 280 |
 
+- **1 GiB of card memory is worth about 2.5%** with the experts in page-locked RAM: median 18.0 and 18.1 ms with `--vram=14256`, 18.4 and 18.6 with 13232 (77 and 86 experts copied a token, 400 tokens, two runs each).
 - **About 50 tokens/s, one run each.** The text is the same with both.
 - Everything but the experts takes 4.5 GiB, with caches for 4,096 tokens.
 
@@ -319,12 +320,40 @@ A prompt goes through layer by layer, as with Qwen4. The mixers take 256 tokens 
 | 15,254 | | 2,135 | 2,306 | 2,384 |
 | 45,758 | | 1,849 | 1,972 | 2,014 |
 
-- **In tokens/s, through the server, one run each,** `--vram=14256` with all experts in RAM. Prompts of a few hundred tokens: about 600. Before, four tokens at a time, about 57.
+- **In tokens/s, through the server, one run each,** `--vram=14256` with all experts in RAM. Prompts of a few hundred tokens: about 600. Before, four tokens at a time, about 140 (from the step times below).
 - **2,048 was taken.** 4,096 reads 2 to 3% faster, but its work buffers are larger and come out of the bank's room.
 - **Same bits** as single steps, in reads of 700, 1,050 and 2,098 tokens; in the server also with reads of 4,096 in place of 16,384 tokens, and with the bank's size jumping.
 - While a read lasts, the streams and the last part's output of all its tokens are on the card, 49 KB a token. The bank gives up the room and takes it back at the next step.
 - Replies after a prompt of 8,000 tokens: 56 to 59 tokens/s without drafts.
 - **Card memory outside the engine's buffers:** about 750 MiB, less than the 950 allowed for with Qwen4.
+
+### Several tokens in one step
+
+`--vram=14256`, all experts in RAM, 480 tokens of one text, two rounds within 0.5 ms of each other.
+
+| tokens | median | experts copied |
+|--:|--:|--:|
+| 1 | 16.5 ms | 51 |
+| 2 | 20.8 ms | 101 |
+| 3 | 24.8 ms | 150 |
+| 4 | 28.9 ms | 198 |
+
+- **A further token costs a quarter of a step,** because it brings experts of its own. With wrong tokens in the step, as from drafts that do not hold, it is 0.4 to 2 ms more. So drafts must hold more often than with Qwen4 to gain anything.
+
+### How often its draft block guesses right
+
+Not in the engine yet. The card wrote 24 replies of up to 500 tokens; then the block, in 64-bit arithmetic, guessed three tokens after every token (`nano-draft-probe`). The speeds are worked out from that and the step times above, with about 1 ms assumed for a guess; without drafts 60.6.
+
+| | first guess holds | window of 3 | stops when unsure |
+|---|--:|--:|--:|
+| code, edits, tool calls | 68 to 85% | 64 to 86 | 80 to 95 |
+| reasoning | 76 to 82% | 71 to 78 | 82 to 89 |
+| English prose | 46 to 57% | 51 to 58 | 66 to 72 |
+| five other languages | 42 to 58% | 46 to 54 | 64 to 71 |
+
+- **A fixed window of 3, as for Qwen4, would make prose slower.** "Unsure": the product of the block's own probabilities is below 0.6.
+- **The list of the first 65,536 tokens is right here too.** Half of it does as well, twice as much is 2 to 3% slower, all tokens 8%, German and French included.
+- **The time of a guess matters more than the list.** With 2 ms in place of 1, prose gains next to nothing.
 
 ### How near to the exact result
 
@@ -336,7 +365,7 @@ The gate's text in 12 pieces of 4,096 tokens, each begun with `<s>`, 24,564 posi
 | the card | 0.00166 | 98.4% |
 
 - **Perplexity** 3.3677 on the card, 3.3662 exact. Standard error of the card's KL: 0.00004.
-- **Qwen4's rule for the limits** would allow a KL of 0.00174 and 97.7%. No limits are set for this model yet.
+- **The limits** follow Qwen4's rule: a KL of at most 0.00174 and at least 97.7%. Both come from the rounded pass, so they are far tighter in size than Qwen4's.
 - **Rounding costs this model far less than Qwen4,** whose rounded pass is at 0.045.
 - llama.cpp itself was not run on it.
 - The two reference files took 90 minutes each, two pieces at a time, 12 GiB each.

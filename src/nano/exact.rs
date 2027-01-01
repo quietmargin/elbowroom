@@ -408,6 +408,91 @@ impl Layer<'_> {
     }
 }
 
+/// The draft block: one attention layer with experts on a single stream. It reads a token and the trunk's normed output at the
+/// token before it, and guesses the token after. For further guesses its own normed output takes the trunk's place.
+pub struct Drafter<'a> {
+    m: &'a Nano<'a>,
+    math: Math,
+    table: Matrix<'a>,
+    /// of the token's row, and of the output before it
+    norms: [Vec<f32>; 2],
+    join: Matrix<'a>,
+    layer: Layer<'a>,
+    norm: Vec<f32>,
+    output: Matrix<'a>,
+}
+
+/// One guess: the input of the output matrix, which the next guess reads, the logits, and the experts chosen.
+pub struct Draft {
+    pub out: Vec<f64>,
+    pub logits: Vec<f64>,
+    pub experts: Vec<u32>,
+}
+
+impl<'a> Drafter<'a> {
+    /// `m`: the draft block's own file.
+    pub fn new(m: &'a Nano<'a>, rounding: Rounding) -> Result<Drafter<'a>, String> {
+        let (s, il) = (&m.s, m.s.n_layer - 1);
+        if !m.is_draft || s.recurrent[il] {
+            return Err("not a file with a draft block this pass knows".into());
+        }
+        let n = s.n_embd;
+        let norm = |t: &str| m.f32s(&format!("blk.{il}.nextn.{t}.weight"), n);
+        Ok(Drafter {
+            m,
+            math: Math { rounding, spread: false },
+            table: m.q8("token_embd.weight", n, s.n_vocab)?,
+            norms: [norm("enorm")?, norm("hnorm")?],
+            join: m.q8(&format!("blk.{il}.nextn.eh_proj.weight"), 2 * n, n)?,
+            layer: m.layer(il)?,
+            norm: norm("shared_head_norm")?,
+            output: m.q8("output.weight", n, s.n_vocab)?,
+        })
+    }
+
+    /// Tokens whose rows the attention holds.
+    pub fn len(&self) -> usize {
+        match &self.layer.mixer {
+            Mixer::Attn(w) => w.keys.len() / self.m.s.head_dim,
+            Mixer::Gdp(_) => 0,
+        }
+    }
+
+    fn joined(&self, token: u32, before: &[f64]) -> Vec<f64> {
+        let (n, eps) = (self.m.s.n_embd, self.m.s.rms_eps);
+        let mut row = vec![0f32; n];
+        self.table.dequant_row(token as usize, &mut row);
+        let mut x: Vec<f64> = row.iter().map(|v| *v as f64).collect();
+        x.extend(before);
+        x.chunks_exact_mut(n).zip(&self.norms).for_each(|(v, gain)| rms_norm(v, gain, eps));
+        self.math.mv_q8(&self.join, &x)
+    }
+
+    /// Takes a token without guessing: it only leaves its rows in the attention.
+    pub fn see(&mut self, token: u32, before: &[f64]) {
+        let x = self.layer.read.of(&self.m.s, &self.joined(token, before));
+        if let Mixer::Attn(w) = &mut self.layer.mixer {
+            w.keep(&self.m.s, self.math, &x);
+        }
+    }
+
+    pub fn draft(&mut self, token: u32, before: &[f64]) -> Draft {
+        let mut x = self.joined(token, before);
+        let seen = self.layer.step(&self.m.s, self.math, &mut x, None);
+        rms_norm(&mut x, &self.norm, self.m.s.rms_eps);
+        Draft { logits: self.math.mv_q8(&self.output, &x), out: x, experts: seen.experts }
+    }
+
+    /// Forgets the tokens after the first `n`.
+    pub fn truncate(&mut self, n: usize) {
+        if let Mixer::Attn(w) = &mut self.layer.mixer {
+            w.keys.truncate(n * self.m.s.head_dim);
+            w.values.truncate(n * self.m.s.head_dim);
+            w.idx_keys.truncate(n * self.m.s.idx_dim);
+        }
+    }
+}
+
 /// What a feed-forward part with experts had in hand for one token.
 pub struct FfnIo {
     /// the experts chosen, the most probable first, and their weights

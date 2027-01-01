@@ -74,7 +74,7 @@ target/release/elbowroom write-exact "$MODEL" gate.ids rounded.bin --chunks=12 -
 tools/check.sh gate-exact exact.bin rounded.bin
 ```
 
-For Mistral 5 Nano, `write-exact` and `gate` work the same way, but its text needs the start token in front of each piece of 4,096, and it has no limits of its own yet ([figures](docs/FINDINGS.md#how-near-to-the-exact-result)).
+For Mistral 5 Nano, `write-exact` and `gate` work the same way, but its text needs the start token in front of each piece of 4,096, and its limits come from its own two files by the same rule ([figures](docs/FINDINGS.md#how-near-to-the-exact-result)).
 
 The gate goes one token at a time, so run `quick` first: it shows that prompt reading gives the same bits. The files are made once per model file and text, without the card: about 50 minutes each on a 16-core processor, 12 GB each. **Run nothing else that reads a model meanwhile, the gate least of all.** With 60 GB of RAM the two files pushed each other out of memory, and the card stood still for 28 minutes until the writer was done.
 

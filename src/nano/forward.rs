@@ -156,6 +156,12 @@ impl<'a> NanoForward<'a> {
         })
     }
 
+    /// The input of the output matrix for the `t` tokens of the last step: what the draft block reads.
+    pub fn head_in(&self, t: usize) -> Result<Vec<Vec<f32>>, String> {
+        self.gpu.sync()?;
+        Ok(self.gpu.download(&self.shared.x.slice(0, t).x)?.chunks(NS_WIDTH).map(<[f32]>::to_vec).collect())
+    }
+
     /// Experts copied to the card so far.
     pub fn uploads(&self) -> usize {
         self.mem.banks.uploads()

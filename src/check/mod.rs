@@ -5,6 +5,7 @@ mod image;
 mod layers;
 mod nano;
 mod nano_attention;
+mod nano_draft;
 mod nano_ffn;
 mod nano_gdp;
 mod nano_pass;
@@ -16,6 +17,7 @@ pub use image::{check_image, check_image_attn, check_image_engram, check_vision,
 pub use layers::{check_attn, check_engram, check_ffn, check_gdn, check_hc, check_pick};
 pub use nano::{bench_nano_streams, check_nano_parts};
 pub use nano_attention::bench_nano_attention;
+pub use nano_draft::probe_nano_draft;
 pub use nano_ffn::bench_nano_ffn;
 pub use nano_gdp::bench_nano_gdp;
 pub use nano_pass::check_nano_pass;
