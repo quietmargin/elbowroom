@@ -230,11 +230,13 @@ impl<'a> GpuDraft<'a> {
         Ok(DraftKept { head: gpu.download(&self.heads(1))?, list: self.list.mark() })
     }
 
-    /// Back to a kept copy, made when the trunk held `held` tokens.
+    /// Whether `k` can be of the text so far.
+    pub fn holds(&self, k: &DraftKept) -> bool {
+        self.list.holds(&k.list)
+    }
+
+    /// Back to a kept copy, made when the trunk held `held` tokens. The caller has asked `holds`.
     pub fn restore(&mut self, gpu: &Gpu, k: &DraftKept, held: usize) -> Result<(), String> {
-        if !self.list.holds(&k.list) {
-            return Err("a kept copy is not of this pass".into());
-        }
         gpu.put(&self.heads, &k.head)?;
         self.last = 0;
         self.attn.truncate(held.saturating_sub(1));

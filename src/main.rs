@@ -169,6 +169,7 @@ const USAGE: &str = "usage:
                                           --ram: up to so much of the experts in page-locked RAM, given back
                                           while other programs need it
   elbowroom nano-draft <model.gguf> <draft block.gguf> <token ids> [--slots=N | --vram=MiB] [--n=N] [--ram=MiB] [--ram-reserve=MiB]
+                 [--no-exact]
                                           its draft block on the card against the one in 64-bit arithmetic, and
                                           against itself with other steps; then the time of a guess over N tokens
   elbowroom nano-draft-probe <model.gguf> <draft block.gguf> <requests.json> <out.jsonl> [--slots=N | --vram=MiB]
@@ -432,6 +433,7 @@ fn main() -> ExitCode {
             models::Room::of(value("--vram"), value("--slots").unwrap_or(64)),
             value("--n").unwrap_or(64),
             value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
+            !flag("--no-exact"),
         ),
         ["nano-draft-probe", model, draft, requests, out] => {
             check::probe_nano_draft(model, draft, requests, out, models::Room::of(value("--vram"), value("--slots").unwrap_or(64)))

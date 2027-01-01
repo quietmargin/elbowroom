@@ -29,7 +29,7 @@ pub(super) fn read_ids(path: &str) -> Result<Vec<u32>, String> {
     text.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()).map(|w| w.parse().map_err(|_| format!("{path}: bad token id {w}"))).collect()
 }
 
-pub(super) fn same(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+fn same(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
     a.len() == b.len() && a.iter().flatten().map(|x| x.to_bits()).eq(b.iter().flatten().map(|x| x.to_bits()))
 }
 

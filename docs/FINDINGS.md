@@ -370,6 +370,8 @@ The same 24 requests to the server, up to 500 tokens each, with up to three draf
 - A guess takes 1.1 to 1.3 ms, and 2.6 to 3 when it may be any token of the vocabulary.
 - The block has no kernel of its own: its single stream goes through the kernel for three, with weights that leave two out. Its experts are one more layer of the bank.
 - Against the block in 64-bit arithmetic with the same rounding its output is off by 0.6 to 0.7%, by 0.9% at worst; rounding itself makes 1.3 to 2.6%. The guesses are the same, but for the third at 3 places of 58.
+- A wrong guess never shows in a reply, so a damaged draft block would only make it slower. The checks therefore compare the block's own bits, and how many guesses were made and held. Both stay the same while card memory and RAM come and go between the steps (`nano-draft` with `ELBOW_BUDGET_JUMPS`), and in the server over a prompt of 9,700 tokens, turns after it, an edited message and tool calls: with random sizes of the bank (865 changes), and with another program taking 6 GiB of RAM.
+- A reply that fills the context ends three tokens earlier with drafts: the server keeps their places free.
 
 ### How near to the exact result
 

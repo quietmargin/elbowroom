@@ -542,7 +542,8 @@ impl Forward for NanoForward<'_> {
 
     fn restore(&mut self, kept: &Kept) -> Result<(), String> {
         let (n, k) = (kept.n(), kept.state::<Carried>()?);
-        if n > self.n {
+        let held = |d: &GpuDraft| k.draft.as_ref().is_some_and(|k| d.holds(k));
+        if n > self.n || !self.draft.as_ref().is_none_or(held) {
             return Err("a kept copy is not of this pass".into());
         }
         // the kernels launched so far read and write what is replaced

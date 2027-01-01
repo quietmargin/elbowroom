@@ -1,7 +1,7 @@
 //! Mistral 5 Nano's draft block on the card: against the one in 64-bit arithmetic, and against itself with other steps.
 
 use super::argmax;
-use super::nano_pass::{digest, read_ids, same};
+use super::nano_pass::{digest, read_ids};
 use super::parts::quantile;
 use crate::forward::{Forward, OnCard};
 use crate::gguf::Gguf;
@@ -20,6 +20,8 @@ const DEPTH: usize = 3;
 const PLACES: usize = 30;
 /// As many again at the end of the text, where a long one has more tokens than attention reads.
 const AT_END: usize = 20;
+/// Tokens taken while the memory jumps.
+const JUMPING: usize = 256;
 /// Relative error of the block's output at the median place, rounding alike.
 const MAX_ERR: f64 = 0.02;
 
@@ -116,7 +118,8 @@ fn against_exact(md: &Nano, tokens: &[u32], heads: &[Vec<f64>], places: &[Place]
 }
 
 /// `nano-draft <model> <draft block> <token ids>`: `room`, `ram` as for `nano-pass`. `n`: tokens over which a guess is timed.
-pub fn check_nano_draft(model: &str, draft: &str, ids: &str, room: Room, n: usize, ram: Option<(usize, usize)>) -> Result<(), String> {
+/// Without `exact` only the card against itself. With ELBOW_BUDGET_JUMPS the card's memory jumps at the end, like the RAM.
+pub fn check_nano_draft(model: &str, draft: &str, ids: &str, room: Room, n: usize, ram: Option<(usize, usize)>, exact: bool) -> Result<(), String> {
     let (g, gd) = (Gguf::open(Path::new(model))?, Gguf::open(Path::new(draft))?);
     let (m, md) = (Nano::new(&g)?, Nano::new(&gd)?);
     let tokens = read_ids(ids)?;
@@ -136,26 +139,28 @@ pub fn check_nano_draft(model: &str, draft: &str, ids: &str, room: Room, n: usiz
     // one by one, with guesses in between
     fwd.set_sure(0.0);
     let every = (text.len() / PLACES).max(1);
+    // a number per token stands for its logits: those of a long text are gigabytes
     let (mut ones, mut heads, mut places) = (Vec::new(), Vec::new(), Vec::new());
     for (i, t) in text.iter().enumerate() {
         if i > 0 && (i % every == 0 || i + AT_END >= text.len()) {
             let out = wide(&fwd.guess(*t, 1, true)?.1);
             places.push(Place { at: i, made: fwd.guess(*t, DEPTH, false)?.0, out });
         }
-        ones.push(fwd.step(*t, true)?.logits.unwrap_or_default());
+        ones.push(digest(&[fwd.step(*t, true)?.logits.unwrap_or_default()]));
         heads.push(wide(&fwd.head_in(1)?[0]));
     }
-    println!("logits {:016x}", digest(&ones));
-    against_exact(&md, text, &heads, &places, &mut failed)?;
+    if exact {
+        against_exact(&md, text, &heads, &places, &mut failed)?;
+    }
     let want = left(&mut fwd, next)?;
 
     // steps of four without a guess
     fwd.reset()?;
     let mut fours = Vec::new();
     for c in text.chunks(T_MAX) {
-        fours.extend(fwd.step_batch(c, true)?);
+        fours.extend(fwd.step_batch(c, true)?.into_iter().map(|l| digest(&[l])));
     }
-    if !same(&fours, &ones) {
+    if fours != ones {
         failed.push("the guesses change the logits".into());
     }
     let mut compare = |name: &str, fwd: &mut NanoForward| -> Result<(), String> {
@@ -216,6 +221,35 @@ pub fn check_nano_draft(model: &str, draft: &str, ids: &str, room: Room, n: usiz
         println!("list of {first}: median ms for 1, 2, 3 guesses {}; {held} of {n} first guesses held", ms.join(", "));
     }
     fwd.gpu().take_profile(n as f64);
+
+    // memory that comes and goes between the steps, with guesses in between: experts of the block and the trunk move and go
+    fwd.reset()?;
+    fwd.load_draft(n_ctx, 0)?;
+    let cards = std::env::var_os("ELBOW_BUDGET_JUMPS").is_some() && fwd.share_card(0)?;
+    let block = fwd.ram().map(|r| r.block());
+    let (mut x, mut low, mut high, mut moved, before) = (1u32, usize::MAX, 0, 0, fwd.ram().map_or(0, |r| r.from_file));
+    // the end of a long text is enough: with so little RAM most experts come from the file
+    let calm = text.len().saturating_sub(JUMPING) / T_MAX * T_MAX;
+    text[..calm].chunks(fwd.long()).try_for_each(|c| fwd.read(c))?;
+    for c in text[calm..].chunks(T_MAX) {
+        if let Some(block) = block {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            fwd.resize_ram((1 + (x >> 16) as usize % 12) * block)?;
+        }
+        if fwd.len() > 0 {
+            fwd.guess(c[0], DEPTH, false)?;
+        }
+        let slots = fwd.memory().slots();
+        fwd.step_batch(c, false)?;
+        let now = fwd.memory().slots();
+        (low, high, moved) = (low.min(now), high.max(now), moved + usize::from(now != slots));
+    }
+    let read = fwd.ram().map_or(0, |r| r.from_file) - before;
+    println!(
+        "memory jumps: {read} experts read from the file; card {}: {moved} changes, {low} to {high} slots a layer",
+        if cards { "too" } else { "as it is" }
+    );
+    compare("memory that jumps", &mut fwd)?;
     if failed.is_empty() {
         println!("nano-draft ok");
         return Ok(());
