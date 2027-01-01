@@ -86,52 +86,79 @@ extern "C" __global__ void elb_na_norm(const float * __restrict__ x, const float
     }
 }
 
-// The indexer's score of every earlier token and of the token itself: the sum over the heads of the token's weight for
-// the head times max(0, q . key). q is [n_tok][NA_IDX_HEADS][NA_IDX], weight [n_tok][NA_IDX_HEADS]; the scores of a token
-// go to scores + tok * s_stride. One wave per key and group of T tokens, which reads the key once.
-template <int T>
-__device__ inline void na_index(const float * __restrict__ q, const float * __restrict__ weight, const uint16_t * __restrict__ I, int pos0, int n_tok,
-                                int top_k, float * __restrict__ scores, int per_group, int s_stride) {
-    constexpr int N = NA_IDX / 32;
-    const int lane = threadIdx.x & 31;
-    const int t0 = blockIdx.x / per_group * T;
-    const int nt = n_tok - t0 < T ? n_tok - t0 : T;
-    const int cell = (blockIdx.x % per_group) * 32 + (threadIdx.x >> 5);
+// The indexer's score of every earlier token and of the token itself: the sum over the heads, in their order, of the
+// token's weight for the head times max(0, q . key). q is [n_tok][NA_IDX_HEADS][NA_IDX], weight [n_tok][NA_IDX_HEADS];
+// the scores of a token go to scores + tok * s_stride. With the float matrix instruction, as attn_scores_m: an
+// instruction takes 16 keys with a head's queries of 8 tokens, each value as two f16 parts, which are added last.
+// A wave has 8 tokens, all their heads in registers, and NA_IDX_KEYS keys. A score depends neither on the number of
+// tokens nor on the place of token or key, so steps and reads choose alike. Blocks that lie next to each other have the
+// same keys, so that these come out of the cache. Grid: key blocks times ceil(n_tok / 8), blocks of NA_IDX_WAVES waves.
+static constexpr int NA_IDX_KEYS = 64;
+static constexpr int NA_IDX_WAVES = 4;
+
+extern "C" __global__ void elb_na_index(const float * __restrict__ q, const float * __restrict__ weight, const uint16_t * __restrict__ I, int pos0,
+                                        int n_tok, int top_k, float * __restrict__ scores, int groups, int s_stride) {
+    constexpr int C = NA_IDX / 16;
+    const int lane = threadIdx.x & 31, half = lane >> 4, col = lane & 15;
+    const int t0 = blockIdx.x % groups * 8;
+    const int nt = n_tok - t0 < 8 ? n_tok - t0 : 8;
+    const int first = (blockIdx.x / groups * NA_IDX_WAVES + (threadIdx.x >> 5)) * NA_IDX_KEYS;
     // the last token of the group reads the most
-    if (cell > pos0 + t0 + nt - 1 || pos0 + t0 + nt <= top_k) {
+    const int n = pos0 + t0 + nt;
+    if (first >= n || n <= top_k) {
         return;
     }
-    float k[N];
-    for (int j = 0; j < N; ++j) {
-        k[j] = ld_f16(I + (size_t) cell * NA_IDX + j * 32 + lane);
-    }
-    for (int t = t0; t < t0 + nt; ++t) {
-        if (cell > pos0 + t) {
-            continue;
-        }
-        float score = 0.0f;
-        for (int h = 0; h < NA_IDX_HEADS; ++h) {
-            const float * qh = q + ((size_t) t * NA_IDX_HEADS + h) * NA_IDX + lane;
-            float acc = 0.0f;
-            for (int j = 0; j < N; ++j) {
-                acc += qh[j * 32] * k[j];
+    // a token past the last is the last, and is not stored
+    const int mine = (col & 7) < nt ? (col & 7) : nt - 1;
+    const int pos = pos0 + t0 + mine;
+    const float * qp = q + (size_t) (t0 + mine) * NA_IDX_HEADS * NA_IDX + half * 8;
+    elb_v8h qb[NA_IDX_HEADS][C];
+    float w[NA_IDX_HEADS];
+#pragma unroll
+    for (int h = 0; h < NA_IDX_HEADS; ++h) {
+        w[h] = weight[(size_t) (t0 + mine) * NA_IDX_HEADS + h];
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float f = qp[h * NA_IDX + c * 16 + i];
+                const _Float16 r = (_Float16) f;
+                qb[h][c][i] = col < 8 ? r : (_Float16) (f - (float) r);
             }
-            score += fmaxf(wave_sum(acc), 0.0f) * weight[(size_t) t * NA_IDX_HEADS + h];
-        }
-        if (lane == 0) {
-            scores[(size_t) t * s_stride + cell] = score;
         }
     }
-}
-
-extern "C" __global__ void elb_na_index_1(const float * __restrict__ q, const float * __restrict__ weight, const uint16_t * __restrict__ I, int pos0,
-                                          int n_tok, int top_k, float * __restrict__ scores, int per_group, int s_stride) {
-    na_index<1>(q, weight, I, pos0, n_tok, top_k, scores, per_group, s_stride);
-}
-
-extern "C" __global__ void elb_na_index_4(const float * __restrict__ q, const float * __restrict__ weight, const uint16_t * __restrict__ I, int pos0,
-                                          int n_tok, int top_k, float * __restrict__ scores, int per_group, int s_stride) {
-    na_index<4>(q, weight, I, pos0, n_tok, top_k, scores, per_group, s_stride);
+    scores += (size_t) (t0 + mine) * s_stride;
+    const bool stores = col < 8 && col < nt;
+#pragma clang loop unroll(disable)
+    for (int c0 = first; c0 < first + NA_IDX_KEYS && c0 < n; c0 += 16) {
+        // a key past the last is the last
+        const int cell = c0 + col < n ? c0 + col : n - 1;
+        elb_v8h a[C];
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            __builtin_memcpy(&a[c], I + (size_t) cell * NA_IDX + half * 8 + c * 16, 16);
+        }
+        float score[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int h = 0; h < NA_IDX_HEADS; ++h) {
+            elb_v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int c = 0; c < C; ++c) {
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a[c], qb[h][c], acc);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                score[i] += fmaxf(acc[i] + __shfl_xor(acc[i], 8), 0.0f) * w[h];
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int to = c0 + half * 8 + i;
+            if (stores && to <= pos) {
+                scores[to] = score[i];
+            }
+        }
+    }
 }
 
 // Attention scores with attn_scores_m: a wave has 8 of the token's queries and CG * 16 of its cells. s is [n_tok] rows of

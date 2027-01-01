@@ -16,7 +16,7 @@ Set the target with `ELBOW_GPU_ARCH=gfx1100 cargo build --release`.
 | RDNA 3 | `gfx1100` and up | the matrix instructions. With those stubbed out the kernels compile |
 | RDNA 2 | `gfx1030` and up | the matrix instructions, and the signed-by-unsigned dot product |
 
-**The matrix instructions.** RDNA 4's `wmma` builtins (search `kernels/` for `_gfx12`) are used for the Q8_0, Q6_K and BF16 products and for attention scores. RDNA 3 has matrix instructions of its own with other shapes and types. The easy way is a plain loop in their place; for Q6_K, the Q8_0 path of small steps, float products and attention an older plain kernel may serve as a model, and several can still be switched on (`ELBOW_Q6_OLD`, `ELBOW_FLOAT_SLOW`, `ELBOW_ATTN_OLD`).
+**The matrix instructions.** RDNA 4's `wmma` builtins (search `kernels/` for `_gfx12`) are used for the Q8_0, Q6_K and BF16 products, for attention scores and for the indexer of Mistral 5 Nano. RDNA 3 has matrix instructions of its own with other shapes and types. The easy way is a plain loop in their place; for Q6_K, the Q8_0 path of small steps, float products and attention an older plain kernel may serve as a model, and several can still be switched on (`ELBOW_Q6_OLD`, `ELBOW_FLOAT_SLOW`, `ELBOW_ATTN_OLD`).
 
 **Mind the order of sums.** A kernel for reading a prompt and its counterpart for single steps must add in the same order, or the two paths part. Replace both together.
 

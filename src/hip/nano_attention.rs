@@ -19,8 +19,7 @@ pub const NA_QUERY: usize = NA_HEADS * NA_HEAD;
 pub struct NaKernels {
     store: Kernel,
     norm: Kernel,
-    index_1: Kernel,
-    index_4: Kernel,
+    index: Kernel,
     pick: Kernel,
     scores_1: Kernel,
     scores_8: Kernel,
@@ -34,8 +33,7 @@ impl NaKernels {
         Ok(NaKernels {
             store: gpu.kernel("elb_na_store")?,
             norm: gpu.kernel("elb_na_norm")?,
-            index_1: gpu.kernel("elb_na_index_1")?,
-            index_4: gpu.kernel("elb_na_index_4")?,
+            index: gpu.kernel("elb_na_index")?,
             pick: gpu.kernel("elb_idx_pick_w")?,
             scores_1: gpu.kernel("elb_na_scores_1")?,
             scores_8: gpu.kernel("elb_na_scores_8")?,
@@ -125,13 +123,13 @@ impl Gpu {
         let mut g = first;
         while g < t {
             let tg = (scores.len / n).min(t - g);
-            let (kernel, group) = if tg >= 4 { (&k.index_4, 4) } else { (&k.index_1, 1) };
-            let (p0, per) = ((pos0 + g) as i32, n.div_ceil(32));
-            let grid = (tg.div_ceil(group) * per) as u32;
+            // a block has 8 tokens and 256 keys
+            let (p0, groups) = ((pos0 + g) as i32, tg.div_ceil(8));
+            let grid = (groups * n.div_ceil(256)) as u32;
             let (qg, wg) = (q.slice(g * iw, tg * iw), weight.slice(g * NA_IDX_HEADS, tg * NA_IDX_HEADS));
-            // SAFETY: the parameters of elb_na_index_* and elb_idx_pick_w in order, sizes checked above.
+            // SAFETY: the parameters of elb_na_index and elb_idx_pick_w in order, sizes checked above.
             unsafe {
-                self.launch(kernel, grid, 1024, &args![qg.arg(), wg.arg(), rows.idx.arg(), p0, tg as i32, top, scores.arg(), per as i32, n as i32])?;
+                self.launch(&k.index, grid, 128, &args![qg.arg(), wg.arg(), rows.idx.arg(), p0, tg as i32, top, scores.arg(), groups as i32, n as i32])?;
                 self.launch(&k.pick, tg as u32, 1024, &args![scores.arg(), n as i32, p0, 1i32, top, to.lists.arg(), top, g as i32])?;
             }
             g += tg;

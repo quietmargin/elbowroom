@@ -402,7 +402,8 @@ The gate's text in 12 pieces of 4,096 tokens, each begun with `<s>`, 24,564 posi
 | 128 | 0.00156 | 0.00145 | 14 | 0 | 0.25 | 98.53% |
 | 129 | 0.00152 | 0.00141 | 9 | 1 | 0.52 | 98.53% |
 | **limits** | | 0.00160 | 24 | 2 | | 97.78% |
-| the card | 0.00166 | 0.00151 | 19 | 0 | 0.37 | 98.38% |
+| the card, indexer's scores as first built | 0.00166 | 0.00151 | 19 | 0 | 0.37 | 98.38% |
+| the card, scores with the matrix instruction | 0.00175 | 0.00150 | 15 | 1 | 2.88 | 98.52% |
 
 - **Jumps belong to the model, not to one kernel:** two of the five rounded passes have one over 0.5 as well. Under the old rule the limit would have been anything from 0.00166 to 0.00185, by which pass it was taken from.
 - **The rule was written down before the other four passes were made** and not changed after. It is in [CONTRIBUTING.md](../CONTRIBUTING.md#the-accuracy-gate).
@@ -447,6 +448,32 @@ On every second request the client left the reasoning out of two older replies, 
 - With the reasoning put back, the replies are those a client gets that never left it out.
 - **Pauses of 3 to 10 s came in some runs of either build,** outside reading and writing, when free RAM and swap were both used up. They are not part of the times above.
 - Qwen4 still ends its reads for the copies.
+
+### Long contexts, and the indexer's scores
+
+Reading slowed to half between 16,000 and 117,000 tokens. A profile of a read from 68,000 to 120,000 tokens: 37% of the kernels' time went into the indexer's scores, which every token gives to all earlier ones, and 14% into picking the best 2,048. The scores now come from the float matrix instruction, 8 tokens a wave, one kernel for steps and reads.
+
+| a layer's attention, 256 tokens at once | before | with the matrix instruction |
+|---|--:|--:|
+| 32,000 tokens before | 5.5 ms | 2.2 ms |
+| 128,000 tokens before | 21.1 ms | 8.0 ms |
+| of that the scores (profiled) | 14.4 ms | 1.4 ms |
+
+In the server, two runs each in turn, a conversation that grows to 121,000 tokens:
+
+| tokens/s | before | with the matrix instruction |
+|---|--:|--:|
+| reading 8,400, to 15,700 | 1,990 and 1,998 | 2,182 and 2,177 |
+| reading 27,300, to 64,000 | 1,510 and 1,515 | 2,043 and 2,012 |
+| reading 19,200, to 117,000 | 1,026 and 1,027 | 1,610 and 1,605 |
+| reading 3,400, to 120,700 | 841 and 850 | 1,251 and 1,249 |
+| writing at 117,000 | 58.3 and 58.3 | 62.4 and 63.3 |
+
+- **Replies change,** as the last bits of the scores do and near-ties are picked otherwise. Steps and reads still give the same bits.
+- **Against 64-bit arithmetic** (`nano-parts`) the picks are those of the kernels before. Over 16,376 picks in a piece of the gate's text each of the two differs from 64-bit scores in one token. The error of a score is twice what it was, about one step of f32.
+- **The accuracy gate passes** with limits from five rounded passes ([figures](#how-near-to-the-exact-result)). With limits from one it was missed by a hair: KL 0.00175, limit 0.00174. One position of 24,564 made the difference, with a KL of 2.88; without it the mean is 0.00163. The cause is one near-tie (3.0841517 against 3.0841413) 372 tokens earlier: the same exchange put into 64-bit scores gives the same 2.877059. Of 12 other exchanges of the last pick for the next, each put into 64-bit scores alone, two did it as well.
+- **Tried, no gain:** other sizes of the scores' buffer, from a quarter to eight times. Four times took twice as long at 128,000 tokens.
+- **Picking is now the largest part** of attention at 128,000 tokens, about 70%.
 
 ### Several conversations, saved to RAM
 
