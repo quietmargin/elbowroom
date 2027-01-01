@@ -107,13 +107,18 @@ impl GpuStreams {
 
     /// The embedding of each token in all streams: [tokens][NS_STREAMS][NS_WIDTH]. `ids` has room for the tokens.
     pub fn embd(&self, gpu: &Gpu, table: &Table, tokens: &[u32], ids: &DevBuf<i32>, res: &DevBuf<f32>) -> Result<(), String> {
+        self.embd_in(gpu, table, tokens, ids, NS_STREAMS, res)
+    }
+
+    /// `embd` in so many streams: [tokens][streams][NS_WIDTH].
+    pub fn embd_in(&self, gpu: &Gpu, table: &Table, tokens: &[u32], ids: &DevBuf<i32>, streams: usize, res: &DevBuf<f32>) -> Result<(), String> {
         if tokens.iter().any(|t| *t as usize >= self.n_vocab) || tokens.len() > ids.len() {
             return Err("embedding: a token out of range, or too many tokens".into());
         }
-        let res = res.slice(0, tokens.len() * NS_STREAMS * NS_WIDTH);
+        let res = res.slice(0, tokens.len() * streams * NS_WIDTH);
         let go = |w: &DevBuf<u8>, list: Vec<i32>| {
             gpu.put(ids, &list)?;
-            gpu.embd_n(&self.k_embd, w, Format::Q8_0, ids, tokens.len(), NS_WIDTH, NS_STREAMS, &res)
+            gpu.embd_n(&self.k_embd, w, Format::Q8_0, ids, tokens.len(), NS_WIDTH, streams, &res)
         };
         // kernels of the step before may still read the list and the rows
         gpu.sync()?;
@@ -139,6 +144,21 @@ impl GpuStreams {
             return Err("only the first part has none before it".into());
         }
         gpu.ns_pass(&self.k_pass, res, out, &at.w, self.eps, (&at.gain, x), at.routed.as_ref().map(|g| (g, routed)))
+    }
+
+    pub fn n_vocab(&self) -> usize {
+        self.n_vocab
+    }
+
+    /// The logits of the first `n` tokens of the vocabulary, for one token's input in `x`.
+    pub fn first_logits(&self, gpu: &Gpu, x: &PartIn, n: usize, y: &DevBuf<f32>) -> Result<(), String> {
+        let rows = self.output.slice(0, n * (NS_WIDTH / 32 * 34));
+        gpu.mv_q8_0_n(&self.k_mv, &rows, NS_WIDTH, n, &x.q, &x.d, y, 1.0, 0, 1, NS_WIDTH, n)
+    }
+
+    /// The logits of the first `n` tokens that `list` names, for one token's input in `x`. `k`: elb_mv_q8_0_rows.
+    pub fn some_logits(&self, gpu: &Gpu, k: &Kernel, x: &PartIn, list: &DevBuf<i32>, n: usize, y: &DevBuf<f32>) -> Result<(), String> {
+        gpu.mv_q8_0_rows(k, &self.output, NS_WIDTH, self.n_vocab, list, n, &x.q, &x.d, y)
     }
 
     /// The logits of `t` tokens from the head's input: [t][n_vocab].

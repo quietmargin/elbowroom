@@ -186,8 +186,8 @@ pub fn probe_nano_draft(model: &str, draft: &str, requests: &str, out: &str, roo
     let create = |p: &str| std::fs::File::create(p).map_err(|e| format!("{p}: {e}"));
     let (mut file, mut replies) = (create(out)?, create(&format!("{out}.txt"))?);
     let mut fwd = match room {
-        Room::Slots(slots) => NanoForward::new(nano, 8192, slots, None)?,
-        Room::Bytes(budget) => NanoForward::new_elastic(nano, 8192, budget, None)?,
+        Room::Slots(slots) => NanoForward::new(nano, None, 8192, slots, None)?,
+        Room::Bytes(budget) => NanoForward::new_elastic(nano, None, 8192, budget, None)?,
     };
     for request in requests.as_array().ok_or("the requests are not a list")? {
         let start = Instant::now();

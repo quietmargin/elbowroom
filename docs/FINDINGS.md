@@ -342,7 +342,7 @@ A prompt goes through layer by layer, as with Qwen4. The mixers take 256 tokens 
 
 ### How often its draft block guesses right
 
-Not in the engine yet. The card wrote 24 replies of up to 500 tokens; then the block, in 64-bit arithmetic, guessed three tokens after every token (`nano-draft-probe`). The speeds are worked out from that and the step times above, with about 1 ms assumed for a guess; without drafts 60.6.
+The card wrote 24 replies of up to 500 tokens; then the block, in 64-bit arithmetic, guessed three tokens after every token (`nano-draft-probe`). The speeds are worked out from that and the step times above, with about 1 ms assumed for a guess; without drafts 60.6.
 
 | | first guess holds | window of 3 | stops when unsure |
 |---|--:|--:|--:|
@@ -354,6 +354,22 @@ Not in the engine yet. The card wrote 24 replies of up to 500 tokens; then the b
 - **A fixed window of 3, as for Qwen4, would make prose slower.** "Unsure": the product of the block's own probabilities is below 0.6.
 - **The list of the first 65,536 tokens is right here too.** Half of it does as well, twice as much is 2 to 3% slower, all tokens 8%, German and French included.
 - **The time of a guess matters more than the list.** With 2 ms in place of 1, prose gains next to nothing.
+
+### With its draft block on the card
+
+The same 24 requests to the server, up to 500 tokens each, with up to three drafts and without, 14,256 MiB, one run each. Every reply is the same word for word, sampled ones included.
+
+| tokens/s | without | with |
+|---|--:|--:|
+| code, edits, tool calls | 57 to 61 | 72 to 89 |
+| reasoning | 60 to 62 | 82 to 94 |
+| English prose | 59 to 61 | 63 to 71 |
+| five other languages | 61 to 65 | 65 to 74 |
+| mean | 60.9 | 75.4 |
+
+- A guess takes 1.1 to 1.3 ms, and 2.6 to 3 when it may be any token of the vocabulary.
+- The block has no kernel of its own: its single stream goes through the kernel for three, with weights that leave two out. Its experts are one more layer of the bank.
+- Against the block in 64-bit arithmetic with the same rounding its output is off by 0.6 to 0.7%, by 0.9% at worst; rounding itself makes 1.3 to 2.6%. The guesses are the same, but for the third at 3 places of 58.
 
 ### How near to the exact result
 

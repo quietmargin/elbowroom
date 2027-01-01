@@ -33,6 +33,8 @@ pub struct ServeOpts {
     /// with `vram`: MiB kept free for other programs, for which the engine gives card memory back; None: it does not
     pub give_back: Option<usize>,
     pub draft_vocab: usize,
+    /// the file of the draft block, for a model that has it apart
+    pub draft_model: Option<String>,
     pub sample: SampleOpts,
     /// the file of the image encoder; without it a message with an image is refused
     pub mmproj: Option<String>,
@@ -983,7 +985,8 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", o.port)).map_err(|e| format!("127.0.0.1:{}: {e}", o.port))?;
     let mmproj = o.mmproj.as_ref().map(|path| Gguf::open(Path::new(path))).transpose()?;
     let eye = mmproj.as_ref().map(|file| Prep::from_gguf(file).map(|prep| Eye { prep, held: Vec::new() })).transpose()?;
-    let mut fwd = m.on_card(&CardOpts { n_ctx: o.n_ctx, room: Room::of(o.vram, o.n_slots), pin: o.pin, encoder: mmproj.as_ref() })?;
+    let block = o.draft_model.as_ref().filter(|_| o.draft > 0).map(|path| Gguf::open(Path::new(path))).transpose()?;
+    let mut fwd = m.on_card(&CardOpts { n_ctx: o.n_ctx, room: Room::of(o.vram, o.n_slots), pin: o.pin, draft: block.as_ref(), encoder: mmproj.as_ref() })?;
     if let Some(mib) = o.give_back {
         fwd.share_card(mib << 20)?;
     }

@@ -159,6 +159,19 @@ impl GpuAttention {
         self.n = n.min(self.rows.cap());
     }
 
+    /// The first part of `run` alone: the tokens leave their rows for those after them.
+    pub fn leave(&mut self, gpu: &Gpu, k: &NaKernels, x: &PartIn, t: usize, w: &AttnWork) -> Result<(), String> {
+        if self.n + t > self.rows.cap() || t > w.cap {
+            return Err("the attention caches are full, or the work buffers do not fit".into());
+        }
+        // the matrices of the rows come after that of the queries
+        let at = NA_QUERY * (NS_WIDTH / 32 * 34);
+        gpu.mvg_q8_0(&self.w.slice(at, self.w.len() - at), NS_WIDTH, NA_ROWS, &x.q, &x.d, &w.rows, 1.0, 0, t, NS_WIDTH, NA_ROWS)?;
+        gpu.na_store(k, &w.rows, self.n, t, &self.k_norm, self.eps, &self.rows)?;
+        self.n += t;
+        Ok(())
+    }
+
     /// The layer for `t` tokens from their inputs in `x`: [t][NS_WIDTH], and their outputs.
     pub fn run(&mut self, gpu: &Gpu, k: &NaKernels, x: &PartIn, t: usize, w: &AttnWork) -> Result<DevBuf<f32>, String> {
         let pos0 = self.n;

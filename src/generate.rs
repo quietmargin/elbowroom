@@ -52,6 +52,7 @@ struct Pick {
 /// so this counts how many it would accept and does not make the run faster.
 /// `verify`: run the drafted tokens through the trunk before it is known whether they hold, and take back the
 /// ones that do not, as a step that checks them all at once will have to.
+/// `draft_model`: the draft block's file, for a model that has it apart.
 pub fn generate(
     model_path: &str,
     prompt_path: &str,
@@ -62,6 +63,7 @@ pub fn generate(
     verify: bool,
     pin: bool,
     draft_vocab: usize,
+    draft_model: Option<&str>,
 ) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
     let m = Weights::open(&g)?;
@@ -72,7 +74,8 @@ pub fn generate(
         return Err("the prompt has no tokens".into());
     }
     let end = end_tokens(&g, &tok);
-    let mut fwd = m.on_card(&CardOpts { n_ctx: prompt.len() + n_predict, room: Room::Slots(n_slots), pin, encoder: None })?;
+    let block = draft_model.filter(|_| draft > 0).map(|path| Gguf::open(Path::new(path))).transpose()?;
+    let mut fwd = m.on_card(&CardOpts { n_ctx: prompt.len() + n_predict, room: Room::Slots(n_slots), pin, draft: block.as_ref(), encoder: None })?;
     if draft > 0 {
         fwd.load_draft(prompt.len() + n_predict + draft, draft_vocab)?;
     }
@@ -543,7 +546,7 @@ pub fn converse(
     let tok = Tokenizer::from_gguf(&g)?;
     let end = end_tokens(&g, &tok);
     let think_end = tok.tokens.iter().position(|t| t == b"</think>").ok_or("no </think> token")? as u32;
-    let mut fwd = m.on_card(&CardOpts { n_ctx, room: Room::of(vram, n_slots), pin, encoder: None })?;
+    let mut fwd = m.on_card(&CardOpts { n_ctx, room: Room::of(vram, n_slots), pin, draft: None, encoder: None })?;
     if let Some(mib) = give_back {
         fwd.share_card(mib << 20)?;
     }

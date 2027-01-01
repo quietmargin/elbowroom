@@ -32,6 +32,8 @@ pub struct CardOpts<'a> {
     /// keep the experts in page-locked host memory. Qwen4: all of them, so the card fetches misses itself. Mistral 5 Nano: as
     /// many as fit, given back while other programs need the memory
     pub pin: bool,
+    /// the draft block's file, for a model that has it apart
+    pub draft: Option<&'a Gguf>,
     /// the image encoder's file
     pub encoder: Option<&'a Gguf>,
 }
@@ -86,6 +88,9 @@ impl<'a> Weights<'a> {
     pub fn on_card<'s>(&'s self, o: &CardOpts<'s>) -> Result<Box<dyn OnCard + 's>, String> {
         match self {
             Weights::Qwen4(m) => {
+                if o.draft.is_some() {
+                    return Err("this model's draft block is in its own file: start it without --draft-model".into());
+                }
                 let mut fwd = match o.room {
                     Room::Slots(n) => qwen4::forward::GpuForward::new(m, o.n_ctx, n, o.pin)?,
                     Room::Bytes(b) => qwen4::forward::GpuForward::new_elastic(m, o.n_ctx, b, o.pin)?,
@@ -99,10 +104,11 @@ impl<'a> Weights<'a> {
                 if o.encoder.is_some() {
                     return Err("the engine takes no images for this model yet: start it without --mmproj".into());
                 }
+                let draft = o.draft.map(nano::model::Nano::new).transpose()?;
                 let ram = o.pin.then_some((usize::MAX, crate::system::ram::RESERVE_MIB << 20));
                 Ok(Box::new(match o.room {
-                    Room::Slots(n) => nano::forward::NanoForward::new(m, o.n_ctx, n, ram)?,
-                    Room::Bytes(b) => nano::forward::NanoForward::new_elastic(m, o.n_ctx, b, ram)?,
+                    Room::Slots(n) => nano::forward::NanoForward::new(m, draft.as_ref(), o.n_ctx, n, ram)?,
+                    Room::Bytes(b) => nano::forward::NanoForward::new_elastic(m, draft.as_ref(), o.n_ctx, b, ram)?,
                 }))
             }
         }

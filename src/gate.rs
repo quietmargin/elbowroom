@@ -90,7 +90,7 @@ fn read_i32(r: &mut impl Read) -> Result<i32, String> {
 }
 
 fn forward<'a>(m: &'a Weights<'a>, n_ctx: usize, on_gpu: bool, n_slots: usize) -> Result<Box<dyn Forward + 'a>, String> {
-    Ok(if on_gpu { m.on_card(&CardOpts { n_ctx, room: Room::Slots(n_slots), pin: false, encoder: None })? } else { m.on_host()? })
+    Ok(if on_gpu { m.on_card(&CardOpts { n_ctx, room: Room::Slots(n_slots), pin: false, draft: None, encoder: None })? } else { m.on_host()? })
 }
 
 /// Token ids separated by anything that is no digit, as `elbowroom tokenize` prints them.
@@ -369,7 +369,7 @@ pub fn check_copies(
     if tokens.len() < n + AFTER || at == 0 || at >= n {
         return Err(format!("the file has fewer than {} tokens, or --at is not inside them", n + AFTER));
     }
-    let mut fwd = m.on_card(&CardOpts { n_ctx: tokens.len() + 16, room: Room::of(vram, n_slots), pin, encoder: None })?;
+    let mut fwd = m.on_card(&CardOpts { n_ctx: tokens.len() + 16, room: Room::of(vram, n_slots), pin, draft: None, encoder: None })?;
     if draft > 0 {
         fwd.load_draft(tokens.len() + 16, 0)?;
     }

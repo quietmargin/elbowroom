@@ -1,11 +1,14 @@
 //! Mistral 5 Nano's forward pass on the card: steps of up to `T_MAX` tokens, of which each can be taken back, and reads
-//! of many. Text only, without the draft block.
+//! of many. Text only. With the draft block's file the pass can guess the tokens that may come next.
 
 use crate::bank::Banks;
+use crate::draft_list::DraftList;
 use crate::forward::{Forward, Kept, OnCard, Step};
+use crate::gguf::Gguf;
 use crate::hip::{DevBuf, Gpu, NaKernels, PartIn, NA_HEAD, NA_IDX, NS_STREAMS, NS_WIDTH, NX_EXPERTS, T_MAX, WIDE_MAX};
 use crate::memory::Memory;
 use crate::nano::gpu_attention::{AttnWeights, AttnWork, GpuAttention};
+use crate::nano::gpu_draft::{DraftKept, GpuDraft, Guess, Home};
 use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, EXPERT_BYTES};
 use crate::nano::gpu_gdp::{GdpLayerKernels, GdpWeights, GdpWork, GpuGdp};
 use crate::nano::gpu_streams::{GpuStreams, Table};
@@ -28,21 +31,21 @@ struct Layer<'a> {
 }
 
 /// Kernels and work buffers, which all layers share. The launches run in order, so one set of buffers is enough.
-struct Shared {
-    k_gdp: GdpLayerKernels,
-    k_attn: NaKernels,
-    k_ffn: FfnKernels,
-    gdp: GdpWork,
-    attn: AttnWork,
-    plain: PlainWork,
-    experts: FfnWork,
+pub(super) struct Shared {
+    pub(super) k_gdp: GdpLayerKernels,
+    pub(super) k_attn: NaKernels,
+    pub(super) k_ffn: FfnKernels,
+    pub(super) gdp: GdpWork,
+    pub(super) attn: AttnWork,
+    pub(super) plain: PlainWork,
+    pub(super) experts: FfnWork,
     /// the streams of a launch's tokens: [WIDE_MAX][NS_STREAMS][NS_WIDTH]
-    res: DevBuf<f32>,
-    x: PartIn,
+    pub(super) res: DevBuf<f32>,
+    pub(super) x: PartIn,
     /// the input of the layer's experts, made before its mixer runs
-    routed: PartIn,
-    ids: DevBuf<i32>,
-    logits: DevBuf<f32>,
+    pub(super) routed: PartIn,
+    pub(super) ids: DevBuf<i32>,
+    pub(super) logits: DevBuf<f32>,
 }
 
 /// A launch takes up to `WIDE_MAX` tokens, and the work buffers hold as many. Experts outside the bank a read can hold at a
@@ -59,6 +62,7 @@ const LONG_MAX: usize = 16384;
 /// What `keep` copies. The rows in the attention caches stay where they are.
 struct Carried {
     state: Vec<Vec<f32>>,
+    draft: Option<DraftKept>,
 }
 
 pub struct NanoForward<'a> {
@@ -66,6 +70,9 @@ pub struct NanoForward<'a> {
     streams: GpuStreams,
     table: Table<'a>,
     layers: Vec<Layer<'a>>,
+    /// the draft block; it takes every token the trunk takes
+    draft: Option<GpuDraft<'a>>,
+    g: &'a Gguf,
     mem: Memory,
     ram: Option<RamExperts<'a>>,
     /// a step gives RAM back; not once `resize_ram` was used
@@ -83,22 +90,34 @@ pub struct NanoForward<'a> {
 impl<'a> NanoForward<'a> {
     /// `n_ctx`: tokens the attention caches hold. `n_slots`: experts kept on the card, per layer with experts. `ram`: the
     /// most bytes of page-locked RAM for the others, and how much stays free for other programs; None if they are copied
-    /// from the file's mapping when they are chosen.
-    pub fn new(m: &Nano<'a>, n_ctx: usize, n_slots: usize, ram: Option<(usize, usize)>) -> Result<NanoForward<'a>, String> {
-        NanoForward::build(m, n_ctx, n_slots, ram, None)
+    /// from the file's mapping when they are chosen. `draft`: the draft block's file.
+    pub fn new(m: &Nano<'a>, draft: Option<&Nano<'a>>, n_ctx: usize, n_slots: usize, ram: Option<(usize, usize)>) -> Result<NanoForward<'a>, String> {
+        NanoForward::build(m, draft, n_ctx, n_slots, ram, None)
     }
 
     /// As `new`, but with as many slots as fit in `budget` bytes of device buffers next to the context so far. `n_ctx` is the
     /// most tokens the context may reach.
-    pub fn new_elastic(m: &Nano<'a>, n_ctx: usize, budget: usize, ram: Option<(usize, usize)>) -> Result<NanoForward<'a>, String> {
-        NanoForward::build(m, n_ctx, 1, ram, Some(budget))
+    pub fn new_elastic(m: &Nano<'a>, draft: Option<&Nano<'a>>, n_ctx: usize, budget: usize, ram: Option<(usize, usize)>) -> Result<NanoForward<'a>, String> {
+        NanoForward::build(m, draft, n_ctx, 1, ram, Some(budget))
     }
 
-    fn build(m: &Nano<'a>, n_ctx: usize, n_slots: usize, ram: Option<(usize, usize)>, budget: Option<usize>) -> Result<NanoForward<'a>, String> {
+    fn build(
+        m: &Nano<'a>,
+        draft: Option<&Nano<'a>>,
+        n_ctx: usize,
+        n_slots: usize,
+        ram: Option<(usize, usize)>,
+        budget: Option<usize>,
+    ) -> Result<NanoForward<'a>, String> {
         let (gpu, s) = (Gpu::new()?, &m.s);
         let top = s.n_expert_used;
         // the bank counts only the layers that have experts
-        let n_routed = s.ff_exp.iter().filter(|w| **w > 0).count();
+        let n_trunk = s.ff_exp.iter().filter(|w| **w > 0).count();
+        // ELBOW_DRAFT_OWN: all experts of the draft block stay on the card, outside the bank
+        let own = std::env::var_os("ELBOW_DRAFT_OWN").is_some();
+        let n_routed = n_trunk + usize::from(draft.is_some() && !own);
+        // guesses stand at the places after the text
+        let n_ctx = n_ctx + if draft.is_some() { T_MAX } else { 0 };
         let banks = Banks::new(&gpu, &vec![EXPERT_BYTES; n_routed], n_slots, NX_EXPERTS, T_MAX * top, false, budget.is_some())?;
         let cap = Memory::first_ctx(budget.is_some(), n_ctx);
         let mut layers = Vec::with_capacity(s.n_layer);
@@ -112,7 +131,7 @@ impl<'a> NanoForward<'a> {
             let ffn = if s.ff_exp[il] > 0 {
                 place += 1;
                 let w = FfnWeights::of(m, il)?;
-                experts.push(w.experts);
+                experts.push((m.g, w.experts));
                 Some(FeedForward::Experts(GpuFfn::new(&gpu, &w, place - 1, banks.of(place - 1))?))
             } else if s.ff[il] > 0 {
                 Some(FeedForward::Plain(GpuPlain::new(&gpu, m, il)?))
@@ -121,6 +140,16 @@ impl<'a> NanoForward<'a> {
             };
             layers.push(Layer { mixer, ffn });
         }
+        let draft = match draft {
+            Some(d) => {
+                let home = if own { Home::Own } else { Home::Bank(n_trunk, banks.of(n_trunk)) };
+                if !own {
+                    experts.push((d.g, FfnWeights::of(d, d.s.n_layer - 1)?.experts));
+                }
+                Some(GpuDraft::new(&gpu, d, cap, home)?)
+            }
+            None => None,
+        };
         let shared = Shared {
             k_gdp: GdpLayerKernels::new(&gpu)?,
             k_attn: NaKernels::new(&gpu)?,
@@ -136,13 +165,15 @@ impl<'a> NanoForward<'a> {
             logits: gpu.alloc(T_MAX * s.n_vocab)?,
         };
         let ram = match ram {
-            Some((most, reserve)) => Some(RamExperts::new(&gpu, m.g, experts, NX_EXPERTS, EXPERT_BYTES, most, reserve)?),
+            Some((most, reserve)) => Some(RamExperts::new(&gpu, experts, NX_EXPERTS, EXPERT_BYTES, most, reserve)?),
             None => None,
         };
         Ok(NanoForward {
             streams: GpuStreams::new(&gpu, m)?,
             table: Table::on_host(&gpu, m, WIDE_MAX)?,
             layers,
+            draft,
+            g: m.g,
             mem: Memory::new(banks, n_routed, budget, n_ctx),
             ram,
             watch_ram: true,
@@ -159,7 +190,25 @@ impl<'a> NanoForward<'a> {
     /// The input of the output matrix for the `t` tokens of the last step: what the draft block reads.
     pub fn head_in(&self, t: usize) -> Result<Vec<Vec<f32>>, String> {
         self.gpu.sync()?;
-        Ok(self.gpu.download(&self.shared.x.slice(0, t).x)?.chunks(NS_WIDTH).map(<[f32]>::to_vec).collect())
+        // the draft block writes over the work buffer
+        let from = self.draft.as_ref().map_or_else(|| self.shared.x.slice(0, t).x, |d| d.heads(t));
+        Ok(self.gpu.download(&from)?.chunks(NS_WIDTH).map(<[f32]>::to_vec).collect())
+    }
+
+    /// `Forward::draft`, with what the block was sure of, and its input of the output matrix at the last guess if `out`.
+    pub fn guess(&mut self, token: u32, depth: usize, out: bool) -> Result<(Vec<Guess>, Vec<f32>), String> {
+        self.fit(self.n + depth)?;
+        let Self { gpu, streams, table, shared: w, ram, draft, .. } = self;
+        let block = draft.as_mut().ok_or("the draft block is not loaded")?;
+        let made = block.guess(gpu, streams, table, token, depth, w, ram.as_mut())?;
+        Ok((made, if out { gpu.download(&w.x.slice(0, 1).x)? } else { Vec::new() }))
+    }
+
+    /// Guesses go on while the product of their shares is at least `sure`: 0 for always `depth` of them.
+    pub fn set_sure(&mut self, sure: f32) {
+        if let Some(d) = &mut self.draft {
+            d.sure = sure;
+        }
     }
 
     /// Experts copied to the card so far.
@@ -189,7 +238,8 @@ impl<'a> NanoForward<'a> {
     }
 
     fn attention(&mut self) -> impl Iterator<Item = &mut GpuAttention> + use<'_, 'a> {
-        self.layers.iter_mut().filter_map(|l| if let Mixer::Attention(a) = &mut l.mixer { Some(a) } else { None })
+        let trunk = self.layers.iter_mut().filter_map(|l| if let Mixer::Attention(a) = &mut l.mixer { Some(a) } else { None });
+        trunk.chain(self.draft.as_mut().map(|d| &mut d.attn))
     }
 
     /// The history and the state of each recurrent layer.
@@ -198,7 +248,10 @@ impl<'a> NanoForward<'a> {
     }
 
     fn set_cap(&mut self, cap: usize) -> Result<(), String> {
-        let Self { gpu, layers, .. } = self;
+        let Self { gpu, layers, draft, .. } = self;
+        if let Some(d) = draft {
+            d.attn.set_cap(gpu, cap)?;
+        }
         for l in layers {
             if let Mixer::Attention(a) = &mut l.mixer {
                 a.set_cap(gpu, cap)?;
@@ -263,7 +316,8 @@ impl<'a> NanoForward<'a> {
             step = self.grow_experts(t)?;
             all = Some((res, made, PartIn::new(&self.gpu, step)?, PartIn::new(&self.gpu, step)?));
         }
-        let Self { gpu, streams, table, layers, mem, ram, watch_ram, shared: w, .. } = self;
+        let start = self.n == 0;
+        let Self { gpu, streams, table, layers, draft, mem, ram, watch_ram, shared: w, .. } = self;
         let res_of = |c: usize, tc: usize| all.as_ref().map_or(w.res.slice(0, tc * wide), |a| a.0.slice(c * wide, tc * wide));
         for &(c, tc) in &chunks {
             streams.embd(gpu, table, &tokens[c..c + tc], &w.ids, &res_of(c, tc))?;
@@ -312,7 +366,13 @@ impl<'a> NanoForward<'a> {
             }
             part += 1 + layer.ffn.is_some() as usize;
         }
-        // the launches so far read `all`; nothing of the last part is carried on
+        if let Some(block) = draft {
+            for (&(c, tc), made) in chunks.iter().zip(&made) {
+                streams.pass(gpu, part, &res_of(c, tc), made.as_ref(), &w.x, &w.routed)?;
+                block.see(gpu, streams, table, &tokens[c..c + tc], start && c == 0, w)?;
+            }
+        }
+        // the launches so far read `all`; without the block nothing of the last part is carried on
         gpu.sync()
     }
 
@@ -375,6 +435,10 @@ impl Forward for NanoForward<'_> {
             gpu.sync()?;
             logits = gpu.download(&y)?.chunks(self.n_vocab).map(<[f32]>::to_vec).collect();
         }
+        if let Some(block) = &mut self.draft {
+            // after the logits, so that the card does it while the host chooses the next token
+            block.see(gpu, &self.streams, &self.table, tokens, self.n == 0, w)?;
+        }
         self.n += t;
         self.undo = t;
         Ok(logits)
@@ -429,6 +493,9 @@ impl Forward for NanoForward<'_> {
                 Mixer::Attention(l) => l.truncate(self.n),
             }
         }
+        if let Some(d) = &mut self.draft {
+            d.back(n, self.n);
+        }
         Ok(())
     }
 
@@ -440,6 +507,9 @@ impl Forward for NanoForward<'_> {
                 Mixer::Attention(l) => l.truncate(0),
             }
         }
+        if let Some(d) = &mut self.draft {
+            d.reset();
+        }
         (self.n, self.undo) = (0, 0);
         // a new pass starts with small caches again, and the bank gets their room at the next step
         if let Some(max_ctx) = self.mem.max_ctx() {
@@ -449,9 +519,25 @@ impl Forward for NanoForward<'_> {
         Ok(())
     }
 
+    fn draft(&mut self, token: u32, depth: usize) -> Result<Vec<u32>, String> {
+        let (made, _) = self.guess(token, depth, false)?;
+        let sure = self.draft.as_ref().map_or(0.0, |d| d.sure);
+        let mut chance = 1.0;
+        // the last one may be one guess too many
+        Ok(made
+            .iter()
+            .take_while(|g| {
+                chance *= g.share;
+                chance >= sure
+            })
+            .map(|g| g.token)
+            .collect())
+    }
+
     fn keep(&self) -> Result<Kept, String> {
         self.gpu.sync()?;
-        Ok(Kept::new(self.n, Carried { state: self.carried().map(|b| self.gpu.download(b)).collect::<Result<_, _>>()? }))
+        let draft = self.draft.as_ref().map(|d| d.keep(&self.gpu)).transpose()?;
+        Ok(Kept::new(self.n, Carried { state: self.carried().map(|b| self.gpu.download(b)).collect::<Result<_, _>>()?, draft }))
     }
 
     fn restore(&mut self, kept: &Kept) -> Result<(), String> {
@@ -465,6 +551,9 @@ impl Forward for NanoForward<'_> {
             self.gpu.put(b, h)?;
         }
         self.attention().for_each(|a| a.truncate(n));
+        if let (Some(d), Some(k)) = (&mut self.draft, &k.draft) {
+            d.restore(&self.gpu, k, n)?;
+        }
         (self.n, self.undo) = (n, 0);
         Ok(())
     }
@@ -491,8 +580,11 @@ impl OnCard for NanoForward<'_> {
         Ok(())
     }
 
-    fn load_draft(&mut self, _n_ctx: usize, _vocab: usize) -> Result<(), String> {
-        Err("the engine has no draft block for this model yet: start it without --draft".into())
+    /// The block is there from the start, if its file was given: here only what it picks among.
+    fn load_draft(&mut self, _n_ctx: usize, vocab: usize) -> Result<(), String> {
+        let block = self.draft.as_mut().ok_or("this model's draft block is a file of its own: give it with --draft-model=<file>, or start without --draft")?;
+        block.list = DraftList::new(self.g, self.n_vocab, vocab)?;
+        Ok(())
     }
 
     fn set_long(&mut self, cap: usize) {
@@ -502,6 +594,13 @@ impl OnCard for NanoForward<'_> {
     fn state(&self) -> Result<Vec<(String, Vec<f32>)>, String> {
         self.gpu.sync()?;
         let mut out = Vec::new();
+        let rows = |of: &str, a: &GpuAttention, out: &mut Vec<(String, Vec<f32>)>| {
+            for (name, rows, width) in [("keys", &a.rows.k, NA_HEAD), ("values", &a.rows.v, NA_HEAD), ("indexer", &a.rows.idx, NA_IDX)] {
+                let bits = self.gpu.download(&rows.slice(0, a.len() * width))?;
+                out.push((format!("{of} {name}"), bits.into_iter().map(f32::from).collect()));
+            }
+            Ok::<_, String>(())
+        };
         for (il, l) in self.layers.iter().enumerate() {
             match &l.mixer {
                 Mixer::Gdp(g) => {
@@ -509,13 +608,12 @@ impl OnCard for NanoForward<'_> {
                     out.push((format!("layer {il} history"), self.gpu.download(hist)?));
                     out.push((format!("layer {il} state"), self.gpu.download(state)?));
                 }
-                Mixer::Attention(a) => {
-                    for (name, rows, width) in [("keys", &a.rows.k, NA_HEAD), ("values", &a.rows.v, NA_HEAD), ("indexer", &a.rows.idx, NA_IDX)] {
-                        let bits = self.gpu.download(&rows.slice(0, a.len() * width))?;
-                        out.push((format!("layer {il} {name}"), bits.into_iter().map(f32::from).collect()));
-                    }
-                }
+                Mixer::Attention(a) => rows(&format!("layer {il}"), a, &mut out)?,
             }
+        }
+        if let Some(d) = &self.draft {
+            rows("draft block", &d.attn, &mut out)?;
+            out.push(("draft block before".into(), self.gpu.download(&d.heads(1))?));
         }
         Ok(out)
     }

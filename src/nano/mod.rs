@@ -4,6 +4,7 @@ pub mod chat;
 pub mod exact;
 pub mod forward;
 pub mod gpu_attention;
+pub mod gpu_draft;
 pub mod gpu_ffn;
 pub mod gpu_gdp;
 pub mod gpu_streams;

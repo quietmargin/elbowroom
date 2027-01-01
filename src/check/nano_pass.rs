@@ -23,12 +23,18 @@ fn kl(p: &[f64], q: &[f64]) -> f64 {
     logs(p).iter().zip(logs(q)).map(|(a, b)| a.exp() * (a - b)).sum()
 }
 
-fn same(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+/// The token ids of a file, whatever stands between them.
+pub(super) fn read_ids(path: &str) -> Result<Vec<u32>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    text.split(|c: char| !c.is_ascii_digit()).filter(|w| !w.is_empty()).map(|w| w.parse().map_err(|_| format!("{path}: bad token id {w}"))).collect()
+}
+
+pub(super) fn same(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
     a.len() == b.len() && a.iter().flatten().map(|x| x.to_bits()).eq(b.iter().flatten().map(|x| x.to_bits()))
 }
 
 /// One number for all bits, to compare runs of the program.
-fn digest(a: &[Vec<f32>]) -> u64 {
+pub(super) fn digest(a: &[Vec<f32>]) -> u64 {
     a.iter().flatten().fold(0xcbf2_9ce4_8422_2325, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
@@ -40,12 +46,7 @@ pub fn check_nano_pass(model: &str, ids: &str, room: Room, n: usize, ram: Option
     const MAX_KL: f64 = 0.02;
     let g = Gguf::open(Path::new(model))?;
     let m = Nano::new(&g)?;
-    let text = std::fs::read_to_string(ids).map_err(|e| format!("{ids}: {e}"))?;
-    let tokens = text
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.parse().map_err(|_| format!("{ids}: bad token id {w}")))
-        .collect::<Result<Vec<u32>, String>>()?;
+    let tokens = read_ids(ids)?;
     let start = Instant::now();
     let mut exact = Vec::new();
     for rounding in [Rounding::Engine, Rounding::None].into_iter().filter(|_| against_exact) {
@@ -60,9 +61,9 @@ pub fn check_nano_pass(model: &str, ids: &str, room: Room, n: usize, ram: Option
     let start = Instant::now();
     let n_ctx = 4096.max(tokens.len() + n + T_MAX);
     let mut fwd = match room {
-        Room::Slots(slots) => NanoForward::new(&m, n_ctx, slots, ram)?,
+        Room::Slots(slots) => NanoForward::new(&m, None, n_ctx, slots, ram)?,
         // the context may grow past its first size
-        Room::Bytes(budget) => NanoForward::new_elastic(&m, 2 * n_ctx, budget, ram)?,
+        Room::Bytes(budget) => NanoForward::new_elastic(&m, None, 2 * n_ctx, budget, ram)?,
     };
     println!("on the card in {:.1} s: {} MiB, {} slots a layer", start.elapsed().as_secs_f64(), crate::hip::allocated() >> 20, fwd.memory().slots());
     let in_ram = |fwd: &NanoForward| fwd.ram().map_or((0, 0), |r| (r.bytes(), r.from_file));

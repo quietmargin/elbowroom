@@ -136,9 +136,8 @@ struct Watch {
 }
 
 pub struct RamExperts<'a> {
-    g: &'a Gguf,
-    /// per layer with experts, by its place among them
-    layers: Vec<Experts<'a>>,
+    /// per layer with experts, by its place among them: the file they are in, and where
+    layers: Vec<(&'a Gguf, Experts<'a>)>,
     n_expert: usize,
     record: usize,
     places: Places,
@@ -157,14 +156,13 @@ impl<'a> RamExperts<'a> {
     /// RAM cannot be read: memory nobody watches would not be given back.
     pub fn new(
         gpu: &Gpu,
-        g: &'a Gguf,
-        layers: Vec<Experts<'a>>,
+        layers: Vec<(&'a Gguf, Experts<'a>)>,
         n_expert: usize,
         record: usize,
         limit: usize,
         reserve: usize,
     ) -> Result<RamExperts<'a>, String> {
-        if n_expert == 0 || record == 0 || layers.iter().any(|w| w.iter().map(|m| m.len()).sum::<usize>() != n_expert * record) {
+        if n_expert == 0 || record == 0 || layers.iter().any(|(_, w)| w.iter().map(|m| m.len()).sum::<usize>() != n_expert * record) {
             return Err("experts in RAM: the layers do not have the size given".into());
         }
         let n_keys = layers.len() * n_expert;
@@ -175,7 +173,6 @@ impl<'a> RamExperts<'a> {
         let mut rule = GiveBack::new(Rule { limit, reserve, chunk: block, quiet: Duration::from_secs(30) });
         let budget = rule.look(Duration::ZERO, room);
         let mut ram = RamExperts {
-            g,
             layers,
             n_expert,
             record,
@@ -222,20 +219,20 @@ impl<'a> RamExperts<'a> {
 
     /// Reads experts from the file: (slot, key) each. They are in their places only if all went well.
     fn load(&mut self, part: &[(usize, usize)]) -> Result<(), String> {
-        let (g, n) = (self.g, self.n_expert);
-        let sources: Vec<Experts> = part.iter().map(|(_, key)| expert(self.layers[key / n], key % n, n)).collect();
+        let n = self.n_expert;
+        let sources: Vec<(&Gguf, Experts)> = part.iter().map(|(_, key)| (self.layers[key / n].0, expert(self.layers[key / n].1, key % n, n))).collect();
         let mut records = self.records();
         // each matrix is a piece of its own: they are far apart in the file
-        let mut work: Vec<(&[u8], &mut [u8])> = Vec::with_capacity(2 * part.len());
-        for ((slot, _), from) in part.iter().zip(sources) {
+        let mut work: Vec<(&Gguf, &[u8], &mut [u8])> = Vec::with_capacity(2 * part.len());
+        for ((slot, _), (g, from)) in part.iter().zip(sources) {
             let mut to = records[*slot].take().ok_or("experts in RAM: a slot is written twice")?;
             for matrix in from.into_iter().filter(|m| !m.is_empty()) {
                 let (head, rest) = to.split_at_mut(matrix.len());
-                work.push((matrix, head));
+                work.push((g, matrix, head));
                 to = rest;
             }
         }
-        in_threads(&mut work, READERS, |w| w.iter_mut().try_for_each(|(from, to)| g.read(from, to)))?;
+        in_threads(&mut work, READERS, |w| w.iter_mut().try_for_each(|(g, from, to)| g.read(from, to)))?;
         for &(slot, key) in part {
             self.places.put(slot, key);
         }

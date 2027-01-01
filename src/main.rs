@@ -129,6 +129,7 @@ const USAGE: &str = "usage:
                                           tokens per second of the GPU forward pass. --pin (also for generate): keep
                                           the experts in page-locked host memory, 25 GiB, and let the device fetch them
   elbowroom serve <model.gguf> [--port=N] [--name=S] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--draft-vocab=N] [--mmproj=<file>]
+                         [--draft-model=<file>]
                          [--reasoning-budget-message=S] [--reasoning-effort=S]
                          [--copies=N] [--read=N] [--give-back[=MiB]] [--no-warm-up] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
                                           the chat server on 127.0.0.1: /v1/chat/completions, /v1/models, /health.
@@ -143,11 +144,13 @@ const USAGE: &str = "usage:
                                           its memory, so that 512 MiB (or as many as given) stay free; 0: they do not
                                           --no-warm-up: do not write a short reply for nobody before the first
                                           request; the first reply is then about half a second slower
+                                          --draft-model: the draft block's file, for a model that has it apart
   elbowroom converse <model.gguf> <conversation file>... [--n=N] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--give-back[=MiB]] [--draft-vocab=N]
                                          [--sample] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
                                           chat requests turn by turn, as a server gets them, with tokens/s per request;
                                           tools/gdepth-convs.py writes the gdepth conversations
   elbowroom generate <model.gguf> <prompt file> [--n=N] [--slots=N] [--trace=<file>] [--draft=N] [--verify] [--pin] [--draft-vocab=N]
+                         [--draft-model=<file>]
                                           continue the prompt at temperature 0 on the GPU; the trace has one
                                           line per token: id, logit margin, runner-up id, both texts. --draft counts
                                           how many tokens of the draft block the trunk would accept; --verify runs
@@ -165,6 +168,9 @@ const USAGE: &str = "usage:
                                           its whole pass on the card against that pass, then N more tokens;
                                           --ram: up to so much of the experts in page-locked RAM, given back
                                           while other programs need it
+  elbowroom nano-draft <model.gguf> <draft block.gguf> <token ids> [--slots=N | --vram=MiB] [--n=N] [--ram=MiB] [--ram-reserve=MiB]
+                                          its draft block on the card against the one in 64-bit arithmetic, and
+                                          against itself with other steps; then the time of a guess over N tokens
   elbowroom nano-draft-probe <model.gguf> <draft block.gguf> <requests.json> <out.jsonl> [--slots=N | --vram=MiB]
                                           Mistral 5 Nano answers requests on the card; then its draft block, in 64-bit
                                           arithmetic, guesses after every token of the replies
@@ -249,6 +255,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let real = |f: &str| args.iter().find_map(|a| a.strip_prefix(f)?.strip_prefix('=')?.parse::<f32>().ok());
+    let draft_model = args.iter().find_map(|a| a.strip_prefix("--draft-model="));
     let give_back = value("--give-back").or(flag("--give-back").then_some(system::card::RESERVE_MIB)).filter(|&mib| mib > 0);
     let sample = sample::SampleOpts {
         on: flag("--sample"),
@@ -365,6 +372,7 @@ fn main() -> ExitCode {
                 vram: value("--vram"),
                 give_back,
                 draft_vocab: value("--draft-vocab").unwrap_or(0),
+                draft_model: draft_model.map(str::to_string),
                 sample: sample.clone(),
                 mmproj: args.iter().find_map(|a| a.strip_prefix("--mmproj=")).map(str::to_string),
                 copies: value("--copies").unwrap_or(16),
@@ -399,6 +407,7 @@ fn main() -> ExitCode {
                 flag("--verify"),
                 flag("--pin"),
                 value("--draft-vocab").unwrap_or(0),
+                draft_model,
             )
         }
         ["same-text", model, trace, other] => generate::same_text(model, trace, other),
@@ -415,6 +424,14 @@ fn main() -> ExitCode {
             value("--n").unwrap_or(0),
             value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
             !flag("--no-exact"),
+        ),
+        ["nano-draft", model, draft, ids] => check::check_nano_draft(
+            model,
+            draft,
+            ids,
+            models::Room::of(value("--vram"), value("--slots").unwrap_or(64)),
+            value("--n").unwrap_or(64),
+            value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
         ),
         ["nano-draft-probe", model, draft, requests, out] => {
             check::probe_nano_draft(model, draft, requests, out, models::Room::of(value("--vram"), value("--slots").unwrap_or(64)))
