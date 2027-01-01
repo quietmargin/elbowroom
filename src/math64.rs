@@ -7,6 +7,8 @@ use crate::quant::{f16_to_f32, f32_to_f16, Format, Matrix, K_BLOCK, Q8_BLOCK, Q8
 pub enum Rounding {
     None,
     Llama,
+    /// as `Llama`, but so many steps on each side of zero where that has 127: as good a rounding, whose errors fall otherwise
+    Steps(u8),
     /// as `Llama`, but the mixes get their inputs in 16 bits, as the kernels do
     Engine,
 }
@@ -117,17 +119,18 @@ impl Math {
         if self.rounding == Rounding::None {
             return x.to_vec();
         }
+        let steps = if let Rounding::Steps(n) = self.rounding { f64::from(n) } else { 127.0 };
         let mut out = Vec::with_capacity(x.len());
         for b in x.chunks_exact(block) {
             if block == Q8_BLOCK {
                 let amax = b.iter().fold(0f64, |m, v| m.max(v.abs()));
-                let mul = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-                let d = f16_to_f32(f32_to_f16((amax / 127.0) as f32)) as f64;
+                let mul = if amax > 0.0 { steps / amax } else { 0.0 };
+                let d = f16_to_f32(f32_to_f16((amax / steps) as f32)) as f64;
                 out.extend(b.iter().map(|v| d * (v * mul).round_ties_even()));
             } else {
                 let max = b.iter().fold(0f64, |m, &v| if v.abs() > m.abs() { v } else { m });
-                let iscale = if max == 0.0 { 0.0 } else { -127.0 / max };
-                out.extend(b.iter().map(|v| if max == 0.0 { 0.0 } else { (iscale * v).round_ties_even().min(127.0) / iscale }));
+                let iscale = if max == 0.0 { 0.0 } else { -steps / max };
+                out.extend(b.iter().map(|v| if max == 0.0 { 0.0 } else { (iscale * v).round_ties_even().min(steps) / iscale }));
             }
         }
         out
@@ -137,7 +140,7 @@ impl Math {
     pub fn kept(&self, x: f64) -> f64 {
         match self.rounding {
             Rounding::None => x,
-            Rounding::Llama | Rounding::Engine => f16_to_f32(f32_to_f16(x as f32)) as f64,
+            Rounding::Llama | Rounding::Steps(_) | Rounding::Engine => f16_to_f32(f32_to_f16(x as f32)) as f64,
         }
     }
 
@@ -230,6 +233,19 @@ pub fn round_f32(v: &mut [f64]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_steps_round_as_finely() {
+        let x: Vec<f64> = (0..K_BLOCK).map(|i| (i as f64 * 0.7).sin()).collect();
+        let run = |rounding, block| Math { rounding, spread: false }.act(&x, block);
+        for block in [Q8_BLOCK, K_BLOCK] {
+            assert!(run(Rounding::Llama, block) == run(Rounding::Steps(127), block));
+            let other = run(Rounding::Steps(125), block);
+            assert!(other != run(Rounding::Llama, block));
+            // half a step, and what the f16 of the step itself adds
+            assert!(x.iter().zip(&other).all(|(a, b)| (a - b).abs() < 0.51 / 125.0 + 1e-3 * a.abs()));
+        }
+    }
 
     #[test]
     fn side_by_side_sums_take_every_value_once() {

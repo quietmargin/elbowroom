@@ -387,10 +387,40 @@ The gate's text in 12 pieces of 4,096 tokens, each begun with `<s>`, 24,564 posi
 | the card | 0.00166 | 98.4% |
 
 - **Perplexity** 3.3677 on the card, 3.3662 exact. Standard error of the card's KL: 0.00004.
-- **The limits** follow Qwen4's rule: a KL of at most 0.00174 and at least 97.7%. Both come from the rounded pass, so they are far tighter in size than Qwen4's.
+- **The limits** first followed Qwen4's rule, from one rounded pass: a KL of at most 0.00174 and at least 97.7%. They now come from five, see below.
 - **Rounding costs this model far less than Qwen4,** whose rounded pass is at 0.045.
 - llama.cpp itself was not run on it.
 - The two reference files took 90 minutes each, two pieces at a time, 12 GiB each.
+
+**One rounded pass was too few.** Five of them, 8-bit inputs with 125 to 129 steps on each side of zero, all about equally coarse:
+
+| | mean KL | without the worst 24 positions | over 0.1 | over 0.5 | largest | same top token |
+|---|--:|--:|--:|--:|--:|--:|
+| 125 steps | 0.00168 | 0.00152 | 23 | 0 | 0.28 | 98.47% |
+| 126 | 0.00170 | 0.00149 | 15 | 1 | 2.41 | 98.46% |
+| 127, as llama.cpp | 0.00160 | 0.00147 | 13 | 0 | 0.34 | 98.41% |
+| 128 | 0.00156 | 0.00145 | 14 | 0 | 0.25 | 98.53% |
+| 129 | 0.00152 | 0.00141 | 9 | 1 | 0.52 | 98.53% |
+| **limits** | | 0.00160 | 24 | 2 | | 97.78% |
+| the card | 0.00166 | 0.00151 | 19 | 0 | 0.37 | 98.38% |
+
+- **Jumps belong to the model, not to one kernel:** two of the five rounded passes have one over 0.5 as well. Under the old rule the limit would have been anything from 0.00166 to 0.00185, by which pass it was taken from.
+- **The rule was written down before the other four passes were made** and not changed after. It is in [CONTRIBUTING.md](../CONTRIBUTING.md#the-accuracy-gate).
+- **The limit for jumps over 0.5 is weak:** it rests on two in five passes. It sees a build that jumps often, not one that jumps a little more than it should.
+
+Faults put into the kernels, the whole text each:
+
+| | without the worst 24 | over 0.1 | over 0.5 | same top token | gate | `nano-parts` |
+|---|--:|--:|--:|--:|---|---|
+| decay 0.1% off | 0.03617 | 2,387 | 157 | 93.38% | seen | |
+| decay 0.01% off | 0.00295 | 34 | 0 | 97.97% | seen | |
+| the last of 10 experts left out | 0.00551 | 99 | 3 | 97.20% | seen | |
+| attention scores 5% off | 0.00265 | 26 | 1 | 98.11% | seen | |
+| indexer's queries cut to 8 bits of mantissa | 0.00142 | 13 | 1 | 98.46% | **not seen** | seen |
+| indexer's sum not cut at zero | 0.00146 | 13 | 1 | 98.53% | **not seen** | seen |
+
+- **The gate is nearly blind to the indexer.** The old rule passes the same two faults. Which tokens stand at the edge of 2,048 matters little to the output on pieces of 4,096 tokens. `nano-parts` finds 63 and 173 of 256 tokens with other picks; the unbroken build has at most one. A change to the indexer needs both checks.
+- Empty cells were not run in this round.
 
 ### Waiting after tool calls
 

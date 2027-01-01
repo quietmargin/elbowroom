@@ -96,14 +96,20 @@ const USAGE: &str = "usage:
   elbowroom check-forward <model.gguf> <steps dump dir> [--gpu]
                                           the whole forward pass on the dump's tokens: the engine's own layers
                                           feed each other, compared after every layer and at the logits
-  elbowroom gate <model.gguf> <exact file> <rounded file> --rounded [--gpu] [--slots=N] [--chunks=N]
+  elbowroom gate <model.gguf> <exact file> <rounded file>... --rounded [--gpu] [--slots=N] [--chunks=N]
+                 [--batched] [--save=<file>]
                                           the accuracy gate: KL and top-token agreement against the exact
                                           result. The files are from write-exact, without and with
-                                          --llama-rounding; the second gives the limits
+                                          --llama-rounding; the second gives the limits. With several
+                                          rounded files, or what base-kl --save wrote of them, large jumps
+                                          are counted and not averaged. --batched: the same bits in less time,
+                                          if the checks of reads pass; --save: every position's KL
+  elbowroom gate-again <exact file> <positions of the engine> <rounded file> <rounded file>...
+                                          that verdict on positions which gate --save wrote
   elbowroom gate <model.gguf> <base file> [--gpu] [--slots=N] [--chunks=N]
                                           the same numbers against one file, also one from
                                           llama-perplexity --kl-divergence-base; no verdict
-  elbowroom base-kl <base file> <other base file>
+  elbowroom base-kl <base file> <other base file> [--save=<file>]
                                           the same numbers between two such files of the same text
   elbowroom check-wide <model.gguf> <token ids file> [--n=N] [--wide=N] [--slots=N] [--vram=MiB] [--pin] [--draft=N]
                                           the first N tokens read with steps of 4 and with wide steps: the same bits
@@ -164,8 +170,9 @@ const USAGE: &str = "usage:
                                           them through the trunk and takes back the rejected ones
   elbowroom same-text <model.gguf> <trace file> <text file>
                                           compare a trace with the continuation another engine wrote
-  elbowroom write-exact <model.gguf> <token ids file, or base file for its tokens> <out file> [--at-once=N] [--chunks=N] [--llama-rounding]
-                                          a base file for `gate` from the pass in 64-bit arithmetic, in chunks of 4096
+  elbowroom write-exact <model.gguf> <token ids file, or base file for its tokens> <out file> [--at-once=N] [--chunks=N] [--llama-rounding | --steps=N]
+                                          a base file for `gate` from the pass in 64-bit arithmetic, in chunks of 4096;
+                                          --steps: rounds as llama.cpp does, with N steps a side for its 127
   elbowroom nano-exact <model.gguf> <token ids file> <out> [--llama-rounding] [--layers=N] [--top-k=N]
                                           Mistral 5 Nano in 64-bit arithmetic; writes <out>.layers, .head, .logits
                                           and .choices
@@ -342,10 +349,19 @@ fn main() -> ExitCode {
             check::check_image(model, dump, flag("--gpu"), Some(rows))
         }),
         ["check-forward", model, dump] => check::check_forward(model, dump, flag("--gpu")),
-        ["gate", model, base] if !flag("--rounded") => gate::gate(model, base, None, flag("--gpu"), value("--slots").unwrap_or(32), value("--chunks")),
-        ["gate", model, exact, rounded] if flag("--rounded") => {
-            gate::gate(model, exact, Some(rounded), flag("--gpu"), value("--slots").unwrap_or(32), value("--chunks"))
-        }
+        ["gate", model, base, ref rounded @ ..] if rounded.is_empty() != flag("--rounded") => gate::gate(
+            model,
+            base,
+            rounded,
+            &gate::GateOpts {
+                on_gpu: flag("--gpu"),
+                n_slots: value("--slots").unwrap_or(32),
+                max_chunks: value("--chunks"),
+                batched: flag("--batched"),
+                save: args.iter().find_map(|a| a.strip_prefix("--save=")),
+            },
+        ),
+        ["gate-again", exact, engine, ref rounded @ ..] if rounded.len() > 1 => gate::gate_again(exact, engine, rounded),
         ["check-wide", model, tokens] => gate::check_wide(
             model,
             tokens,
@@ -424,9 +440,14 @@ fn main() -> ExitCode {
             )
         }
         ["same-text", model, trace, other] => generate::same_text(model, trace, other),
-        ["base-kl", a, b] => gate::base_kl(a, b).map(|_| ()),
+        ["base-kl", a, b] => gate::base_kl(a, b, args.iter().find_map(|a| a.strip_prefix("--save="))).map(|_| ()),
+        ["write-exact", ..] if value("--steps").is_some_and(|n| !(64..=255).contains(&n)) => Err("--steps takes 64 to 255".into()),
         ["write-exact", model, like, out] => {
-            let rounding = if flag("--llama-rounding") { math64::Rounding::Llama } else { math64::Rounding::None };
+            let rounding = match value("--steps") {
+                Some(n) => math64::Rounding::Steps(n as u8),
+                None if flag("--llama-rounding") => math64::Rounding::Llama,
+                None => math64::Rounding::None,
+            };
             gate::write_exact(model, like, out, rounding, value("--at-once").unwrap_or(2), value("--chunks"))
         }
         ["nano-parts", model, ids] => check::check_nano_parts(model, ids),

@@ -24,7 +24,7 @@ tools/check.sh quick                     # about two minutes: unit tests, the ca
 tools/check.sh exact                     # about two minutes: is every part of every layer right, and the engine as near to the exact result as llama.cpp? Needs no llama.cpp
 tools/check.sh speed [llama.cpp folder]  # gdepth: tokens/s over code, prose and reasoning
 tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
-tools/check.sh gate-exact <exact> <rounded>  # the accuracy gate, see below
+tools/check.sh gate-exact <exact> <rounded>...  # the accuracy gate, see below
 tools/check.sh gate <base file>          # the same figures against llama.cpp, for information
 ```
 
@@ -74,7 +74,13 @@ target/release/elbowroom write-exact "$MODEL" gate.ids rounded.bin --chunks=12 -
 tools/check.sh gate-exact exact.bin rounded.bin
 ```
 
-For Mistral 5 Nano, `write-exact` and `gate` work the same way, but its text needs the start token in front of each piece of 4,096, and its limits come from its own two files by the same rule ([figures](docs/FINDINGS.md#how-near-to-the-exact-result)).
+**Several rounded passes.** Mistral 5 Nano reads the best 2,048 earlier tokens, and a near-tie for the last place can go either way on the last bit. Now and then that shows as one large jump, which moves the mean of all positions. So its gate takes several rounded passes, `write-exact --steps=125` and so on: 8-bit inputs with that many steps on each side of zero in place of 127, about as coarse, with the errors falling elsewhere. Given more than one, the gate asks three things:
+
+1. The mean KL without the worst 1 in 1,000 positions is at most 1.09 times the mean of that figure over the rounded passes.
+2. The positions with a KL over 0.1, and those over 0.5, are no more than chance allows (1%) at the mean count of the rounded passes.
+3. The share of same top tokens is at most 0.7 points under their mean.
+
+`gate --save=<file>` and `base-kl --save=<file>` keep one line a position. Such a file stands in for a rounded file of 12 GB, and `gate-again` judges from them alone, in a second. With one rounded file the rule is the one above. Nano's text needs the start token in front of each piece of 4,096, and `tools/check.sh` does not take Nano yet: call `elbowroom gate` itself ([figures](docs/FINDINGS.md#how-near-to-the-exact-result)). The gate does not see small faults in Nano's indexer; `nano-parts` does, so run both.
 
 The gate goes one token at a time, so run `quick` first: it shows that prompt reading gives the same bits. The files are made once per model file and text, without the card: about 50 minutes each on a 16-core processor, 12 GB each. **Run nothing else that reads a model meanwhile, the gate least of all.** With 60 GB of RAM the two files pushed each other out of memory, and the card stood still for 28 minutes until the writer was done.
 

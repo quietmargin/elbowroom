@@ -26,6 +26,14 @@ const MAGIC: &[u8; 8] = b"_logits_";
 // many points less than its share of same top tokens
 const KL_ROOM: f64 = 1.09;
 const TOP_ROOM: f64 = 0.7;
+// With several rounded passes the mean is taken without the worst positions, one in so many, and those are counted
+// instead: a model that reads its best 2,048 tokens and no others can jump at one position when two of them are all but
+// equal, and one jump can weigh as much in a mean as a small fault everywhere.
+const SET_ASIDE: usize = 1000;
+/// Positions with a KL over each of these are counted.
+const JUMPS: [f64; 2] = [0.1, 0.5];
+/// How often a pass as good as the rounded ones may have more jumps than the limit.
+const JUMPS_BY_CHANCE: f64 = 0.01;
 /// The chunk length of the gate's reference files.
 const EXACT_CTX: i32 = 4096;
 
@@ -202,10 +210,141 @@ pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Round
     Ok(())
 }
 
-/// With `rounded`, the exact pass with `Rounding::Llama`, `base_path` is the exact result and the two give the limits.
-/// Without it the figures are only reported: how far the engine is from llama.cpp says little about which is right.
-pub fn gate(model_path: &str, base_path: &str, rounded: Option<&str>, on_gpu: bool, n_slots: usize, max_chunks: Option<usize>) -> Result<(), String> {
-    let limits = rounded.map(|r| base_kl(base_path, r)).transpose()?.map(|(kl, top)| (kl * KL_ROOM, top - TOP_ROOM));
+/// What one compared position gave.
+#[derive(Clone, Copy)]
+struct Place {
+    kl: f64,
+    /// both have the same top token
+    same: bool,
+}
+
+/// The figures the limits are for.
+#[derive(Debug, PartialEq)]
+struct Figures {
+    mean: f64,
+    /// without the worst of them, see `SET_ASIDE`
+    widespread: f64,
+    jumps: [usize; 2],
+    /// percent
+    top: f64,
+}
+
+fn figures(places: &[Place]) -> Figures {
+    let mut kls: Vec<f64> = places.iter().map(|p| p.kl).collect();
+    kls.sort_by(f64::total_cmp);
+    let mean = |k: &[f64]| k.iter().sum::<f64>() / k.len() as f64;
+    Figures {
+        mean: mean(&kls),
+        widespread: mean(&kls[..kls.len() - kls.len() / SET_ASIDE]),
+        jumps: JUMPS.map(|limit| kls.iter().filter(|k| **k > limit).count()),
+        top: 100.0 * places.iter().filter(|p| p.same).count() as f64 / places.len() as f64,
+    }
+}
+
+/// The smallest count that events of this mean number go beyond with a chance of at most `JUMPS_BY_CHANCE`.
+fn most_by_chance(mean: f64) -> usize {
+    if mean > 100.0 {
+        // e^-mean leaves f64 soon after; the normal distribution is near enough here
+        return (mean + 2.326 * mean.sqrt()).ceil() as usize;
+    }
+    let (mut n, mut term) = (0, (-mean).exp());
+    let mut up_to = term;
+    while 1.0 - up_to > JUMPS_BY_CHANCE {
+        n += 1;
+        term *= mean / n as f64;
+        up_to += term;
+    }
+    n
+}
+
+/// Holds the engine's positions against those of several rounded passes.
+fn verdict(engine: &[Place], rounded: &[Vec<Place>]) -> Result<(), String> {
+    let show = |what: &str, f: &Figures| {
+        println!(
+            "{what}: widespread KL {:.5}, over {} {}, over {} {}, same top token {:.2}%, whole mean {:.5}",
+            f.widespread, JUMPS[0], f.jumps[0], JUMPS[1], f.jumps[1], f.top, f.mean
+        );
+    };
+    let passes: Vec<Figures> = rounded.iter().map(|p| figures(p)).collect();
+    for (i, f) in passes.iter().enumerate() {
+        show(&format!("rounded pass {}", i + 1), f);
+    }
+    let mean = |f: &dyn Fn(&Figures) -> f64| passes.iter().map(f).sum::<f64>() / passes.len() as f64;
+    let (max_kl, min_top) = (KL_ROOM * mean(&|f| f.widespread), mean(&|f| f.top) - TOP_ROOM);
+    let max_jumps = [0, 1].map(|i| most_by_chance(mean(&|f| f.jumps[i] as f64)));
+    let e = figures(engine);
+    show("the engine", &e);
+    let limits = [
+        (e.widespread <= max_kl, format!("widespread KL at most {max_kl:.5}")),
+        (e.jumps[0] <= max_jumps[0], format!("at most {} positions over {}", max_jumps[0], JUMPS[0])),
+        (e.jumps[1] <= max_jumps[1], format!("at most {} over {}", max_jumps[1], JUMPS[1])),
+        (e.top >= min_top, format!("same top token at least {min_top:.2}%")),
+    ];
+    for (held, limit) in &limits {
+        println!("{} {limit}", if *held { "held  " } else { "BROKEN" });
+    }
+    if limits.iter().any(|l| !l.0) {
+        return Err("gate NOT passed".into());
+    }
+    println!("gate passed");
+    Ok(())
+}
+
+/// A rounded pass's positions: from its reference file, or as `save_places` wrote them.
+fn places_of(base_path: &str, path: &str) -> Result<Vec<Place>, String> {
+    let mut start = [0u8; 8];
+    if std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut start)).is_ok() && start == *MAGIC {
+        return places(base_path, path);
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let place = |line: &str| {
+        let (kl, same) = line.split_once(' ')?;
+        Some(Place { kl: kl.parse().ok()?, same: same == "1" })
+    };
+    text.lines().map(|l| place(l).ok_or_else(|| format!("{path}: not a line of positions: {l}"))).collect()
+}
+
+/// One line a position: its KL, and 1 if the top token is the same.
+fn save_places(path: &str, places: &[Place]) -> Result<(), String> {
+    let text: String = places.iter().map(|p| format!("{} {}\n", p.kl, u8::from(p.same))).collect();
+    std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The verdict on positions that are there already, without a pass.
+pub fn gate_again(base_path: &str, engine: &str, rounded: &[&str]) -> Result<(), String> {
+    let engine = places_of(base_path, engine)?;
+    verdict(&engine, &rounded_places(base_path, rounded, engine.len())?)
+}
+
+/// The first `n` positions of each rounded pass.
+fn rounded_places(base_path: &str, rounded: &[&str], n: usize) -> Result<Vec<Vec<Place>>, String> {
+    let cut = |r: &&str| {
+        let mut p = places_of(base_path, r)?;
+        if n == 0 || p.len() < n {
+            return Err(format!("{r} has {} positions, {n} are needed", p.len()));
+        }
+        p.truncate(n);
+        Ok(p)
+    };
+    rounded.iter().map(cut).collect()
+}
+
+pub struct GateOpts<'a> {
+    pub on_gpu: bool,
+    pub n_slots: usize,
+    pub max_chunks: Option<usize>,
+    /// read what is not compared in one go, and take `T_MAX` tokens a step after it: the same bits, by other checks
+    pub batched: bool,
+    /// write every position's figures there
+    pub save: Option<&'a str>,
+}
+
+/// With `rounded`, exact passes that round as llama.cpp does, `base_path` is the exact result and they give the limits: one
+/// pass those for the mean, several those of `verdict`. Without any the figures are only reported: how far the engine is from llama.cpp says little about which is right.
+pub fn gate(model_path: &str, base_path: &str, rounded: &[&str], opts: &GateOpts) -> Result<(), String> {
+    let &GateOpts { on_gpu, n_slots, max_chunks, .. } = opts;
+    let one = if let [r] = rounded { Some(*r) } else { None };
+    let limits = one.map(|r| base_kl(base_path, r, None)).transpose()?.map(|(kl, top)| (kl * KL_ROOM, top - TOP_ROOM));
     let g = Gguf::open(Path::new(model_path))?;
     let m = Weights::open(&g)?;
     let mut r = BufReader::with_capacity(1 << 20, std::fs::File::open(base_path).map_err(|e| format!("{base_path}: {e}"))?);
@@ -233,45 +372,66 @@ pub fn gate(model_path: &str, base_path: &str, rounded: Option<&str>, on_gpu: bo
 
     let mut rec_bytes = vec![0u8; 2 * record_len(m.n_vocab())];
     let mut rec = vec![0u16; record_len(m.n_vocab())];
-    let mut kls: Vec<f64> = Vec::new();
-    let (mut same, mut nll, mut nll_base) = (0usize, 0f64, 0f64);
+    let mut found: Vec<Place> = Vec::new();
+    let (mut nll, mut nll_base) = (0f64, 0f64);
     let start = Instant::now();
     for (c, chunk) in tokens.chunks_exact(n_ctx).take(n_run).enumerate() {
         let mut fwd = forward(&m, n_ctx, on_gpu, n_slots)?;
-        let (kl0, same0) = (kls.len(), same);
-        for (pos, &tok) in chunk[..n_ctx - 1].iter().enumerate() {
+        let (before, text) = (found.len(), &chunk[..n_ctx - 1]);
+        let mut pos = 0;
+        while pos < text.len() {
             let scored = pos >= first;
-            let step = fwd.step(tok, scored)?;
-            if let Some(logits) = step.logits {
+            let n = match (opts.batched, scored) {
+                (false, _) => 1,
+                (true, true) => crate::hip::T_MAX.min(text.len() - pos),
+                (true, false) => fwd.long().min(first - pos),
+            };
+            let tokens = &text[pos..pos + n];
+            if opts.batched && !scored {
+                fwd.read(tokens)?;
+            }
+            let steps = match (opts.batched, scored) {
+                (false, _) => fwd.step(tokens[0], scored)?.logits.into_iter().collect(),
+                (true, true) => fwd.step_batch(tokens, true)?,
+                (true, false) => Vec::new(),
+            };
+            for (i, logits) in steps.iter().enumerate() {
                 r.read_exact(&mut rec_bytes).map_err(|e| format!("{base_path}: {e}"))?;
                 rec.iter_mut().zip(rec_bytes.as_chunks::<2>().0).for_each(|(v, b)| *v = u16::from_le_bytes(*b));
-                let (kl, top, a, b) = compare(&logits, &rec, chunk[pos + 1] as usize);
-                kls.push(kl);
-                same += top as usize;
+                let (kl, same, a, b) = compare(logits, &rec, chunk[pos + i + 1] as usize);
+                found.push(Place { kl, same });
                 nll += a;
                 nll_base += b;
             }
-            if (pos + 1) % 256 == 0 {
-                let done = c * (n_ctx - 1) + pos + 1;
-                eprintln!("chunk {} token {}: {:.1} tokens/s", c + 1, pos + 1, done as f64 / start.elapsed().as_secs_f64());
+            if (pos + n) / 256 > pos / 256 {
+                let done = c * (n_ctx - 1) + pos + n;
+                eprintln!("chunk {} token {}: {:.1} tokens/s", c + 1, pos + n, done as f64 / start.elapsed().as_secs_f64());
             }
+            pos += n;
         }
-        let n = kls.len() - kl0;
-        println!("chunk {}: mean KL {:.4}, same top token {:.1}%", c + 1, kls[kl0..].iter().sum::<f64>() / n as f64, 100.0 * (same - same0) as f64 / n as f64);
+        let here = figures(&found[before..]);
+        println!("chunk {}: mean KL {:.4}, same top token {:.1}%", c + 1, here.mean, here.top);
+    }
+    if let Some(path) = opts.save {
+        save_places(path, &found)?;
     }
 
+    let kls: Vec<f64> = found.iter().map(|p| p.kl).collect();
     let n = kls.len() as f64;
     let mean = kls.iter().sum::<f64>() / n;
     let var = kls.iter().map(|k| (k - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
     let mut sorted = kls.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
-    let top = 100.0 * same as f64 / n;
+    let top = figures(&found).top;
     println!("positions compared: {}", kls.len());
     println!("mean KL(reference || engine): {mean:.5} +- {:.5}", (var / n).sqrt());
     println!("KL median {:.5}, 99% {:.5}, largest {:.5}", pct(0.5), pct(0.99), pct(1.0));
     println!("same top token: {top:.1}%");
     println!("perplexity: engine {:.4}, reference {:.4}", (nll / n).exp(), (nll_base / n).exp());
+    if rounded.len() > 1 {
+        return verdict(&found, &rounded_places(base_path, rounded, found.len())?);
+    }
     let Some((max_kl, min_top)) = limits else {
         return Ok(());
     };
@@ -524,9 +684,8 @@ fn open_base(p: &str) -> Result<(BufReader<std::fs::File>, [i32; 3], Vec<i32>), 
     Ok((r, head, tokens))
 }
 
-/// KL and top-token agreement between two reference files of the same text: `base` as the reference,
-/// `other` in the place of the engine. Shows how far two runs of llama.cpp itself are apart.
-pub fn base_kl(base_path: &str, other_path: &str) -> Result<(f64, f64), String> {
+/// Every position of two reference files of the same text: `base` as the reference, `other` in the place of the engine.
+fn places(base_path: &str, other_path: &str) -> Result<Vec<Place>, String> {
     let (mut a, head, tokens) = open_base(base_path)?;
     let (mut b, head_b, tokens_b) = open_base(other_path)?;
     // one of them may hold fewer chunks
@@ -543,7 +702,7 @@ pub fn base_kl(base_path: &str, other_path: &str) -> Result<(f64, f64), String> 
         rec.iter_mut().zip(bytes.as_chunks::<2>().0).for_each(|(v, b)| *v = u16::from_le_bytes(*b));
         Ok(())
     };
-    let (mut kl_sum, mut same, mut n) = (0f64, 0usize, 0usize);
+    let mut places = Vec::new();
     for c in 0..n_chunk {
         for pos in n_ctx / 2..n_ctx - 1 {
             read(&mut b, &mut rec)?;
@@ -551,14 +710,23 @@ pub fn base_kl(base_path: &str, other_path: &str) -> Result<(f64, f64), String> 
             let (scale, lowest) = (f(0), f(2));
             logits.iter_mut().zip(&rec[4..]).for_each(|(l, v)| *l = scale * *v as f32 + lowest);
             read(&mut a, &mut rec)?;
-            let (kl, top, _, _) = compare_with(&logits, 0.0, &rec, tokens[c * n_ctx + pos + 1] as usize);
-            kl_sum += kl;
-            same += top as usize;
-            n += 1;
+            let (kl, same, _, _) = compare_with(&logits, 0.0, &rec, tokens[c * n_ctx + pos + 1] as usize);
+            places.push(Place { kl, same });
         }
     }
-    println!("positions compared: {n}");
-    let (kl, top) = (kl_sum / n as f64, 100.0 * same as f64 / n as f64);
+    Ok(places)
+}
+
+/// KL and top-token agreement between two reference files of the same text: `base` as the reference,
+/// `other` in the place of the engine. Shows how far two runs of llama.cpp itself are apart.
+pub fn base_kl(base_path: &str, other_path: &str, save: Option<&str>) -> Result<(f64, f64), String> {
+    let places = places(base_path, other_path)?;
+    if let Some(path) = save {
+        save_places(path, &places)?;
+    }
+    let f = figures(&places);
+    println!("positions compared: {}", places.len());
+    let (kl, top) = (f.mean, f.top);
     println!("mean KL({base_path} || {other_path}): {kl:.5}");
     println!("same top token: {top:.1}%");
     Ok((kl, top))
@@ -577,6 +745,48 @@ mod tests {
         let logp: Vec<f32> = rec[4..].iter().map(|v| f(0) * *v as f32 + f(2)).collect();
         assert!(compare_with(&logp, 0.0, &rec, 0).0.abs() < 1e-6);
         assert!(compare(&logp, &rec, 0).0 > 1e-2, "summed again, the lifted tokens count");
+    }
+
+    /// 24,000 positions, most of them at `kl`.
+    fn text_with(kl: f64, jumps: &[f64]) -> Vec<Place> {
+        (0..24_000).map(|i| Place { kl: jumps.get(i).copied().unwrap_or(kl), same: i % 50 != 0 }).collect()
+    }
+
+    #[test]
+    fn a_jump_is_counted_and_not_averaged() {
+        let f = figures(&text_with(0.001, &[2.9, 0.2]));
+        assert_eq!(f.jumps, [2, 1]);
+        assert!((f.widespread - 0.001).abs() < 1e-12 && f.mean > 0.0011 && (f.top - 98.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn jumps_by_chance() {
+        assert_eq!([0.0, 0.2, 1.0, 10.0].map(most_by_chance), [0, 2, 4, 18]);
+        // the two ways meet
+        assert!(most_by_chance(100.0).abs_diff(most_by_chance(100.1)) <= 2 && most_by_chance(1e5) > 100_000);
+    }
+
+    #[test]
+    fn the_verdict_sees_each_kind_of_fault() {
+        let calm = vec![text_with(0.001, &[0.2]), text_with(0.001, &[])];
+        assert!(verdict(&text_with(0.00108, &[0.2]), &calm).is_ok());
+        assert!(verdict(&text_with(0.0011, &[]), &calm).is_err(), "a little more everywhere");
+        assert!(verdict(&text_with(0.001, &[2.9]), &calm).is_err(), "a jump where no rounded pass has one");
+        assert!(verdict(&text_with(0.001, &[0.2; 5]), &calm).is_err(), "many small jumps");
+        let mut other = text_with(0.001, &[]);
+        other[..240].iter_mut().for_each(|p| p.same = false);
+        assert!(verdict(&other, &calm).is_err(), "other top tokens");
+    }
+
+    #[test]
+    fn places_come_back_from_their_file() {
+        let path = std::env::temp_dir().join(format!("elbowroom-places-{}", std::process::id()));
+        let (path, places) = (path.to_str().unwrap(), text_with(0.1 + 0.2, &[1e-9]));
+        save_places(path, &places).unwrap();
+        let back = places_of("", path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(figures(&places), figures(&back));
+        assert!(back.iter().zip(&places).all(|(a, b)| a.kl.to_bits() == b.kl.to_bits() && a.same == b.same));
     }
 
     #[test]
