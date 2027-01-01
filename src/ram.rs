@@ -18,8 +18,9 @@ const BLOCK: usize = 256 << 20;
 const READERS: usize = 8;
 /// Threads that move experts between blocks.
 const MOVERS: usize = 4;
-/// Blocks of 256 threads that copy one expert to the card, as in `bank.rs`.
-const FETCH_BLOCKS: usize = 4;
+/// Blocks of 256 of the card's threads that copy one expert. 4 do not fill the link when only one or two experts are
+/// copied; 16 do, and 64 were no faster. Measured on one machine, an RX 9070 XT on PCIe 5 x16.
+const FETCH_BLOCKS: usize = 16;
 /// The most experts one launch copies.
 const FETCH_MOST: usize = 512;
 

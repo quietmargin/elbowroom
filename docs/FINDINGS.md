@@ -532,6 +532,16 @@ All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks 
 | 35.9 GiB, after 2,100 tokens of one text | 17.3 ms (38 GiB: 17.2) | 0.34 |
 
 - **400 tokens after a short prompt, one run each but the second row, three;** the last row is 600 tokens of another text. A read from the SSD costs 1 to 1.5 ms in a step. Through the system's cache, dropped again afterwards, it was 1.7.
+- **More of the card's threads for each copy.** 4 blocks of 256 threads an expert, as Qwen4 has them, do not fill the link when a layer misses only one or two. 28 launches, experts of 3.3 MB, from 24 GiB of page-locked RAM:
+
+  | experts a launch | 4 blocks | 8 | 16 | 32, 64 |
+  |--:|--:|--:|--:|--:|
+  | 1 | 4.8 ms | 2.7 | 2.0 | 2.0 |
+  | 2 | 4.4 ms | 3.5 | 3.5 | 3.5 |
+  | 3 and more | the same in all | | | |
+
+  With 16 in the server, median of four replies of 300 tokens: 60.5 to 62.5 tokens/s without drafts; with drafts a story 69.5 to 70.5, a sum 91.9 to 92.0. The same replies. Qwen4's own number was not tried.
+- **Copies beside products gain nothing here,** unlike in Qwen4. The first products of the experts on the card ran while the others were copied, same bits. Medians over two starts each: 62.2 tokens/s against 62.5 without drafts, with drafts 70.4 against 70.5 and 92.2 against 92.0. Left out.
 - **Which experts are rare depends on the subject.** In 16 texts of some 1,000 tokens, each left 26 to 50% of the experts unused, but only 1.2% were used by none. The 30% that the other 15 texts used least got 21% of a text's choices in the median and 39% at worst. So no fixed list decides what goes.
 - **Same bits** with the RAM jumping between 1 and 12 blocks before every step.
 - **A program that takes 12 GiB in bursts** gets them. Least RAM available: 3.8 GiB at 1 GiB/s, 2.9 to 3.3 at 4 to 6 GiB/s in three runs each with the engine kept out of swap (one run at the slower rate).
