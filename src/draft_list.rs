@@ -88,6 +88,12 @@ pub struct Mark {
     recent: Recent,
 }
 
+/// What the text so far put into a list, see `DraftList::save`.
+pub struct SavedList {
+    seen: Vec<u32>,
+    recent: Recent,
+}
+
 pub struct DraftList {
     /// the first tokens, always in the list; 0: drafts pick from the whole vocabulary and nothing is kept here
     first: usize,
@@ -162,6 +168,19 @@ impl DraftList {
         k.seen <= self.seen.len()
     }
 
+    /// What the text put here, for a list with the same first tokens.
+    pub fn save(&self) -> SavedList {
+        SavedList { seen: self.seen.clone(), recent: self.recent.clone() }
+    }
+
+    /// As if the text of `s` had been seen and no other.
+    pub fn load(&mut self, s: &SavedList) {
+        self.seen.clone_from(&s.seen);
+        self.is_seen = s.seen.iter().copied().collect();
+        self.recent = s.recent.clone();
+        self.stale = true;
+    }
+
     /// Forgets the tokens after `k`.
     pub fn back(&mut self, k: &Mark) {
         for t in self.seen.drain(k.seen..) {
@@ -211,6 +230,24 @@ mod tests {
         }
         assert_eq!(more(&mut l), [21, 22]);
         assert!(!l.more().1, "nothing new since");
+    }
+
+    #[test]
+    fn a_saved_text_comes_back_with_its_marks() {
+        let mut l = list();
+        [1, 21, 35].into_iter().for_each(|t| l.see(t));
+        let mark = l.mark();
+        (0..Recent::TO_USE).for_each(|_| l.see(22));
+        let (saved, want) = (l.save(), more(&mut l));
+        l.reset();
+        [36, 37, 38, 39].into_iter().for_each(|t| l.see(t));
+        l.load(&saved);
+        assert_eq!(more(&mut l), want);
+        l.see(22);
+        assert!(!l.more().1, "it knows what it has seen");
+        assert!(l.holds(&mark));
+        l.back(&mark);
+        assert_eq!(more(&mut l), [21, 35]);
     }
 
     #[test]

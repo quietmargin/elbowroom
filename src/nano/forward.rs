@@ -3,12 +3,12 @@
 
 use crate::bank::Banks;
 use crate::draft_list::DraftList;
-use crate::forward::{Forward, Kept, OnCard, Step};
+use crate::forward::{Forward, Kept, OnCard, Saved, Step};
 use crate::gguf::Gguf;
 use crate::hip::{DevBuf, Gpu, NaKernels, PartIn, NA_HEAD, NA_IDX, NS_STREAMS, NS_WIDTH, NX_EXPERTS, T_MAX, WIDE_MAX};
 use crate::memory::Memory;
-use crate::nano::gpu_attention::{AttnWeights, AttnWork, GpuAttention};
-use crate::nano::gpu_draft::{DraftKept, GpuDraft, Guess};
+use crate::nano::gpu_attention::{AttnWeights, AttnWork, GpuAttention, SavedRows};
+use crate::nano::gpu_draft::{DraftKept, DraftSaved, GpuDraft, Guess};
 use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, EXPERT_BYTES};
 use crate::nano::gpu_gdp::{GdpLayerKernels, GdpWeights, GdpWork, GpuGdp};
 use crate::nano::gpu_streams::{GpuStreams, Table};
@@ -63,6 +63,14 @@ const LONG_MAX: usize = 16384;
 struct Carried {
     state: Vec<Vec<f32>>,
     draft: Option<DraftKept>,
+}
+
+/// What `save` copies.
+struct Conversation {
+    state: Vec<Vec<f32>>,
+    /// of each attention layer, the draft block's last
+    rows: Vec<SavedRows>,
+    draft: Option<DraftSaved>,
 }
 
 pub struct NanoForward<'a> {
@@ -230,6 +238,24 @@ impl<'a> NanoForward<'a> {
     /// Tokens taken so far.
     pub fn len(&self) -> usize {
         self.n
+    }
+
+    fn load_all(&mut self, n: usize, s: &Conversation) -> Result<(), String> {
+        self.fit(n)?;
+        self.gpu.sync()?;
+        for (b, h) in self.carried().zip(&s.state) {
+            self.gpu.put(b, h)?;
+        }
+        let Self { gpu, layers, draft, .. } = self;
+        let trunk = layers.iter_mut().filter_map(|l| if let Mixer::Attention(a) = &mut l.mixer { Some(a) } else { None });
+        for (a, r) in trunk.chain(draft.as_mut().map(|d| &mut d.attn)).zip(&s.rows) {
+            a.load(gpu, r)?;
+        }
+        if let (Some(d), Some(s)) = (draft, &s.draft) {
+            d.load(gpu, s)?;
+        }
+        (self.n, self.undo) = (n, 0);
+        Ok(())
     }
 
     fn attention(&mut self) -> impl Iterator<Item = &mut GpuAttention> + use<'_, 'a> {
@@ -532,7 +558,8 @@ impl Forward for NanoForward<'_> {
     fn keep(&self) -> Result<Kept, String> {
         self.gpu.sync()?;
         let draft = self.draft.as_ref().map(|d| d.keep(&self.gpu)).transpose()?;
-        Ok(Kept::new(self.n, Carried { state: self.carried().map(|b| self.gpu.download(b)).collect::<Result<_, _>>()?, draft }))
+        let state = self.carried().map(|b| self.gpu.download(b)).collect::<Result<Vec<_>, _>>()?;
+        Ok(Kept::new(self.n, state.iter().map(|s| std::mem::size_of_val(s.as_slice())).sum(), Carried { state, draft }))
     }
 
     fn restore(&mut self, kept: &Kept) -> Result<(), String> {
@@ -552,6 +579,33 @@ impl Forward for NanoForward<'_> {
         }
         (self.n, self.undo) = (n, 0);
         Ok(())
+    }
+
+    fn can_save(&self) -> bool {
+        true
+    }
+
+    fn save(&self) -> Result<Saved, String> {
+        self.gpu.sync()?;
+        let state = self.carried().map(|b| self.gpu.download(b)).collect::<Result<Vec<_>, _>>()?;
+        let trunk = self.layers.iter().filter_map(|l| if let Mixer::Attention(a) = &l.mixer { Some(a) } else { None });
+        let rows = trunk.chain(self.draft.as_ref().map(|d| &d.attn)).map(|a| a.save(&self.gpu)).collect::<Result<Vec<_>, _>>()?;
+        let bytes = state.iter().map(|s| std::mem::size_of_val(s.as_slice())).sum::<usize>() + rows.iter().map(SavedRows::bytes).sum::<usize>();
+        let draft = self.draft.as_ref().map(|d| d.save(&self.gpu)).transpose()?;
+        Ok(Saved::new(self.n, bytes, Conversation { state, rows, draft }))
+    }
+
+    fn load(&mut self, s: &Saved) -> Result<(), String> {
+        let all = s.state::<Conversation>()?;
+        if all.draft.is_some() != self.draft.is_some() {
+            return Err("a saved conversation is not of this pass".into());
+        }
+        self.reset()?;
+        let loaded = self.load_all(s.n(), all);
+        if loaded.is_err() {
+            self.reset()?;
+        }
+        loaded
     }
 }
 
@@ -574,6 +628,10 @@ impl OnCard for NanoForward<'_> {
             self.give_back_ram()?;
         }
         Ok(())
+    }
+
+    fn experts_in_ram(&self) -> Option<usize> {
+        self.ram.as_ref().map(RamExperts::bytes)
     }
 
     /// The block is there from the start, if its file was given: here only what it picks among.

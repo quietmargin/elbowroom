@@ -23,6 +23,7 @@ mod read_experts;
 mod refdump;
 mod replay;
 mod sample;
+mod saved;
 mod server;
 mod system;
 mod template;
@@ -131,12 +132,14 @@ const USAGE: &str = "usage:
   elbowroom serve <model.gguf> [--port=N] [--name=S] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--draft-vocab=N] [--mmproj=<file>]
                          [--draft-model=<file>]
                          [--reasoning-budget-message=S] [--reasoning-effort=S]
-                         [--copies=N] [--read=N] [--give-back[=MiB]] [--no-warm-up] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
+                         [--copies=N] [--saved=MiB] [--read=N] [--give-back[=MiB]] [--no-warm-up] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
                                           the chat server on 127.0.0.1: /v1/chat/completions, /v1/models, /health.
                                           Port 9931 unless given, and the model's own name. It samples with the model
                                           file's values unless given; --temp=0 for the largest logit. --copies: the
                                           most copies of the carried state it keeps on the host, 63 MiB each, to go
                                           on from when a prompt leaves what is held before its end; 16, 0 for none.
+                                          --saved: RAM for whole conversations that wait while another one is on the
+                                          card, 4096 MiB unless given, 0 for none; Mistral 5 Nano only so far.
                                           --read: the most tokens of a prompt read at a time, 4096 to 16384, 16384
                                           unless given. More is faster (4096 takes about a sixth longer); a copy is
                                           kept and a closed connection is seen only between two reads.
@@ -172,6 +175,9 @@ const USAGE: &str = "usage:
                  [--no-exact]
                                           its draft block on the card against the one in 64-bit arithmetic, and
                                           against itself with other steps; then the time of a guess over N tokens
+  elbowroom nano-save <model.gguf> <draft block.gguf> <token ids> [--slots=N | --vram=MiB] [--n=N] [--ram=MiB] [--ram-reserve=MiB]
+                                          two conversations take turns, saved to RAM and loaded again: the same
+                                          bits as without, over N tokens with drafts, and the time it takes
   elbowroom nano-draft-probe <model.gguf> <draft block.gguf> <requests.json> <out.jsonl> [--slots=N | --vram=MiB]
                                           Mistral 5 Nano answers requests on the card; then its draft block, in 64-bit
                                           arithmetic, guesses after every token of the replies
@@ -377,6 +383,7 @@ fn main() -> ExitCode {
                 sample: sample.clone(),
                 mmproj: args.iter().find_map(|a| a.strip_prefix("--mmproj=")).map(str::to_string),
                 copies: value("--copies").unwrap_or(16),
+                saved: value("--saved").unwrap_or(4096),
                 read: value("--read"),
                 effort: args.iter().find_map(|a| a.strip_prefix("--reasoning-effort=")).unwrap_or("high").to_string(),
                 budget_message: args.iter().find_map(|a| a.strip_prefix("--reasoning-budget-message=")).unwrap_or("").to_string(),
@@ -434,6 +441,14 @@ fn main() -> ExitCode {
             value("--n").unwrap_or(64),
             value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
             !flag("--no-exact"),
+        ),
+        ["nano-save", model, draft, ids] => check::check_nano_save(
+            model,
+            draft,
+            ids,
+            models::Room::of(value("--vram"), value("--slots").unwrap_or(64)),
+            value("--n").unwrap_or(200),
+            value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
         ),
         ["nano-draft-probe", model, draft, requests, out] => {
             check::probe_nano_draft(model, draft, requests, out, models::Room::of(value("--vram"), value("--slots").unwrap_or(64)))

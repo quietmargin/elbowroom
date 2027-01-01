@@ -55,6 +55,12 @@ pub struct DraftKept {
     list: crate::draft_list::Mark,
 }
 
+/// All the block holds of a text but its rows, for a saved conversation.
+pub struct DraftSaved {
+    head: Vec<f32>,
+    list: crate::draft_list::SavedList,
+}
+
 /// One guess, the chance the block gives it among the tokens of its list, and the experts it used.
 pub struct Guess {
     pub token: u32,
@@ -213,6 +219,19 @@ impl<'a> GpuDraft<'a> {
     /// The caller has waited for the card. The rows in the attention caches stay where they are.
     pub fn keep(&self, gpu: &Gpu) -> Result<DraftKept, String> {
         Ok(DraftKept { head: gpu.download(&self.heads(1))?, list: self.list.mark() })
+    }
+
+    /// The caller has waited for the card, and saves the rows itself.
+    pub fn save(&self, gpu: &Gpu) -> Result<DraftSaved, String> {
+        Ok(DraftSaved { head: gpu.download(&self.heads(1))?, list: self.list.save() })
+    }
+
+    /// Back to a saved conversation, whose rows the caller loads.
+    pub fn load(&mut self, gpu: &Gpu, s: &DraftSaved) -> Result<(), String> {
+        gpu.put(&self.heads, &s.head)?;
+        self.last = 0;
+        self.list.load(&s.list);
+        Ok(())
     }
 
     /// Whether `k` can be of the text so far.

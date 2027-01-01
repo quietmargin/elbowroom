@@ -10,6 +10,7 @@ use crate::json::{obj, Json};
 use crate::models::{CardOpts, Room, Weights};
 use crate::output::Part;
 use crate::sample::{SampleOpts, Sampler};
+use crate::saved::{usable, Shelf, Text};
 use crate::template::Chat;
 use crate::tokenizer::Tokenizer;
 use std::cell::RefCell;
@@ -40,6 +41,8 @@ pub struct ServeOpts {
     pub mmproj: Option<String>,
     /// the most copies of the carried state the server keeps, see `Copies`; 0 for none
     pub copies: usize,
+    /// MiB of RAM for conversations that wait while the card holds another one, see `Shelf`; 0 for none
+    pub saved: usize,
     /// the most tokens of a prompt read at a time, see `READ_LEAST`
     pub read: Option<usize>,
     /// text the reasoning gets before its end when a request's budget is spent, unless the request has its own
@@ -63,7 +66,7 @@ const COPY_NEWEST: usize = COPY_MESSAGES + 2;
 /// Copies of the trunk's carried state at places of what it holds, in order. A prompt that leaves what is held
 /// before its end, further back than the last step, goes on from the nearest copy before that place.
 struct Copies {
-    kept: Vec<Kept>,
+    kept: Vec<Rc<Kept>>,
     most: usize,
 }
 
@@ -81,7 +84,7 @@ impl Copies {
         }
         let kept = fwd.keep()?;
         self.kept.retain(|k| k.n() < kept.n());
-        self.kept.push(kept);
+        self.kept.push(Rc::new(kept));
         while self.kept.len() > self.most.max(2) {
             let gap = |i: usize| self.kept[i + 1].n() - if i == 0 { 0 } else { self.kept[i - 1].n() };
             let older = self.kept.len().saturating_sub(COPY_NEWEST);
@@ -148,7 +151,7 @@ fn feed_pictures(
     let mut from_copy = None;
     if keep > 0 {
         fwd.rollback(held - keep)?;
-    } else if let Some(k) = copies.kept.iter().rfind(|k| k.n() > 0 && k.n() <= same && k.n() < prompt.len()) {
+    } else if let Some(k) = usable(&copies.kept, same, prompt.len()) {
         fwd.restore(k)?;
         keep = k.n();
         from_copy = Some(keep);
@@ -440,6 +443,9 @@ struct Engine<'a> {
     /// the tokens the trunk holds
     ctx: Vec<u32>,
     copies: Copies,
+    /// how many of `ctx` the last request had, the reply not counted
+    asked: usize,
+    shelf: Shelf,
     form: Box<dyn ChatForm>,
     sampler: Sampler,
     tok: &'a Tokenizer,
@@ -461,6 +467,66 @@ fn now() -> i64 {
 }
 
 impl Engine<'_> {
+    /// Before `prompt` is read: what the card holds goes to RAM if the prompt leaves it far before its end, and the
+    /// conversation the prompt goes on from comes back from there. Without either the prompt is read as far as needed.
+    fn change_text(&mut self, prompt: &[u32]) {
+        if !self.fwd.can_save() {
+            return;
+        }
+        let card = Text { ctx: std::mem::take(&mut self.ctx), asked: self.asked, kept: std::mem::take(&mut self.copies.kept) };
+        let plan = self.shelf.plan(&card, self.fwd.undo(), prompt);
+        let start = Instant::now();
+        let mut said = Vec::new();
+        let mut card = Some(card);
+        if plan.save {
+            match self.fwd.save() {
+                Ok(s) if card.as_ref().is_some_and(|c| c.ctx.len() == s.n()) => {
+                    said.push(format!("{} tokens saved to RAM", s.n()));
+                    if plan.load.is_some() {
+                        self.shelf.put(card.take().unwrap_or_default(), s);
+                    } else if let Some(c) = &card {
+                        // the trunk still holds it, and the prompt may go on from its beginning
+                        self.shelf.put(Text { ctx: c.ctx.clone(), asked: c.asked, kept: c.kept.clone() }, s);
+                    }
+                }
+                Ok(s) => eprintln!("request {}: a conversation was not saved: {} tokens are not those held", self.requests, s.n()),
+                Err(e) => eprintln!("request {}: a conversation was not saved: {e}", self.requests),
+            }
+        }
+        if let Some(i) = plan.load {
+            match self.fwd.load(self.shelf.saved(i)) {
+                Ok(()) => {
+                    let text = self.shelf.take(i, prompt);
+                    said.push(format!("{} tokens back from RAM", text.ctx.len()));
+                    card = Some(text);
+                }
+                Err(e) => {
+                    eprintln!("request {}: a saved conversation did not come back, it is read again: {e}", self.requests);
+                    self.shelf.forget(i);
+                    // the trunk holds nothing now
+                    card = None;
+                }
+            }
+        }
+        let card = card.unwrap_or_default();
+        (self.ctx, self.asked, self.copies.kept) = (card.ctx, card.asked, card.kept);
+        let gone = self.shelf.trim();
+        if !said.is_empty() {
+            let ms = 1e3 * start.elapsed().as_secs_f64();
+            let gone = if gone > 0 { format!(", {gone} given up for lack of room") } else { String::new() };
+            println!("request {}: {} in {ms:.0} ms; {} wait there, {} MiB{gone}", self.requests, said.join(", "), self.shelf.len(), self.shelf.bytes() >> 20);
+        }
+    }
+
+    /// Gives up conversations that wait if other programs need their RAM.
+    fn share_ram(&mut self) {
+        let Some(experts) = self.fwd.experts_in_ram() else { return };
+        let gone = self.shelf.share(experts);
+        if gone > 0 {
+            println!("{gone} saved conversation(s) given up, other programs need the RAM; {} wait, {} MiB", self.shelf.len(), self.shelf.bytes() >> 20);
+        }
+    }
+
     fn chat(&mut self, stream: &mut TcpStream, body: &[u8]) -> Result<(), Fail> {
         let text = std::str::from_utf8(body).map_err(|_| bad("the body is not UTF-8"))?;
         let body = Json::parse(text).map_err(bad)?;
@@ -590,6 +656,7 @@ impl Engine<'_> {
             let line: Vec<String> = prompt.iter().map(u32::to_string).collect();
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(file).and_then(|mut f| writeln!(f, "{}", line.join(" ")));
         }
+        self.change_text(&prompt);
         let differs = first_difference(self.tok, &self.ctx, &prompt, self.fwd.undo());
         let start = Instant::now();
         // the starts of the last messages that are whole
@@ -597,6 +664,7 @@ impl Engine<'_> {
         marks.drain(..marks.len().saturating_sub(COPY_MESSAGES));
         let fed =
             feed_pictures(&mut *self.fwd, &mut self.ctx, &mut self.copies, &prompt, &marks, self.eye.as_ref(), &pictures, &decoded, &mut || connected(stream));
+        self.asked = self.ctx.len();
         // the images the trunk holds now, whatever came of the request
         if let Some(eye) = self.eye.as_mut() {
             let ctx = &self.ctx;
@@ -930,6 +998,7 @@ impl Engine<'_> {
                         // what the trunk holds is not known now
                         self.ctx.clear();
                         self.copies.cut(0);
+                        self.asked = 0;
                         if let Some(eye) = self.eye.as_mut() {
                             eye.held.clear();
                         }
@@ -1016,6 +1085,8 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
         fwd,
         ctx: Vec::new(),
         copies: Copies { kept: Vec::new(), most: o.copies },
+        asked: 0,
+        shelf: Shelf::new(o.saved << 20),
         form,
         sampler,
         tok: &tok,
@@ -1046,5 +1117,6 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the thread that waits for clients has ended".into()),
         }
         engine.fwd.give_back(true)?;
+        engine.share_ram();
     }
 }

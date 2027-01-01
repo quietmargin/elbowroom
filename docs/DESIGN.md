@@ -66,6 +66,7 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/generate.rs` | the reply loop: a prompt read, tokens drafted, checked and taken back |
 | `src/memory.rs` | card memory shared out between the attention caches and the bank |
 | `src/draft_list.rs` | which tokens a draft may pick from |
+| `src/saved.rs` | the conversations that wait in RAM while another one is on the card |
 | `src/bank.rs` | the expert bank, one per size of expert |
 | `src/read_experts.rs` | where a read of many tokens finds its experts: in the bank, or copied to a scratch area in rounds |
 | `src/ram.rs` | experts in page-locked RAM, in blocks that are given back while other programs need them; only Mistral 5 Nano uses it |

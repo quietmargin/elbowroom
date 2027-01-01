@@ -935,7 +935,8 @@ impl Forward for GpuForward<'_> {
             state: self.carried().into_iter().map(|b| gpu.download(b)).collect::<Result<_, _>>()?,
             h_last: gpu.download(&self.h_last())?,
         };
-        Ok(Kept::new(self.n, carried))
+        let bytes = carried.state.iter().chain([&carried.h_last]).map(|s| std::mem::size_of_val(s.as_slice())).sum();
+        Ok(Kept::new(self.n, bytes, carried))
     }
 
     fn restore(&mut self, kept: &Kept) -> Result<(), String> {

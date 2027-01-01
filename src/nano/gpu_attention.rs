@@ -104,6 +104,15 @@ pub struct GpuAttention {
     n: usize,
 }
 
+/// The rows of a layer's tokens on the host: keys, values, the indexer's keys.
+pub struct SavedRows([Vec<u16>; 3]);
+
+impl SavedRows {
+    pub fn bytes(&self) -> usize {
+        self.0.iter().map(|r| std::mem::size_of_val(r.as_slice())).sum()
+    }
+}
+
 impl GpuAttention {
     /// `cap`: tokens the caches have room for at first.
     pub fn new(gpu: &Gpu, w: &AttnWeights, cap: usize) -> Result<GpuAttention, String> {
@@ -152,6 +161,26 @@ impl GpuAttention {
     /// Forgets every token from place `n` on. The next ones overwrite their rows.
     pub fn truncate(&mut self, n: usize) {
         self.n = self.n.min(n);
+    }
+
+    /// The rows of its tokens. The caller has waited for the card.
+    pub fn save(&self, gpu: &Gpu) -> Result<SavedRows, String> {
+        let rows = |b: &DevBuf<u16>, width: usize| if self.n == 0 { Ok(Vec::new()) } else { gpu.download(&b.slice(0, self.n * width)) };
+        Ok(SavedRows([rows(&self.rows.k, NA_HEAD)?, rows(&self.rows.v, NA_HEAD)?, rows(&self.rows.idx, NA_IDX)?]))
+    }
+
+    /// The rows of `s` in place of its own. There is room for them, and the caller has waited for the card.
+    pub fn load(&mut self, gpu: &Gpu, s: &SavedRows) -> Result<(), String> {
+        let n = s.0[0].len() / NA_HEAD;
+        if n > self.rows.cap() {
+            return Err("the attention caches have no room for a saved conversation".into());
+        }
+        self.n = 0;
+        for (b, r) in [&self.rows.k, &self.rows.v, &self.rows.idx].into_iter().zip(&s.0).filter(|(_, r)| !r.is_empty()) {
+            gpu.put(b, r)?;
+        }
+        self.n = n;
+        Ok(())
     }
 
     /// For timing: from now on as if `n` tokens had run; their rows are the caller's part.

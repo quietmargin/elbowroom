@@ -392,6 +392,21 @@ The gate's text in 12 pieces of 4,096 tokens, each begun with `<s>`, 24,564 posi
 - llama.cpp itself was not run on it.
 - The two reference files took 90 minutes each, two pieces at a time, 12 GiB each.
 
+### Several conversations, saved to RAM
+
+The card holds one conversation. An agent and its subagents take turns, and each used to be read again from where it parts from the one before. Now the server saves a conversation that a prompt leaves by 1,024 tokens or more, and loads it when it comes back (`src/saved.rs`; `--saved=<MiB>`, 4096 unless given).
+
+| tokens | size | saved | loaded | read instead |
+|---|---|---|---|---|
+| 20,000 | 249 MiB | 12 to 37 ms | 16 to 19 ms | 14.5 s |
+| 50,000 | 579 MiB | 50 to 72 ms | 26 to 31 ms | 28 s |
+| 100,000 | 1,128 MiB | 93 to 188 ms | 32 to 33 ms | 69 s |
+
+- **A main chat and three subagents taking turns,** 17 requests of up to 23,000 tokens, with drafts: reading 94 s without, 41 s with, the whole run 112 and 62 s. Writing is as fast. The longer the conversations, the larger the gain.
+- **Same bits** after every return, also with card memory and RAM changing in between (`nano-save`), and the same replies in the server: with a client that left in the middle, a context almost full, and another program taking 6 and 11 GiB of RAM.
+- When other programs need RAM the experts go first, down to four fifths of the most there were, then the conversations, oldest first. Under 11 GiB of pressure all went, and the prompts were read again as before.
+- Qwen4 does not have it yet.
+
 ### Its experts in RAM, given back when programs need it
 
 All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks of 255 MiB (`src/ram.rs`). While less than 4 GiB is left for other programs the blocks go, those with the experts fetched longest ago first; a missing expert is read from the SSD past the system's cache. 100 slots a layer on the card, no drafts.

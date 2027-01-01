@@ -22,13 +22,19 @@ pub struct Step {
 pub struct Kept {
     /// tokens taken
     n: usize,
+    /// what it takes in RAM
+    bytes: usize,
     /// what the model put there
     state: Box<dyn std::any::Any>,
 }
 
 impl Kept {
-    pub fn new(n: usize, state: impl std::any::Any) -> Kept {
-        Kept { n, state: Box::new(state) }
+    pub fn new(n: usize, bytes: usize, state: impl std::any::Any) -> Kept {
+        Kept { n, bytes, state: Box::new(state) }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn n(&self) -> usize {
@@ -38,6 +44,35 @@ impl Kept {
     /// The state, if it is of the model that asks.
     pub fn state<T: 'static>(&self) -> Result<&T, String> {
         self.state.downcast_ref().ok_or_else(|| "a kept copy is of another model".into())
+    }
+}
+
+/// A whole conversation off the card, see `Forward::save`.
+pub struct Saved {
+    /// tokens taken
+    n: usize,
+    /// what it takes in RAM
+    bytes: usize,
+    /// what the model put there
+    state: Box<dyn std::any::Any>,
+}
+
+impl Saved {
+    pub fn new(n: usize, bytes: usize, state: impl std::any::Any) -> Saved {
+        Saved { n, bytes, state: Box::new(state) }
+    }
+
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The state, if it is of the model that asks.
+    pub fn state<T: 'static>(&self) -> Result<&T, String> {
+        self.state.downcast_ref().ok_or_else(|| "a saved conversation is of another model".into())
     }
 }
 
@@ -107,6 +142,22 @@ pub trait Forward {
     fn restore(&mut self, _k: &Kept) -> Result<(), String> {
         Err("this pass keeps no copies".into())
     }
+
+    /// Whether the pass can `save` and `load`.
+    fn can_save(&self) -> bool {
+        false
+    }
+
+    /// Everything the pass holds of its tokens, on the host: `load` returns to it whatever the pass has done since, and
+    /// so do the copies `keep` made on the way here. Between steps only.
+    fn save(&self) -> Result<Saved, String> {
+        Err("this pass saves no conversations".into())
+    }
+
+    /// In place of what the pass holds: `s`, of which no token can be taken back. When it fails the pass holds nothing.
+    fn load(&mut self, _s: &Saved) -> Result<(), String> {
+        Err("this pass saves no conversations".into())
+    }
 }
 
 /// An image's pixels as the encoder takes them, and its width and height.
@@ -143,6 +194,11 @@ pub trait OnCard: Forward {
     /// The rows of an image of `nx` by `ny` rows, row after row, in place of tokens. No row can be taken back.
     fn read_image(&mut self, _rows: &[f32], _nx: usize, _ny: usize) -> Result<(), String> {
         Err("the model takes no images".into())
+    }
+
+    /// Bytes of experts in RAM that are given back when other programs need them; None if none are.
+    fn experts_in_ram(&self) -> Option<usize> {
+        None
     }
 
     /// What the tokens so far left behind, by name, for a check: two passes that agree here agree from here on.
