@@ -473,7 +473,36 @@ In the server, two runs each in turn, a conversation that grows to 121,000 token
 - **Against 64-bit arithmetic** (`nano-parts`) the picks are those of the kernels before. Over 16,376 picks in a piece of the gate's text each of the two differs from 64-bit scores in one token. The error of a score is twice what it was, about one step of f32.
 - **The accuracy gate passes** with limits from five rounded passes ([figures](#how-near-to-the-exact-result)). With limits from one it was missed by a hair: KL 0.00175, limit 0.00174. One position of 24,564 made the difference, with a KL of 2.88; without it the mean is 0.00163. The cause is one near-tie (3.0841517 against 3.0841413) 372 tokens earlier: the same exchange put into 64-bit scores gives the same 2.877059. Of 12 other exchanges of the last pick for the next, each put into 64-bit scores alone, two did it as well.
 - **Tried, no gain:** other sizes of the scores' buffer, from a quarter to eight times. Four times took twice as long at 128,000 tokens.
-- **Picking is now the largest part** of attention at 128,000 tokens, about 70%.
+- **After this, picking the best 2,048 was the largest part** of attention at 128,000 tokens, about 70%. See below.
+- **Counted, not built: leaving out blocks of keys that cannot reach the choice,** by the smallest and largest value of each of a block's 128 columns (Strata's idea), or by its middle and radius. Keys and queries of all 8 layers from a read of code to 126,000 tokens and one of prose to 104,000, 8 tokens each at up to 15 lengths. Blocks of 8 or more: none ruled out at any length, though 88 to 93% of the blocks of 8 hold no chosen token past 60,000. Blocks of 4: under 1% on average. Blocks of 2: 4 to 24%, which the bounds themselves would cost more than. Neighbouring tokens' keys are too unlike: the bound of a block of 8 is typically 6 times the limit or more.
+
+### Picking the best 2,048
+
+The choice went over all scores seven times, and counted them by one byte at a time, most of them in the same few counters. Now a sample of 4,096 scores says about how high the limit is, one pass over all scores keeps what is above it, at most 4,096, and the exact choice is made among those (`elb_na_pick`). The idea of a sampled limit is Radiance's and NVIDIA's.
+
+| a layer's attention, made-up keys | before | with the sampled limit |
+|---|--:|--:|
+| 32,000 tokens before, 1 at once | 0.25 ms | 0.21 ms |
+| 32,000 tokens before, 256 at once | 2.3 ms | 1.6 ms |
+| 128,000 tokens before, 1 at once | 0.43 ms | 0.27 ms |
+| 128,000 tokens before, 256 at once | 8.0 ms | 3.3 ms |
+
+In the server, two runs each in turn, a conversation that grows to 119,000 tokens:
+
+| tokens/s | before | with the sampled limit |
+|---|--:|--:|
+| reading 11,300 | 1,650 and 1,979 | 1,862 and 2,080 |
+| reading 3,000, to 14,600 | 1,547 and 1,605 | 1,584 and 1,550 |
+| reading 48,600, to 63,400 | 2,128 and 2,111 | 2,294 and 2,266 |
+| reading 3,000, to 66,600 | 1,293 and 1,320 | 862 and 1,305 |
+| reading 49,000, to 115,800 | 1,776 and 1,776 | 2,131 and 2,114 |
+| reading 3,300, to 119,300 | 1,145 and 1,088 | 1,363 and 1,354 |
+| writing at 119,300 | 60.4 and 60.9 | 63.4 and 63.0 |
+
+- **The same tokens are chosen, so replies do not change.** 1.8 million choices in a read of code and one of prose, each made by both kernels: none differs. The six replies were the same in all four runs.
+- **The 862** is one pause of about a second. The same request took the usual time in the other run, with the same work; swap was full.
+- **The sample is a guess, the choice is not.** In those reads 404 choices of 1.8 million needed a second or third limit, none a count over all scores, which is what follows after three. `check-pick` has scores made to mislead the sample and fails if one of these ways was not used.
+- **Runs of 4 neighbours in the sample.** With runs of 16 one choice in 100 needed a second limit; with single scores 7 in a million. The speed of these was not compared.
 
 ### Several conversations, saved to RAM
 

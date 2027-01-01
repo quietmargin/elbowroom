@@ -1,6 +1,6 @@
 //! Wrappers of `kernels/nano_attention.hip`: the attention layers of Mistral 5 Nano.
 
-use super::args::args;
+use super::args::{args, NULL};
 use super::memory::DevBuf;
 use super::nano_streams::NS_WIDTH;
 use super::{need, Gpu, Kernel};
@@ -15,12 +15,18 @@ pub const NA_ROWS: usize = 2 * NA_HEAD + NA_IDX;
 /// Values of a token's queries.
 pub const NA_QUERY: usize = NA_HEADS * NA_HEAD;
 
+/// The most tokens elb_na_pick chooses among, and the most it can choose.
+pub const NA_PICK_MOST: usize = 262_144;
+pub const NA_PICK_ROOM: usize = 4096;
+
 /// The kernels of an attention layer.
 pub struct NaKernels {
     store: Kernel,
     norm: Kernel,
     index: Kernel,
     pick: Kernel,
+    /// for more tokens than that
+    pick_any: Kernel,
     scores_1: Kernel,
     scores_8: Kernel,
     softmax: Kernel,
@@ -34,7 +40,8 @@ impl NaKernels {
             store: gpu.kernel("elb_na_store")?,
             norm: gpu.kernel("elb_na_norm")?,
             index: gpu.kernel("elb_na_index")?,
-            pick: gpu.kernel("elb_idx_pick_w")?,
+            pick: gpu.kernel("elb_na_pick")?,
+            pick_any: gpu.kernel("elb_idx_pick_w")?,
             scores_1: gpu.kernel("elb_na_scores_1")?,
             scores_8: gpu.kernel("elb_na_scores_8")?,
             softmax: gpu.kernel("elb_attn_softmax_w")?,
@@ -101,7 +108,7 @@ impl Gpu {
         unsafe { self.launch(&k.norm, t as u32, 1024, &args![x.arg(), norm.gain.arg(), norm.bias.arg(), eps, w.arg(), q.arg(), d.arg(), weight.arg()]) }
     }
 
-    /// elb_na_index and elb_idx_pick_w: the lists of those of `t` tokens from `pos0` on that are past the limit. q is
+    /// elb_na_index and elb_na_pick: the lists of those of `t` tokens from `pos0` on that are past the limit. q is
     /// [t][NA_IDX_HEADS][NA_IDX], weight [t][NA_IDX_HEADS]. As many tokens go in a launch as `scores` has room for.
     pub fn na_choose(
         &self,
@@ -127,14 +134,41 @@ impl Gpu {
             let (p0, groups) = ((pos0 + g) as i32, tg.div_ceil(8));
             let grid = (groups * n.div_ceil(256)) as u32;
             let (qg, wg) = (q.slice(g * iw, tg * iw), weight.slice(g * NA_IDX_HEADS, tg * NA_IDX_HEADS));
-            // SAFETY: the parameters of elb_na_index and elb_idx_pick_w in order, sizes checked above.
+            // SAFETY: the parameters of elb_na_index in order, sizes checked above.
             unsafe {
                 self.launch(&k.index, grid, 128, &args![qg.arg(), wg.arg(), rows.idx.arg(), p0, tg as i32, top, scores.arg(), groups as i32, n as i32])?;
-                self.launch(&k.pick, tg as u32, 1024, &args![scores.arg(), n as i32, p0, 1i32, top, to.lists.arg(), top, g as i32])?;
             }
+            self.na_pick(k, scores, n, pos0 + g, tg, to, g, None)?;
             g += tg;
         }
         Ok(())
+    }
+
+    /// elb_na_pick: the lists of `t` tokens from `pos0` on, all past the limit, in the rows 1 + `row` and on. scores is
+    /// [t][stride]. `looks` gets for each token how many limits it took, see the kernel.
+    pub fn na_pick(
+        &self,
+        k: &NaKernels,
+        scores: &DevBuf<f32>,
+        stride: usize,
+        pos0: usize,
+        t: usize,
+        to: &NaLists,
+        row: usize,
+        looks: Option<&DevBuf<i32>>,
+    ) -> Result<(), String> {
+        let (top, n) = (to.top_k, pos0 + t);
+        need(t > 0 && top > 0 && pos0 >= top && n <= stride && scores.len >= t * stride, "na_pick: size mismatch")?;
+        need(to.lists.len >= (1 + row + t) * top && looks.is_none_or(|l| l.len >= t), "na_pick: lists too small")?;
+        let (s, p0, top_i, row) = (stride as i32, pos0 as i32, top as i32, row as i32);
+        // SAFETY: the parameters of elb_na_pick and elb_idx_pick_w in order, sizes checked above.
+        unsafe {
+            if n <= NA_PICK_MOST && top <= NA_PICK_ROOM {
+                self.launch(&k.pick, t as u32, 1024, &args![scores.arg(), s, p0, top_i, to.lists.arg(), row, looks.map_or(NULL, |l| l.arg())])
+            } else {
+                self.launch(&k.pick_any, t as u32, 1024, &args![scores.arg(), s, p0, 1i32, top_i, to.lists.arg(), top_i, row])
+            }
+        }
     }
 
     /// elb_na_scores, elb_attn_softmax_w and elb_na_mix: what `t` tokens from `pos0` on read, the input of the last

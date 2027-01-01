@@ -1,6 +1,6 @@
 // Attention of Mistral 5 Nano: 16 query heads on one key head, no positions, and an indexer with a key per token.
 // The kernels take any number of tokens, one after the other: token `tok` of a launch is at place pos0 + tok. It reads
-// tokens 0..=pos while there are at most `top_k`, else the `top_k` that elb_idx_pick_w chose, see elb_wide_cells
+// tokens 0..=pos while there are at most `top_k`, else the `top_k` that elb_na_pick chose, see elb_wide_cells
 // (attention.hip) with blocks of one token.
 #pragma once
 #include "attention.hip"
@@ -159,6 +159,246 @@ extern "C" __global__ void elb_na_index(const float * __restrict__ q, const floa
             }
         }
     }
+}
+
+// ---- the best `top_k` of a token's scores, ascending, equal ones to the earlier token: what elb_idx_pick_w gives with
+// blocks of one token, in fewer looks at the scores. A sample says about how high the limit is, one look at all scores
+// keeps what is above it, and the exact choice is made among those. A sample that misled is asked again for a better
+// guess; after NA_PICK_TRIES of those the limit is counted out over all scores.
+static constexpr int NA_PICK_ROOM = 4096;   // the most scores that are kept for the exact choice; also the sample
+static constexpr int NA_PICK_TRIES = 3;
+static constexpr int NA_PICK_WORDS = 8;     // 32 * 32 * 32 scores each: up to 262,144 tokens
+static constexpr int NA_PICK_RUN = 4;       // neighbours in the sample
+
+__device__ inline int na_wave_add(int v) {
+    for (int d = 1; d < 32; d <<= 1) {
+        v += __shfl_xor(v, d);
+    }
+    return v;
+}
+
+// What the 1024 threads of a block share while they pick.
+struct NaPick {
+    uint32_t key[NA_PICK_ROOM];
+    int at[NA_PICK_ROOM];
+    int hist[256];
+    int above[32], equal[32]; // a wave's count
+    uint32_t lo, hi;
+    int rank;
+};
+
+// A limit and how many of the values equal to it are still chosen.
+struct NaLimit {
+    uint32_t key;
+    int ties;
+};
+
+// Value i of n is looked at by wave i / (32 * steps), lane i % 32, so that a wave reads neighbours and waves are in order.
+__device__ inline int na_steps(int n) {
+    return (n + 1023) / 1024;
+}
+
+// The value of rank `rank` from the top, 1 the largest, of get(0) .. get(n - 1): 256 steps between the smallest and the
+// largest, then 256 within the step it is in, until a step is one value.
+template <class F>
+__device__ inline NaLimit na_rank(NaPick & sh, int n, int rank, F get) {
+    const int tid = threadIdx.x, lane = tid & 31, steps = na_steps(n), from = (tid >> 5) * steps * 32 + lane;
+    uint32_t lo = 0xffffffffu, hi = 0;
+    for (int k = 0; k < steps; ++k) {
+        const int i = from + k * 32;
+        if (i < n) {
+            const uint32_t v = get(i);
+            lo = v < lo ? v : lo;
+            hi = v > hi ? v : hi;
+        }
+    }
+    for (int d = 1; d < 32; d <<= 1) {
+        const uint32_t a = __shfl_xor(lo, d), b = __shfl_xor(hi, d);
+        lo = a < lo ? a : lo;
+        hi = b > hi ? b : hi;
+    }
+    if (tid == 0) {
+        sh.lo = 0xffffffffu;
+        sh.hi = 0;
+    }
+    __syncthreads();
+    if (lane == 0) {
+        atomicMin(&sh.lo, lo);
+        atomicMax(&sh.hi, hi);
+    }
+    __syncthreads();
+    lo = sh.lo;
+    uint32_t span = sh.hi - lo;
+    for (;;) {
+        const int shift = span >> 8 ? 24 - __builtin_clz(span) : 0;
+        __syncthreads();
+        if (tid < 256) {
+            sh.hist[tid] = 0;
+        }
+        __syncthreads();
+        for (int k = 0; k < steps; ++k) {
+            const int i = from + k * 32;
+            if (i < n) {
+                const uint32_t d = get(i) - lo;
+                if (d <= span) {
+                    atomicAdd(&sh.hist[d >> shift], 1);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < 32) {
+            int row = 7, c = sh.hist[7 * 32 + lane], all = na_wave_add(c);
+            while (row > 0 && all < rank) {
+                rank -= all;
+                --row;
+                c = sh.hist[row * 32 + lane];
+                all = na_wave_add(c);
+            }
+            // from the top lane down to this one
+            int with = c;
+            for (int d = 1; d < 32; d <<= 1) {
+                const int up = __shfl_down(with, d);
+                with += lane + d < 32 ? up : 0;
+            }
+            if (with >= rank && with - c < rank) {
+                sh.lo = lo + ((uint32_t) (row * 32 + lane) << shift);
+                sh.rank = rank - (with - c);
+            }
+        }
+        __syncthreads();
+        lo = sh.lo;
+        rank = sh.rank;
+        if (shift == 0) {
+            return {lo, rank};
+        }
+        span = (1u << shift) - 1;
+    }
+}
+
+// Which values are above a limit and which equal it, a bit each, and how many of those come before this wave.
+struct NaMarks {
+    uint32_t above[NA_PICK_WORDS], equal[NA_PICK_WORDS];
+    int above_before, equal_before, n_above, n_equal;
+};
+
+template <class F>
+__device__ inline void na_mark(NaPick & sh, int n, uint32_t limit, F get, NaMarks & m) {
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, steps = na_steps(n), from = wave * steps * 32 + lane;
+    int a = 0, e = 0;
+#pragma unroll
+    for (int w = 0; w < NA_PICK_WORDS; ++w) {
+        uint32_t above = 0, equal = 0;
+#pragma clang loop unroll(disable)
+        for (int k = w * 32; k < (w + 1) * 32 && k < steps; ++k) {
+            const int i = from + k * 32;
+            if (i < n) {
+                const uint32_t v = get(i);
+                above |= (uint32_t) (v > limit) << (k & 31);
+                equal |= (uint32_t) (v == limit) << (k & 31);
+            }
+        }
+        m.above[w] = above;
+        m.equal[w] = equal;
+        a += __builtin_popcount(above);
+        e += __builtin_popcount(equal);
+    }
+    a = na_wave_add(a);
+    e = na_wave_add(e);
+    __syncthreads();
+    if (lane == 0) {
+        sh.above[wave] = a;
+        sh.equal[wave] = e;
+    }
+    __syncthreads();
+    a = sh.above[lane];
+    e = sh.equal[lane];
+    m.n_above = na_wave_add(a);
+    m.n_equal = na_wave_add(e);
+    m.above_before = na_wave_add(lane < wave ? a : 0);
+    m.equal_before = na_wave_add(lane < wave ? e : 0);
+}
+
+// put(place, i) for every value i above the limit and the first `ties` of those equal to it, places in the order of i.
+template <class F>
+__device__ inline void na_gather(int n, const NaMarks & m, int ties, F put) {
+    const int lane = threadIdx.x & 31, steps = na_steps(n), from = (threadIdx.x >> 5) * steps * 32 + lane;
+    int a = m.above_before, e = m.equal_before;
+#pragma unroll
+    for (int w = 0; w < NA_PICK_WORDS; ++w) {
+        const uint32_t above = m.above[w], equal = m.equal[w];
+#pragma clang loop unroll(disable)
+        for (int k = w * 32; k < (w + 1) * 32 && k < steps; ++k) {
+            const bool is_a = above >> (k & 31) & 1, is_e = equal >> (k & 31) & 1;
+            const uint32_t as = __builtin_amdgcn_ballot_w32(is_a), es = __builtin_amdgcn_ballot_w32(is_e);
+            if ((as | es) == 0) {
+                continue;
+            }
+            const int a_at = a + (int) __builtin_amdgcn_mbcnt_lo(as, 0), e_at = e + (int) __builtin_amdgcn_mbcnt_lo(es, 0);
+            if (is_a || (is_e && e_at < ties)) {
+                put(a_at + (e_at < ties ? e_at : ties), from + k * 32);
+            }
+            a += __builtin_popcount(as);
+            e += __builtin_popcount(es);
+        }
+    }
+}
+
+// One block of 1024 threads per token: token tok0 + blockIdx of the step is at pos0 + blockIdx, its scores are at
+// s + blockIdx * s_stride, its list goes to row 1 + tok0 + blockIdx of `lists`. looks, if not null, gets for each token
+// how many limits were tried, and 100 more if none of the sample's would do.
+extern "C" __global__ void elb_na_pick(const float * __restrict__ s, int s_stride, int pos0, int top_k, int * __restrict__ lists, int tok0,
+                                       int * __restrict__ looks) {
+    __shared__ NaPick sh;
+    const int n = pos0 + (int) blockIdx.x + 1, tid = threadIdx.x;
+    if (n <= top_k) {
+        return;
+    }
+    const float * scores = s + (size_t) blockIdx.x * s_stride;
+    int * cells = lists + (size_t) (1 + tok0 + blockIdx.x) * top_k;
+    const auto score = [&](int i) { return elb_score_key(scores[i]); };
+    const auto kept = [&](int i) { return sh.key[i]; };
+    const auto list = [&](int place, int i) { cells[place] = i; };
+    // few scores are their own sample
+    const int m = n < NA_PICK_ROOM ? n : NA_PICK_ROOM;
+    const int runs = m / NA_PICK_RUN;
+    for (int i = tid; i < m; i += 1024) {
+        const int j = m == n ? i : (int) ((uint32_t) (i / NA_PICK_RUN) * (uint32_t) (n - NA_PICK_RUN) / (uint32_t) runs) + i % NA_PICK_RUN;
+        sh.key[i] = score(j);
+    }
+    __syncthreads();
+    // aim at the middle between the fewest and the most that will do
+    const int aim = (top_k + NA_PICK_ROOM) / 2;
+    int r = m == n ? top_k : (int) ((long long) aim * m / n);
+    NaMarks marks;
+    int tries = 0;
+    for (;; ++tries) {
+        const bool all = tries == NA_PICK_TRIES || r < 1 || r > m;
+        const NaLimit limit = all ? na_rank(sh, n, top_k, score) : na_rank(sh, m, r, kept);
+        na_mark(sh, n, limit.key, score, marks);
+        if (looks && tid == 0) {
+            looks[blockIdx.x] = tries + 1 + (all ? 100 : 0);
+        }
+        const int above = marks.n_above, with = above + marks.n_equal;
+        if (above < top_k && with >= top_k) {
+            na_gather(n, marks, top_k - above, list);
+            return;
+        }
+        if (above >= top_k && above <= NA_PICK_ROOM) {
+            break;
+        }
+        // too many: a higher limit, which has a lower rank; too few: the other way
+        const int better = (int) ((long long) r * aim / (above >= top_k ? above : (with > 0 ? with : 1)));
+        r = above >= top_k ? (better < r ? better : r - 1) : (better > r ? better : r + 1);
+    }
+    const int n_kept = marks.n_above;
+    na_gather(n, marks, 0, [&](int place, int i) {
+        sh.key[place] = score(i);
+        sh.at[place] = i;
+    });
+    __syncthreads();
+    const NaLimit limit = na_rank(sh, n_kept, top_k, kept);
+    na_mark(sh, n_kept, limit.key, kept, marks);
+    na_gather(n_kept, marks, limit.ties, [&](int place, int i) { cells[place] = sh.at[i]; });
 }
 
 // Attention scores with attn_scores_m: a wave has 8 of the token's queries and CG * 16 of its cells. s is [n_tok] rows of

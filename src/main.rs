@@ -64,7 +64,8 @@ const USAGE: &str = "usage:
   elbowroom check-engram <model.gguf> <steps dump dir> [--gpu]
                                           the engram lookup, token by token, same kind of dump
   elbowroom check-parts <model.gguf> <token ids>   every part of every layer alone against a pass in 64-bit arithmetic
-  elbowroom check-pick                    the block selection on the GPU against the host's, no model needed
+  elbowroom check-pick                    the choice of blocks, and of Mistral 5 Nano's tokens, on the GPU against the
+                                          host's, no model needed
   elbowroom check-image <model.gguf> <dump dir> [--gpu]
                                           a prompt with an image through the trunk against a dump from
                                           tools/dump-image, the image's rows taken from the dump; with --gpu

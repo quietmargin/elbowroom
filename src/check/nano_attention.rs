@@ -3,7 +3,7 @@
 use super::nano_gdp::rounds_alike;
 use super::parts::{quantile, rel};
 use crate::gguf::Gguf;
-use crate::hip::{Gpu, NaKernels, PartIn, NA_HEAD, NA_IDX, NA_QUERY, NS_WIDTH, T_MAX, WIDE_MAX};
+use crate::hip::{Gpu, NaKernels, NaLists, PartIn, NA_HEAD, NA_IDX, NA_PICK_ROOM, NA_QUERY, NS_WIDTH, T_MAX, WIDE_MAX};
 use crate::math64::{par_map, Rounding};
 use crate::nano::exact::{AttnIo, PartIo};
 use crate::nano::gpu_attention::{AttnWeights, AttnWork, GpuAttention};
@@ -341,6 +341,98 @@ pub fn check_attention(gpu: &Gpu, m: &Nano, io: &[Vec<PartIo>], failed: &mut Vec
         if seen == 0 {
             failed.push(format!("a fault does not show: {name}"));
         }
+    }
+    Ok(())
+}
+
+/// elb_na_pick against the host's sort, on made-up scores that are easy and hard for its sample: see `score`.
+pub fn check_nano_pick(gpu: &Gpu) -> Result<(), String> {
+    const T: usize = 3;
+    const KINDS: [&str; 12] = [
+        "even",
+        "five values",
+        "all zero",
+        "both zeros and ones",
+        "mostly zero",
+        "in clumps",
+        "best ones last",
+        "three neighbours",
+        "below zero",
+        "lower in the sample",
+        "higher in the sample",
+        "best ones not in the sample",
+    ];
+    let k = NaKernels::new(gpu)?;
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let (mut cases, mut wrong) = (0, 0);
+    // tokens by how many limits they took; the last place is for those that counted over all scores
+    let mut took = [0; 5];
+    for n in [2051usize, 2100, 4093, 4096, 4097, 5000, 16_384, 33_001, 65_536, 100_003, 131_072, 200_001] {
+        // what the kernel's sample sees of the last token's scores: 1,024 runs of 4; the other tokens' differ by a place at most
+        let mut seen = vec![n <= NA_PICK_ROOM; n];
+        for run in 0..1024 {
+            let at = run * (n - 4) / 1024;
+            seen[at..at + 4].fill(true);
+        }
+        for (kind, name) in KINDS.iter().enumerate() {
+            let scores: Vec<f32> = (0..T * n)
+                .map(|at| {
+                    let (r, i) = (next(), at % n);
+                    let even = (r % 1_000_003) as f32 * 1e-6;
+                    match kind {
+                        0 => even,
+                        1 => (r % 5) as f32,
+                        2 => 0.0,
+                        3 => [0.0, -0.0, 1.0, -1.0][(r % 4) as usize],
+                        4 => (even - 0.985).max(0.0),
+                        // 3,000 tokens in a row stand out of every 20,000
+                        5 => even + if i % 20_000 < 3000 { 1.0 } else { 0.0 },
+                        // 5,000 at the end, where a sample of few sees few
+                        6 => even + if i + 5000 > n { 5.0 + (r % 7) as f32 } else { 0.0 },
+                        7 => f32::from_bits(0x3f80_0000 + (r % 3) as u32),
+                        8 => -even,
+                        9 => even * if seen[i] { 0.97 } else { 1.0 },
+                        10 => even * if seen[i] { 1.02 } else { 1.0 },
+                        _ => even + if seen[i] { 0.0 } else { 2.0 },
+                    }
+                })
+                .collect();
+            for top_k in [1usize, 300, 2048] {
+                let to = NaLists { lists: gpu.alloc((1 + T) * top_k)?, top_k };
+                let (dev, looks) = (gpu.upload(&scores)?, gpu.alloc::<i32>(T)?);
+                gpu.na_pick(&k, &dev, n, n - T, T, &to, 0, Some(&looks))?;
+                gpu.sync()?;
+                let (got, looks) = (gpu.download(&to.lists)?, gpu.download(&looks)?);
+                for t in 0..T {
+                    let s = &scores[t * n..][..n - T + t + 1];
+                    let mut want: Vec<usize> = (0..s.len()).collect();
+                    // equal ones, the two zeros too, stay in their order
+                    want.sort_by(|a, b| s[*b].partial_cmp(&s[*a]).unwrap());
+                    want.truncate(top_k);
+                    want.sort_unstable();
+                    cases += 1;
+                    took[if looks[t] > 100 { 4 } else { looks[t] as usize }] += 1;
+                    if got[(1 + t) * top_k..][..top_k].iter().zip(&want).any(|(g, w)| *g as usize != *w) {
+                        wrong += 1;
+                        println!("different: {} scores, {name}, the best {top_k}, limits tried {}", s.len(), looks[t]);
+                    }
+                }
+            }
+        }
+    }
+    println!("choices of Mistral 5 Nano that differ from the host's: {wrong} of {cases}");
+    println!("limits tried: one {}, two {}, three {}, counted over all scores {}", took[1], took[2], took[3], took[4]);
+    if wrong > 0 {
+        return Err("check-pick failed".into());
+    }
+    if took[1..].contains(&0) {
+        return Err("check-pick: a way through elb_na_pick was not tried".into());
     }
     Ok(())
 }

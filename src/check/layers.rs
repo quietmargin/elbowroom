@@ -473,8 +473,7 @@ pub fn check_pick() -> Result<(), String> {
     }
     println!("block selections that differ from the host's: {wrong} of {cases}");
     if wrong > 0 {
-        Err("check-pick failed".into())
-    } else {
-        Ok(())
+        return Err("check-pick failed".into());
     }
+    super::nano_attention::check_nano_pick(&gpu)
 }

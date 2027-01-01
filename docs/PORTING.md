@@ -104,7 +104,7 @@ The checks go through the engine and not around it, so they run on any backend o
 | check | on another chip or backend |
 |---|---|
 | `check-wide`: a read against single steps | must give the same bits. It compares the port with itself, so no difference is excused |
-| `check-pick`: choice of attention blocks | must agree with the host |
+| `check-pick`: choice of attention blocks, and of Mistral 5 Nano's tokens | must agree with the host |
 | `check-hc`, `check-gdn`, `check-ffn`, `check-attn`, `check-engram` | small differences from llama.cpp's dump are normal; a layer that stands out is not |
 | the two known texts | may differ after a near tie |
 | the accuracy gate | must pass. It decides |
