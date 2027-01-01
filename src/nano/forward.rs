@@ -9,6 +9,7 @@ use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, Pl
 use crate::nano::gpu_gdp::{GdpLayerKernels, GdpWeights, GdpWork, GpuGdp};
 use crate::nano::gpu_streams::{GpuStreams, Table};
 use crate::nano::model::Nano;
+use crate::ram::RamExperts;
 
 enum Mixer {
     Gdp(GpuGdp),
@@ -49,6 +50,9 @@ pub struct NanoForward<'a> {
     table: Table<'a>,
     layers: Vec<Layer<'a>>,
     banks: Banks,
+    ram: Option<RamExperts<'a>>,
+    /// a step gives RAM back; not once `resize_ram` was used
+    watch_ram: bool,
     shared: Shared,
     n_vocab: usize,
     /// tokens taken so far, and how many of the last ones can still be taken back
@@ -57,16 +61,17 @@ pub struct NanoForward<'a> {
 }
 
 impl<'a> NanoForward<'a> {
-    /// `n_ctx`: tokens the attention caches hold. `n_slots`: experts kept on the card, per layer with experts. The others
-    /// are copied from the file's mapping when they are chosen.
-    pub fn new(m: &Nano<'a>, n_ctx: usize, n_slots: usize) -> Result<NanoForward<'a>, String> {
+    /// `n_ctx`: tokens the attention caches hold. `n_slots`: experts kept on the card, per layer with experts. `ram`: the
+    /// most bytes of page-locked RAM for the others, and how much stays free for other programs; None if they are copied
+    /// from the file's mapping when they are chosen.
+    pub fn new(m: &Nano<'a>, n_ctx: usize, n_slots: usize, ram: Option<(usize, usize)>) -> Result<NanoForward<'a>, String> {
         let (gpu, s) = (Gpu::new()?, &m.s);
         let top = s.n_expert_used;
         // the bank counts only the layers that have experts
         let n_routed = s.ff_exp.iter().filter(|w| **w > 0).count();
         let banks = Banks::new(&gpu, &vec![EXPERT_BYTES; n_routed], n_slots, NX_EXPERTS, T_MAX * top, false, false)?;
         let mut layers = Vec::with_capacity(s.n_layer);
-        let mut place = 0;
+        let (mut place, mut experts) = (0, Vec::new());
         for il in 0..s.n_layer {
             let mixer = if s.recurrent[il] {
                 Mixer::Gdp(GpuGdp::new(&gpu, &GdpWeights::of(m, il)?)?)
@@ -75,7 +80,9 @@ impl<'a> NanoForward<'a> {
             };
             let ffn = if s.ff_exp[il] > 0 {
                 place += 1;
-                Some(FeedForward::Experts(GpuFfn::new(&gpu, &FfnWeights::of(m, il)?, place - 1, banks.of(place - 1))?))
+                let w = FfnWeights::of(m, il)?;
+                experts.push(w.experts);
+                Some(FeedForward::Experts(GpuFfn::new(&gpu, &w, place - 1, banks.of(place - 1))?))
             } else if s.ff[il] > 0 {
                 Some(FeedForward::Plain(GpuPlain::new(&gpu, m, il)?))
             } else {
@@ -97,11 +104,17 @@ impl<'a> NanoForward<'a> {
             ids: gpu.alloc(T_MAX)?,
             logits: gpu.alloc(T_MAX * s.n_vocab)?,
         };
+        let ram = match ram {
+            Some((most, reserve)) => Some(RamExperts::new(&gpu, m.g, experts, NX_EXPERTS, EXPERT_BYTES, most, reserve)?),
+            None => None,
+        };
         Ok(NanoForward {
             streams: GpuStreams::new(&gpu, m)?,
             table: Table::on_host(&gpu, m, T_MAX)?,
             layers,
             banks,
+            ram,
+            watch_ram: true,
             shared,
             n_vocab: s.n_vocab,
             n: 0,
@@ -119,6 +132,22 @@ impl<'a> NanoForward<'a> {
         self.banks.uploads()
     }
 
+    /// The experts in page-locked RAM, if there are any.
+    pub fn ram(&self) -> Option<&RamExperts<'a>> {
+        self.ram.as_ref()
+    }
+
+    /// Sets how many bytes of RAM they take, whatever other programs need from then on, see `RamExperts::resize`: for a check.
+    pub fn resize_ram(&mut self, bytes: usize) -> Result<(), String> {
+        self.watch_ram = false;
+        self.ram.as_mut().map_or(Ok(()), |r| r.resize(&self.gpu, bytes))
+    }
+
+    /// `RamExperts::give_back`. A step does this by itself; while there are none it is the caller's part.
+    pub fn give_back_ram(&mut self) -> Result<(), String> {
+        self.ram.as_mut().map_or(Ok(()), |r| r.give_back(&self.gpu))
+    }
+
     /// Tokens taken so far.
     pub fn len(&self) -> usize {
         self.n
@@ -132,10 +161,14 @@ impl Forward for NanoForward<'_> {
     }
 
     fn step_batch(&mut self, tokens: &[u32], want_logits: bool) -> Result<Vec<Vec<f32>>, String> {
-        let (gpu, w, t) = (&self.gpu, &self.shared, tokens.len());
+        let t = tokens.len();
         if t == 0 || t > T_MAX {
             return Err(format!("a step takes 1 to {T_MAX} tokens"));
         }
+        if self.watch_ram {
+            self.give_back_ram()?;
+        }
+        let (gpu, w) = (&self.gpu, &self.shared);
         self.banks.begin_step()?;
         // a step that fails half way leaves nothing to take back
         self.undo = 0;
@@ -155,7 +188,7 @@ impl Forward for NanoForward<'_> {
                 part += 1;
                 made = match ffn {
                     FeedForward::Plain(l) => l.run(gpu, &w.k_ffn, &w.x, t, &w.plain)?,
-                    FeedForward::Experts(l) => l.run(gpu, &w.k_ffn, &w.x, &w.routed, t, &w.experts)?.0,
+                    FeedForward::Experts(l) => l.run(gpu, &w.k_ffn, &w.x, &w.routed, t, &w.experts, self.ram.as_mut())?.0,
                 };
             }
             out = Some(made);

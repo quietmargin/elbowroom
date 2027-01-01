@@ -24,13 +24,14 @@ Set the target with `ELBOW_GPU_ARCH=gfx1100 cargo build --release`.
 
 ## The operating system and the graphics driver
 
-Apart from the runtime, everything the engine asks of a system is in **`src/system/`**, three small files. Each says what its functions promise.
+Apart from the runtime, everything the engine asks of a system is in **`src/system/`**, four small files. Each says what its functions promise.
 
 | file | what it promises | without it |
 |---|---|---|
 | `card.rs`, `room` | the bytes the engine could have on the card now, while other programs use it too | the engine says so and does not share the card |
 | `card.rs`, `used` | what all programs hold of the card together. Not the runtime's own count, which takes a freed buffer off at once | the engine waits a fixed time for memory it has freed |
 | `file.rs` | the model file as bytes, read when touched, and parts of it dropped from RAM again | needed. The two hints in it may do nothing, but without the dropping the experts are in RAM twice |
+| `ram.rs` | the RAM programs could get without anything being swapped out | Mistral 5 Nano's experts are not held in page-locked RAM |
 | `process.rs` | a figure that is printed | 0 |
 
 **To add a driver,** write a `Room` for it. One that counts for all programs together can use `Counted`, as amdgpu does; one that gives each program a budget returns that budget. Then put its readings through `shares_well` in `src/system/simulated.rs`. The simulated drivers there test the engine's side. They cannot show that a real driver behaves as we think, so a port stays experimental until it has run on one.
@@ -51,8 +52,9 @@ Unattempted so far. The kernels should not need a change, since AMD's HIP exists
 
 | part | now | on Windows |
 |---|---|---|
-| `src/system/file.rs` | `mmap`, `madvise`, `posix_fadvise` for the model file | `CreateFileMapping`, `PrefetchVirtualMemory`, and a way to give the file's pages back |
+| `src/system/file.rs` | `mmap`, `madvise`, `posix_fadvise` for the model file, and `O_DIRECT` to read from it past the cache | `CreateFileMapping`, `PrefetchVirtualMemory`, and a way to give the file's pages back |
 | `src/system/card.rs` | the card's memory in use, from the Linux driver, and [how that driver behaves](#the-operating-system-and-the-graphics-driver) | it can be left out to start. Later DXGI, which gives each program a budget; the simulated `Budget` is our guess at it |
+| `src/system/ram.rs` | the RAM programs could still get, from `/proc/meminfo` | `GlobalMemoryStatusEx`; only Mistral 5 Nano needs it |
 | `src/system/process.rs` | page faults from `/proc` | only a printed figure, 0 without it |
 | `build.rs` | the kit's Linux layout and library name | AMD publishes the same kit, same versions, as Windows wheels; their layout is unchecked |
 | `install.sh`, `run.sh`, `tools/*.sh` | bash, `/sys`, `/proc` | PowerShell, with `VRAM_MIB` set |

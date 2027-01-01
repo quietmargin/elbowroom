@@ -17,6 +17,7 @@ mod nano;
 mod output;
 mod quant;
 mod qwen4;
+mod ram;
 mod read_experts;
 mod refdump;
 mod replay;
@@ -158,7 +159,10 @@ const USAGE: &str = "usage:
                                           Mistral 5 Nano in 64-bit arithmetic; writes <out>.layers, .head, .logits
                                           and .choices
   elbowroom nano-parts <model.gguf> <token ids>    the parts of Mistral 5 Nano that run on the card, each alone against that pass
-  elbowroom nano-pass <model.gguf> <token ids> [--slots=N] [--n=N]   its whole pass on the card against that pass, then N more tokens
+  elbowroom nano-pass <model.gguf> <token ids> [--slots=N] [--n=N] [--ram=MiB] [--ram-reserve=MiB] [--no-exact]
+                                          its whole pass on the card against that pass, then N more tokens;
+                                          --ram: up to so much of the experts in page-locked RAM, given back
+                                          while other programs need it
   elbowroom bench-nano-streams <model.gguf>        times its residual streams and its token table
   elbowroom bench-nano-gdp <model.gguf>            times its recurrent layers
   elbowroom bench-nano-attention <model.gguf>      times its attention layers
@@ -397,7 +401,14 @@ fn main() -> ExitCode {
             gate::write_exact(model, like, out, rounding, value("--at-once").unwrap_or(2), value("--chunks"))
         }
         ["nano-parts", model, ids] => check::check_nano_parts(model, ids),
-        ["nano-pass", model, ids] => check::check_nano_pass(model, ids, value("--slots").unwrap_or(64), value("--n").unwrap_or(0)),
+        ["nano-pass", model, ids] => check::check_nano_pass(
+            model,
+            ids,
+            value("--slots").unwrap_or(64),
+            value("--n").unwrap_or(0),
+            value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
+            !flag("--no-exact"),
+        ),
         ["bench-nano-streams", model] => check::bench_nano_streams(model),
         ["bench-nano-ffn", model] => check::bench_nano_ffn(model),
         ["bench-nano-attention", model] => check::bench_nano_attention(model),

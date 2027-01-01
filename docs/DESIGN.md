@@ -59,7 +59,7 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | file | what is in it |
 |---|---|
 | `src/hip/` | the only place that calls the HIP runtime: the card in `mod.rs`, buffers in `memory.rs`, argument checks in `args.rs`, and a typed wrapper per kernel in files named as those of `kernels/` |
-| `src/system/` | what the engine asks of the operating system and the graphics driver: the room on the card in `card.rs`, the mapping of the model file in `file.rs` (with `hip/` the only place with `unsafe` code), printed figures in `process.rs`. `simulated.rs` has drivers that are not there, for tests |
+| `src/system/` | what the engine asks of the operating system and the graphics driver: the room on the card in `card.rs`, the mapping of the model file in `file.rs` (with `hip/` the only place with `unsafe` code), the free RAM in `ram.rs`, printed figures in `process.rs`. `simulated.rs` has drivers that are not there, for tests |
 | `kernels/` | the kernels, a file per kind of layer; `kernels.hip` includes them all, `common.hip` has what they share |
 | `src/forward.rs`, `models.rs` | what the engine asks of a model, and which model a file is |
 | `src/generate.rs` | the reply loop: a prompt read, tokens drafted, checked and taken back |
@@ -67,7 +67,8 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/draft_list.rs` | which tokens a draft may pick from |
 | `src/bank.rs` | the expert bank, one per size of expert |
 | `src/read_experts.rs` | where a read of many tokens finds its experts: in the bank, or copied to a scratch area in rounds |
-| `src/give_back.rs` | the rule for giving card memory to other programs: the room on the card in, a size out |
+| `src/ram.rs` | experts in page-locked RAM, in blocks that are given back while other programs need them; only Mistral 5 Nano uses it |
+| `src/give_back.rs` | the rule for giving memory to other programs, on the card and in RAM: the room there is in, a size out |
 | `src/quant.rs` | the formats of the weights, unpacked on the host |
 | `src/math64.rs` | 64-bit arithmetic for the exact passes |
 | `src/qwen4/forward.rs` | Qwen4's forward pass on the card: steps, reads, rollback |

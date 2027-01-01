@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::fs::File;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 extern "C" {
@@ -30,6 +31,8 @@ pub struct Mmap {
     ptr: *mut c_void,
     len: usize,
     file: File,
+    /// the file again, for reads that go past the system's cache; None if it cannot be opened so
+    direct: Option<File>,
 }
 
 // SAFETY: the mapping belongs to the process and not to a thread, and `munmap` may be called from any of them.
@@ -50,7 +53,7 @@ impl Mmap {
         if ptr as isize == -1 {
             return Err(format!("{}: mmap failed: {}", path.display(), std::io::Error::last_os_error()));
         }
-        Ok(Mmap { ptr, len, file })
+        Ok(Mmap { ptr, len, file, direct: open_direct(path) })
     }
 
     /// The whole file. Pages are read from disk when they are first touched. If the file is cut short while it is
@@ -59,6 +62,18 @@ impl Mmap {
         // SAFETY: `open` mapped `len` readable bytes here, and they stay mapped as long as `self`. That nobody
         // rewrites the file meanwhile cannot be checked: whoever runs the engine answers for it.
         unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) }
+    }
+
+    /// Copies the bytes from `start` on to `to` from the disk. They do not stay in memory a second time, if the system can
+    /// read so.
+    pub fn read(&self, start: usize, to: &mut [u8]) -> Result<(), String> {
+        let end = start.checked_add(to.len()).filter(|end| *end <= self.len).ok_or("reading the model file: past its end")?;
+        if self.direct.as_ref().is_some_and(|f| read_direct(f, start, to).is_ok()) {
+            return Ok(());
+        }
+        self.file.read_exact_at(to, start as u64).map_err(|e| format!("reading the model file: {e}"))?;
+        self.release(start, end);
+        Ok(())
     }
 
     /// Lets the system drop the whole pages of a range from memory. A later read brings them back from disk.
@@ -75,6 +90,42 @@ impl Mmap {
             posix_fadvise(self.file.as_raw_fd(), start as i64, (end - start) as i64, POSIX_FADV_DONTNEED);
         }
     }
+}
+
+/// `O_DIRECT`, whose value depends on the processor.
+#[cfg(target_arch = "x86_64")]
+fn open_direct(path: &Path) -> Option<File> {
+    const O_DIRECT: i32 = 0x4000;
+    std::fs::OpenOptions::new().read(true).custom_flags(O_DIRECT).open(path).ok()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn open_direct(_: &Path) -> Option<File> {
+    None
+}
+
+/// Reads whole pages around the bytes wanted into a buffer that starts on a page, as `O_DIRECT` asks, and copies them.
+fn read_direct(file: &File, start: usize, to: &mut [u8]) -> std::io::Result<()> {
+    thread_local!(static BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) });
+    BUFFER.with_borrow_mut(|buffer| {
+        let from = start & !(PAGE - 1);
+        let (skip, whole) = (start - from, (start - from + to.len()).next_multiple_of(PAGE));
+        if buffer.len() < whole + PAGE {
+            buffer.resize(whole + PAGE, 0);
+        }
+        let at = buffer.as_ptr().align_offset(PAGE);
+        let pages = &mut buffer[at..at + whole];
+        let mut got = 0;
+        // the last page of the file comes short
+        while got < skip + to.len() {
+            match file.read_at(&mut pages[got..], (from + got) as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => got += n,
+            }
+        }
+        to.copy_from_slice(&pages[skip..skip + to.len()]);
+        Ok(())
+    })
 }
 
 impl Drop for Mmap {
@@ -112,6 +163,13 @@ mod tests {
         will_need(&map.bytes()[PAGE + 5..2 * PAGE]);
         will_need(&[]);
         assert!(map.bytes() == data);
+        let mut part = vec![0; PAGE];
+        map.read(100, &mut part).unwrap();
+        assert!(part == data[100..100 + PAGE]);
+        // up to the end of the file, and one byte more
+        map.read(2 * PAGE + 100, &mut part).unwrap();
+        assert!(part == data[2 * PAGE + 100..]);
+        assert!(map.read(2 * PAGE + 101, &mut part).is_err());
     }
 
     #[test]

@@ -140,7 +140,7 @@ impl Bench<'_> {
             let (out, mut experts) = if wide {
                 l.run_wide(self.gpu, &self.k, &self.x, &self.routed, part.len(), w)?
             } else {
-                l.run(self.gpu, &self.k, &self.x, &self.routed, part.len(), w)?
+                l.run(self.gpu, &self.k, &self.x, &self.routed, part.len(), w, None)?
             };
             experts.extend(l.settle(self.gpu)?);
             self.gpu.sync()?;
@@ -380,7 +380,7 @@ pub fn bench_nano_ffn(model: &str) -> Result<(), String> {
         Ok(())
     };
     for t in [1, T_MAX] {
-        time(t, "experts, a step", LAYERS, &mut || layers.iter_mut().try_for_each(|l| l.run(&gpu, &b.k, &b.x, &b.routed, t, &w).map(|_| ())))?;
+        time(t, "experts, a step", LAYERS, &mut || layers.iter_mut().try_for_each(|l| l.run(&gpu, &b.k, &b.x, &b.routed, t, &w, None).map(|_| ())))?;
     }
     for t in [64, WIDE_MAX] {
         time(t, "experts, a read", LAYERS, &mut || layers.iter_mut().try_for_each(|l| l.run_wide(&gpu, &b.k, &b.x, &b.routed, t, &mut w).map(|_| ())))?;

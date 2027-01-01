@@ -307,7 +307,25 @@ The whole pass, text only, without drafts, 400 tokens after a prompt of 60. Miss
 
 - **About 50 tokens/s, one run each.** The text is the same with both.
 - Everything but the experts takes 4.5 GiB, with caches for 4,096 tokens.
-- Not run yet: a text past 2,048 tokens through the whole pass, and reads in one go. A prompt is read four tokens at a time.
+- Not run yet: reads in one go. A prompt is read four tokens at a time. A text of 2,100 tokens runs through the whole pass, with the same bits by single tokens, by fours and with tokens taken back; it was not compared with the exact pass.
+
+### Its experts in RAM, given back when programs need it
+
+All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks of 255 MiB (`src/ram.rs`). While less than 4 GiB is left for other programs the blocks go, those with the experts fetched longest ago first; a missing expert is read from the SSD past the system's cache. 100 slots a layer on the card, no drafts.
+
+| experts in RAM | median | read from the SSD a token |
+|---|---|---|
+| the file's mapping, its pages in memory | 19.4 ms | |
+| all | 16.9 to 17.2 ms | 0 |
+| 40.8 GiB, just started | 19.0 ms | 2.1 |
+| 35.9 GiB, just started | 23.6 ms | 4.8 |
+| 35.9 GiB, after 2,100 tokens of one text | 17.3 ms (38 GiB: 17.2) | 0.34 |
+
+- **400 tokens after a short prompt, one run each but the second row, three;** the last row is 600 tokens of another text. A read from the SSD costs 1 to 1.5 ms in a step. Through the system's cache, dropped again afterwards, it was 1.7.
+- **Which experts are rare depends on the subject.** In 16 texts of some 1,000 tokens, each left 26 to 50% of the experts unused, but only 1.2% were used by none. The 30% that the other 15 texts used least got 21% of a text's choices in the median and 39% at worst. So no fixed list decides what goes.
+- **Same bits** with the RAM jumping between 1 and 12 blocks before every step.
+- **A program that takes 12 GiB in bursts** gets them. Least RAM available: 3.8 GiB at 1 GiB/s, 2.9 to 3.3 at 4 to 6 GiB/s in three runs each with the engine kept out of swap (one run at the slower rate).
+- **"Page-locked" memory is not locked.** The runtime backs `hipHostMalloc` with shared memory that the system may swap out (`Locked: 0 kB` in `smaps`). When free RAM ran out in such a burst, with 5 to 6 GiB still counted as available, the card's work stood still for 5 to 10 s. Our reading: the system tries to swap the blocks out and the driver stops the queue each time. With swap off for the engine alone (`systemd-run --user --scope -p MemorySwapMax=0`) the longest pause in a burst was 0.6 s, and 0.3 at 1 GiB/s. One pause of 2 s later in a run is not explained. Qwen4's experts are held in the same kind of memory; this was not tried with it.
 
 ## Traps in measuring
 

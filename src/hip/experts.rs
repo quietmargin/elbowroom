@@ -191,6 +191,26 @@ impl Gpu {
         unsafe { self.launch(k, (n * per as usize) as u32, 256, &args![src.arg(), src_off.arg(), dst.arg(), chunk16, per, none]) }
     }
 
+    /// `fetch` where each chunk comes from an address of its own, so from any of several pieces of page-locked memory:
+    /// (from, to) each. The caller answers for both addresses.
+    pub fn fetch_at(&self, k: &Kernel, copies: &[(u64, u64)], chunk: usize, src_off: &Shared<u64>, dst: &Shared<u64>, blocks: usize) -> Result<(), String> {
+        let n = copies.len();
+        need(n >= 1 && n <= src_off.len && n <= dst.len && chunk.is_multiple_of(16) && chunk > 0, "fetch_at: bad chunk list")?;
+        need(copies.iter().all(|&(s, d)| s % 16 == 0 && d % 16 == 0 && s != 0 && d != 0), "fetch_at: bad address")?;
+        // the kernel counts from its `src`, which is address 0 here
+        src_off.write(&copies.iter().map(|c| c.0 / 16).collect::<Vec<u64>>());
+        dst.write(&copies.iter().map(|c| c.1).collect::<Vec<u64>>());
+        if self.check {
+            for &(s, d) in copies {
+                check_live("fetch_at", s, chunk)?;
+                check_live("fetch_at", d, chunk)?;
+            }
+        }
+        let (chunk16, per, none, base) = (chunk / 16, blocks as i32, NULL, NULL);
+        // SAFETY: the parameters of elb_fetch in order, sizes checked above; the addresses are the caller's part.
+        unsafe { self.launch(k, (n * blocks) as u32, 256, &args![base, src_off.arg(), dst.arg(), chunk16, per, none]) }
+    }
+
     /// elb_fetch for the up to `max` chunks in the lists a kernel before it wrote, `count` of them.
     pub fn fetch_listed(
         &self,

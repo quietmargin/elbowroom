@@ -26,8 +26,15 @@ fn same(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
     a.len() == b.len() && a.iter().flatten().map(|x| x.to_bits()).eq(b.iter().flatten().map(|x| x.to_bits()))
 }
 
-/// `nano-pass <model> <token ids> [--slots=N] [--n=N]`: the logits of a text, then `n` tokens the model goes on with.
-pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize) -> Result<(), String> {
+/// One number for all bits, to compare runs of the program.
+fn digest(a: &[Vec<f32>]) -> u64 {
+    a.iter().flatten().fold(0xcbf2_9ce4_8422_2325, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// `nano-pass <model> <token ids> [--slots=N] [--n=N] [--ram=MiB] [--ram-reserve=MiB] [--no-exact]`: the logits of a text,
+/// then `n` tokens the model goes on with. `ram`: see `NanoForward::new`. Without `against_exact` only the card against
+/// itself, for a text that is too long for the pass in 64-bit arithmetic.
+pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize, ram: Option<(usize, usize)>, against_exact: bool) -> Result<(), String> {
     /// Of the median token. Two passes that round the same way differ only where a value lies next to a step.
     const MAX_KL: f64 = 0.02;
     let g = Gguf::open(Path::new(model))?;
@@ -40,19 +47,26 @@ pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize) -> Result
         .collect::<Result<Vec<u32>, String>>()?;
     let start = Instant::now();
     let mut exact = Vec::new();
-    for rounding in [Rounding::Engine, Rounding::None] {
+    for rounding in [Rounding::Engine, Rounding::None].into_iter().filter(|_| against_exact) {
         let layers = m.trace(rounding, &tokens, m.s.n_layer)?;
         let last = layers.last().ok_or("no layers")?;
         exact.push(m.head(rounding, &last.iter().map(|(v, _)| v.as_slice()).collect::<Vec<_>>())?.into_iter().map(|h| h.1).collect::<Vec<_>>());
     }
-    println!("{} tokens, the exact pass twice: {:.1} s", tokens.len(), start.elapsed().as_secs_f64());
+    if against_exact {
+        println!("{} tokens, the exact pass twice: {:.1} s", tokens.len(), start.elapsed().as_secs_f64());
+    }
 
     let start = Instant::now();
-    let mut fwd = NanoForward::new(&m, 4096.max(tokens.len() + n + T_MAX), slots)?;
+    let mut fwd = NanoForward::new(&m, 4096.max(tokens.len() + n + T_MAX), slots, ram)?;
     println!("on the card in {:.1} s: {} MiB, {slots} slots a layer", start.elapsed().as_secs_f64(), crate::hip::allocated() >> 20);
+    let in_ram = |fwd: &NanoForward| fwd.ram().map_or((0, 0), |r| (r.bytes(), r.from_file));
+    if let Some(r) = fwd.ram() {
+        println!("{} MiB of experts in page-locked RAM, in blocks of {}", r.bytes() >> 20, r.block() >> 20);
+    }
     let start = Instant::now();
     let ones = tokens.iter().map(|t| fwd.step(*t, true).map(|s| s.logits.unwrap_or_default())).collect::<Result<Vec<_>, _>>()?;
     println!("one by one: {:.1} ms a token, {} experts copied", 1e3 * start.elapsed().as_secs_f64() / tokens.len() as f64, fwd.uploads());
+    println!("logits {:016x}; {} experts read from the file", digest(&ones), in_ram(&fwd).1);
 
     let mut failed = Vec::new();
     let wide = |v: &[f32]| v.iter().map(|x| *x as f64).collect::<Vec<_>>();
@@ -63,12 +77,14 @@ pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize) -> Result
         println!("{name:44} KL median {:.1e}, worst {:.1e}; same top token {alike} of {}", quantile(&far, 0.5), quantile(&far, 1.0), a.len());
         quantile(&far, 0.5)
     };
-    let card: Vec<Vec<f64>> = ones.iter().map(|v| wide(v)).collect();
-    let far = compare("the card against the exact pass, rounding alike", &exact[0], &card);
-    compare("the card against no rounding", &exact[1], &card);
-    compare("the exact pass rounding, against no rounding", &exact[1], &exact[0]);
-    if far.is_nan() || far > MAX_KL {
-        failed.push(format!("KL {far:.1e} of the median token, limit {MAX_KL}"));
+    if let [engine, none] = &exact[..] {
+        let card: Vec<Vec<f64>> = ones.iter().map(|v| wide(v)).collect();
+        let far = compare("the card against the exact pass, rounding alike", engine, &card);
+        compare("the card against no rounding", none, &card);
+        compare("the exact pass rounding, against no rounding", none, engine);
+        if far.is_nan() || far > MAX_KL {
+            failed.push(format!("KL {far:.1e} of the median token, limit {MAX_KL}"));
+        }
     }
 
     fwd.reset()?;
@@ -97,7 +113,7 @@ pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize) -> Result
     // goes on greedily; the clock starts when the bank has seen some of the text
     let mut next = argmax(ones.last().ok_or("no tokens")?) as u32;
     let (mut said, mut took) = (Vec::new(), Vec::new());
-    let before = fwd.uploads();
+    let (before, (_, read)) = (fwd.uploads(), in_ram(&fwd));
     for _ in 0..n {
         said.push(next);
         let start = Instant::now();
@@ -112,11 +128,33 @@ pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize) -> Result
             quantile(&took, 0.0),
             (fwd.uploads() - before) as f64 / n as f64
         );
+        // a pause of the whole machine shows here and not in the median
+        let slow: Vec<String> = took.iter().enumerate().filter(|t| *t.1 > 3.0 * quantile(&took, 0.5)).map(|(i, t)| format!("{i}: {t:.0} ms")).collect();
+        println!("tokens over three times the median: {}", if slow.is_empty() { "none".into() } else { slow.join(", ") });
+        if ram.is_some() {
+            let (bytes, file) = in_ram(&fwd);
+            println!("{:.2} experts read from the file a token; {} MiB in page-locked RAM at the end", (file - read) as f64 / n as f64, bytes >> 20);
+        }
         match Tokenizer::from_gguf(&g) {
             Ok(tok) => println!("text: {:?}", String::from_utf8_lossy(&said.iter().flat_map(|t| tok.piece(*t)).collect::<Vec<_>>())),
             Err(e) => println!("tokens {said:?} (no tokenizer: {e})"),
         }
         fwd.gpu().take_profile(n as f64);
+    }
+    // the RAM jumps before every step, from one block to a few, so experts move, go and come back all the time
+    if let Some(block) = fwd.ram().map(|r| r.block()) {
+        const MOST: usize = 12;
+        fwd.reset()?;
+        let (mut jumping, mut x, read) = (Vec::new(), 1u32, in_ram(&fwd).1);
+        for c in tokens[..tokens.len().min(256)].chunks(T_MAX) {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            fwd.resize_ram((1 + (x >> 16) as usize % MOST) * block)?;
+            jumping.extend(fwd.step_batch(c, true)?);
+        }
+        println!("{} tokens while the RAM jumps: {} experts read from the file", jumping.len(), in_ram(&fwd).1 - read);
+        if !same(&jumping, &ones[..jumping.len()]) {
+            failed.push("the RAM jumps: other bits".into());
+        }
     }
     if failed.is_empty() {
         println!("nano-pass ok");

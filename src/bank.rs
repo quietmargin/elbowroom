@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub type Experts<'a> = [&'a [u8]; 3];
 
 /// Expert `e` of `n`: its part of each matrix.
-fn expert<'a>(all: Experts<'a>, e: usize, n: usize) -> [&'a [u8]; 3] {
+pub fn expert<'a>(all: Experts<'a>, e: usize, n: usize) -> [&'a [u8]; 3] {
     all.map(|m| &m[e * (m.len() / n)..(e + 1) * (m.len() / n)])
 }
 
@@ -577,13 +577,22 @@ impl ExpertBank {
         Ok(1e6 * start.elapsed().as_secs_f64() / (200.0 * n as f64))
     }
 
-    /// The slots of the experts layer `il` chose for `t` tokens, copying the missing ones into the bank.
-    pub fn plan(&mut self, gpu: &Gpu, il: usize, experts: &[u32], t: usize, all: Experts) -> Result<Vec<i32>, String> {
+    /// Finds a slot for each of the experts layer `il` chose for `t` tokens. Returns the missing ones and the device address
+    /// each must be copied to before a kernel uses it; the bank counts them as there already.
+    pub fn place(&mut self, il: usize, experts: &[u32], t: usize) -> Result<Vec<(u32, u64)>, String> {
+        let missing = self.place_slots(il, experts, t)?;
+        Ok(missing.into_iter().map(|(e, slot)| (e, self.addr(slot))).collect())
+    }
+
+    /// The slots of experts of layer `il` that all have one.
+    pub fn slots_of(&self, il: usize, experts: &[u32]) -> Result<Vec<i32>, String> {
+        let key0 = self.key0(il)?;
+        experts.iter().map(|&e| self.slot_of.get(&(key0 + e as usize)).map(|s| *s as i32).ok_or_else(|| format!("expert {e} has no slot"))).collect()
+    }
+
+    fn place_slots(&mut self, il: usize, experts: &[u32], t: usize) -> Result<Vec<(u32, usize)>, String> {
         if let Some(e) = experts.iter().find(|&&e| e as usize >= self.n_expert) {
             return Err(format!("the router chose expert {e}"));
-        }
-        if all.iter().map(|m| m.len()).sum::<usize>() != self.n_expert * self.slot_bytes {
-            return Err("the expert does not fit the bank's slots".into());
         }
         let key0 = self.key0(il)?;
         let (at, keys) = (key0 / self.n_expert, key0 + self.n_expert);
@@ -611,7 +620,7 @@ impl ExpertBank {
                 None => misses.push(e),
             }
         }
-        let mut fetch = Vec::new();
+        let mut placed = Vec::with_capacity(misses.len());
         for e in misses {
             let key = key0 + e as usize;
             let slot = if self.key_of.len() < self.n_slots {
@@ -628,6 +637,20 @@ impl ExpertBank {
             self.slot_of.insert(key, slot);
             self.touch(slot, key);
             self.uploads += 1;
+            placed.push((e, slot));
+        }
+        Ok(placed)
+    }
+
+    /// The slots of the experts layer `il` chose for `t` tokens, copying the missing ones into the bank.
+    pub fn plan(&mut self, gpu: &Gpu, il: usize, experts: &[u32], t: usize, all: Experts) -> Result<Vec<i32>, String> {
+        if all.iter().map(|m| m.len()).sum::<usize>() != self.n_expert * self.slot_bytes {
+            return Err("the expert does not fit the bank's slots".into());
+        }
+        let key0 = self.key0(il)?;
+        let mut fetch = Vec::new();
+        for (e, slot) in self.place_slots(il, experts, t)? {
+            let key = key0 + e as usize;
             let (e, addr) = (e as usize, self.addr(slot));
             let parts = expert(all, e, self.n_expert);
             match &mut self.host {
@@ -661,6 +684,6 @@ impl ExpertBank {
                 gpu.fetch(k, mem, part, self.slot_bytes, src_off, dst_off, FETCH_BLOCKS)?;
             }
         }
-        Ok(experts.iter().map(|&e| self.slot_of[&(key0 + e as usize)] as i32).collect())
+        self.slots_of(il, experts)
     }
 }

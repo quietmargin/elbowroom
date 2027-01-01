@@ -245,6 +245,18 @@ fn shard_paths(first: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 impl Gguf {
+    /// Copies `data`, a part of a mapped shard, to `to` from the disk, see `Mmap::read`.
+    pub fn read(&self, data: &[u8], to: &mut [u8]) -> Result<(), String> {
+        let at = data.as_ptr() as usize;
+        for map in &self.maps {
+            let base = map.bytes().as_ptr() as usize;
+            if data.len() == to.len() && at >= base && at + data.len() <= base + map.bytes().len() {
+                return map.read(at - base, to);
+            }
+        }
+        Err("the bytes to read are not in the model file".into())
+    }
+
     /// Lets the system drop `data`, a part of a mapped shard, from memory; it stays readable, from disk.
     pub fn release(&self, data: &[u8]) {
         let at = data.as_ptr() as usize;

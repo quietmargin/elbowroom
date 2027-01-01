@@ -5,6 +5,7 @@ use crate::bank::{ExpertBank, Experts};
 use crate::hip::{regroup, DevBuf, Gpu, Kernel, NxKernels, NxMatrix, PartIn, Shared, NS_WIDTH, NX_EXPERTS, NX_FF, NX_LATENT, NX_MATRIX, T_MAX};
 use crate::nano::model::Nano;
 use crate::quant::Matrix;
+use crate::ram::RamExperts;
 use crate::read_experts::{by_expert, ReadExperts, Round};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -235,7 +236,17 @@ impl<'a> GpuFfn<'a> {
 
     /// The layer for up to `T_MAX` tokens, and the experts chosen, token after token. Where the device places the experts
     /// itself they come from `settle`, which the caller owes; the list here is then empty.
-    pub fn run(&mut self, gpu: &Gpu, k: &FfnKernels, x: &PartIn, routed: &PartIn, t: usize, w: &FfnWork) -> Result<(DevBuf<f32>, Vec<u32>), String> {
+    /// `ram`: where the missing ones are copied from, by the layer's place there as in the bank; None for the model file.
+    pub fn run(
+        &mut self,
+        gpu: &Gpu,
+        k: &FfnKernels,
+        x: &PartIn,
+        routed: &PartIn,
+        t: usize,
+        w: &FfnWork,
+        ram: Option<&mut RamExperts>,
+    ) -> Result<(DevBuf<f32>, Vec<u32>), String> {
         if t == 0 || t > T_MAX.min(w.cap) || self.planned > 0 {
             return Err("experts: too many tokens for a step, or a plan that is not settled".into());
         }
@@ -254,7 +265,13 @@ impl<'a> GpuFfn<'a> {
             (Vec::new(), uniq)
         } else {
             let experts = in_range(&gpu.await_ids(&self.ids, sel)?)?;
-            let slots = bank.plan(gpu, self.place, &experts, t, self.experts)?;
+            let slots = match ram {
+                Some(ram) => {
+                    ram.fetch(gpu, self.place, &bank.place(self.place, &experts, t)?)?;
+                    bank.slots_of(self.place, &experts)?
+                }
+                None => bank.plan(gpu, self.place, &experts, t, self.experts)?,
+            };
             let uniq = Gpu::uniq_slots(&slots)?;
             self.uniq.write(&uniq);
             (experts, self.uniq.dev().slice(0, uniq.len()))

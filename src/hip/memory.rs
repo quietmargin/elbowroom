@@ -148,6 +148,11 @@ impl Pinned {
         Arg { value: self.dev as u64, kind: b'b', pointer: true, bytes: self.len }
     }
 
+    /// The address kernels read it at.
+    pub fn addr(&self) -> u64 {
+        self.dev as u64
+    }
+
     /// The memory on the host, for filling.
     pub fn bytes_mut(&mut self) -> &mut [u8] {
         if self.len == 0 {
