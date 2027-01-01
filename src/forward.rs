@@ -76,6 +76,18 @@ impl Saved {
     }
 }
 
+/// `Forward::read_keeping` as a read up to each place.
+pub fn read_in_pieces<F: Forward + ?Sized>(fwd: &mut F, tokens: &[u32], at: &[usize]) -> Result<Vec<Kept>, String> {
+    let (mut kept, mut done) = (Vec::with_capacity(at.len()), 0);
+    for &a in at {
+        fwd.read(&tokens[done..a])?;
+        kept.push(fwd.keep()?);
+        done = a;
+    }
+    fwd.read(&tokens[done..])?;
+    Ok(kept)
+}
+
 /// One sequence, token by token: each step goes on from the one before. Only `step` is asked of every pass; what a
 /// pass cannot do beyond that fails, or goes one token at a time.
 pub trait Forward {
@@ -101,6 +113,12 @@ pub trait Forward {
     /// taken back.
     fn read(&mut self, tokens: &[u32]) -> Result<(), String> {
         tokens.iter().try_for_each(|&t| self.step(t, false).map(|_| ()))
+    }
+
+    /// `read`, with a copy as `keep` makes it after the first `at[i]` tokens, for each i: rising, more than none of the tokens
+    /// and fewer than all.
+    fn read_keeping(&mut self, tokens: &[u32], at: &[usize]) -> Result<Vec<Kept>, String> {
+        read_in_pieces(self, tokens, at)
     }
 
     /// How many of the newest tokens `rollback` can take back now.

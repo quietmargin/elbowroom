@@ -86,6 +86,12 @@ impl Shelf {
         Plan { save: self.most > 0 && card.asked >= here + LEAST, load: best.filter(|(n, _)| *n >= here + LEAST).map(|(_, i)| i) }
     }
 
+    /// The tokens of `prompt` that need not be read, whichever conversation it goes on from; `card` as for `plan`.
+    pub fn reuse(&self, (ctx, kept): (&[u32], &[Rc<Kept>]), undo: usize, prompt: &[u32]) -> usize {
+        let waiting = self.waiting.iter().map(|w| reach(&w.text.ctx, &w.text.kept, 0, prompt));
+        waiting.fold(reach(ctx, kept, undo, prompt), usize::max)
+    }
+
     /// Puts a conversation last. The caller asks for `trim` once it has taken out what it needs.
     pub fn put(&mut self, mut text: Text, saved: Saved) {
         text.kept.drain(..text.kept.len().saturating_sub(COPIES));

@@ -392,6 +392,32 @@ The gate's text in 12 pieces of 4,096 tokens, each begun with `<s>`, 24,564 posi
 - llama.cpp itself was not run on it.
 - The two reference files took 90 minutes each, two pieces at a time, 12 GiB each.
 
+### Waiting after tool calls
+
+A session with a coding agent, 31 requests of up to 112,000 tokens, had long waits after tool calls. Worked out from the client's times and the sizes of its prompts, with a model that explains 98% of the differences between requests:
+
+| part of the reading | share |
+|---|--:|
+| the tokens themselves | 46% |
+| attention, whose indexer scores every earlier token | 36% |
+| ending the read for a copy at the start of each of the last 8 messages, about 0.5 s each time | 18% |
+
+On every second request the client left the reasoning out of two older replies, and the turns after them were read again: about 300,000 tokens in all.
+
+**Copies made inside a read, and reasoning put back.** A session made for this, 9 requests of up to 27,000 tokens with five tool results each, from a client that leaves reasoning out in the same way:
+
+| | tokens read | time reading |
+|---|--:|--:|
+| before | 48,973 | 38.9 s |
+| copies inside the read | 48,973 | 28.4 s |
+| reasoning put back as well | 26,516 | 17.1 s |
+
+- The first 7 requests again, twice each: 37.5 and 37.5 s before, 27.3 and 28.2 s with copies inside the read.
+- **Same bits:** the copies are those of a read that ends at each place (`nano-draft`), and the state and replies in the server are the same with both builds.
+- With the reasoning put back, the replies are those a client gets that never left it out.
+- **Pauses of 3 to 10 s came in some runs of either build,** outside reading and writing, when free RAM and swap were both used up. They are not part of the times above.
+- Qwen4 still ends its reads for the copies.
+
 ### Several conversations, saved to RAM
 
 The card holds one conversation. An agent and its subagents take turns, and each used to be read again from where it parts from the one before. Now the server saves a conversation that a prompt leaves by 1,024 tokens or more, and loads it when it comes back (`src/saved.rs`; `--saved=<MiB>`, 4096 unless given).

@@ -3,7 +3,7 @@
 
 use crate::bank::Banks;
 use crate::draft_list::DraftList;
-use crate::forward::{Forward, Kept, OnCard, Saved, Step};
+use crate::forward::{read_in_pieces, Forward, Kept, OnCard, Saved, Step};
 use crate::gguf::Gguf;
 use crate::hip::{DevBuf, Gpu, NaKernels, PartIn, NA_HEAD, NA_IDX, NS_STREAMS, NS_WIDTH, NX_EXPERTS, T_MAX, WIDE_MAX};
 use crate::memory::Memory;
@@ -63,6 +63,36 @@ const LONG_MAX: usize = 16384;
 struct Carried {
     state: Vec<Vec<f32>>,
     draft: Option<DraftKept>,
+}
+
+impl Carried {
+    fn kept(self, n: usize) -> Kept {
+        Kept::new(n, self.state.iter().map(|s| std::mem::size_of_val(s.as_slice())).sum(), self)
+    }
+}
+
+/// The runs of tokens, (first, count), in which the mixers take a read of `t`: at most `WIDE_MAX` each, and one ends at each
+/// place of `at`.
+fn runs(t: usize, at: &[usize]) -> Vec<(usize, usize)> {
+    let (mut out, mut first) = (Vec::new(), 0);
+    while first < t {
+        let end = at.iter().copied().find(|a| *a > first).unwrap_or(t).min(first + WIDE_MAX);
+        out.push((first, end - first));
+        first = end;
+    }
+    out
+}
+
+/// The runs, as ranges of their numbers, that the experts take together: at most `step` tokens, which no run is longer than.
+fn groups(runs: &[(usize, usize)], step: usize) -> Vec<std::ops::Range<usize>> {
+    let (mut out, mut first) = (Vec::new(), 0);
+    for i in 1..=runs.len() {
+        if runs.get(i).is_none_or(|(c, tc)| c + tc - runs[first].0 > step) {
+            out.push(first..i);
+            first = i;
+        }
+    }
+    out
 }
 
 /// What `save` copies.
@@ -325,10 +355,10 @@ impl<'a> NanoForward<'a> {
     }
 
     /// All of `tokens` through one layer, the mixer `WIDE_MAX` at a time, before the next layer starts: so a layer's experts
-    /// are copied once. The bits are those of steps.
-    fn read_layers(&mut self, tokens: &[u32]) -> Result<(), String> {
+    /// are copied once. The bits are those of steps. Returns what is carried on after the first `at[i]` tokens, for each i.
+    fn read_layers(&mut self, tokens: &[u32], at: &[usize]) -> Result<Vec<Carried>, String> {
         let (t, wide) = (tokens.len(), NS_STREAMS * NS_WIDTH);
-        let chunks: Vec<(usize, usize)> = (0..t).step_by(WIDE_MAX).map(|c| (c, WIDE_MAX.min(t - c))).collect();
+        let chunks = runs(t, at);
         // for the time of the read: the streams of all tokens, what the last part made of them, and the experts' inputs
         let (mut all, mut step) = (None, WIDE_MAX);
         if chunks.len() > 1 {
@@ -355,8 +385,13 @@ impl<'a> NanoForward<'a> {
         let (x_exp, routed) = all.as_ref().map_or((&w.x, &w.routed), |a| (&a.2, &a.3));
         let mut part = 0;
         let mut made: Vec<Option<DevBuf<f32>>> = chunks.iter().map(|_| None).collect();
+        let groups = groups(&chunks, step);
+        let mut carried: Vec<Carried> = at.iter().map(|_| Carried { state: Vec::new(), draft: None }).collect();
+        // the place of `at` at which a chunk ends
+        let place = |c: usize, tc: usize| at.iter().position(|a| *a == c + tc);
         for layer in layers.iter_mut() {
-            for (group, made) in chunks.chunks(step / WIDE_MAX).zip(made.chunks_mut(step / WIDE_MAX)) {
+            for range in &groups {
+                let (group, made) = (&chunks[range.clone()], &mut made[range.clone()]);
                 let (first, tg) = (group[0].0, group.iter().map(|g| g.1).sum::<usize>());
                 for (&(c, tc), made) in group.iter().zip(made.iter_mut()) {
                     mem.give_back(gpu, false)?;
@@ -366,7 +401,16 @@ impl<'a> NanoForward<'a> {
                     let (res, routed) = (res_of(c, tc), routed.slice(c - first, tc));
                     streams.pass(gpu, part, &res, made.as_ref(), &w.x, &routed)?;
                     let out = match &mut layer.mixer {
-                        Mixer::Gdp(l) => l.run_wide(gpu, &w.k_gdp, &w.x, tc, &w.gdp)?,
+                        Mixer::Gdp(l) => {
+                            let out = l.run_wide(gpu, &w.k_gdp, &w.x, tc, &w.gdp)?;
+                            if let Some(i) = place(c, tc) {
+                                gpu.sync()?;
+                                for b in l.carried() {
+                                    carried[i].state.push(gpu.download(b)?);
+                                }
+                            }
+                            out
+                        }
                         Mixer::Attention(l) => l.run(gpu, &w.k_attn, &w.x, tc, &w.attn)?,
                     };
                     match &layer.ffn {
@@ -391,10 +435,15 @@ impl<'a> NanoForward<'a> {
             for (&(c, tc), made) in chunks.iter().zip(&made) {
                 streams.pass(gpu, part, &res_of(c, tc), made.as_ref(), &w.x, &w.routed)?;
                 block.see(gpu, streams, table, &tokens[c..c + tc], start && c == 0, w)?;
+                if let Some(i) = place(c, tc) {
+                    gpu.sync()?;
+                    carried[i].draft = Some(block.keep(gpu)?);
+                }
             }
         }
         // the launches so far read `all`; without the block nothing of the last part is carried on
-        gpu.sync()
+        gpu.sync()?;
+        Ok(carried)
     }
 
     /// The experts' buffers as steps and short reads use them.
@@ -469,15 +518,26 @@ impl Forward for NanoForward<'_> {
         self.long_cap
     }
 
-    /// In steps if it is short, or if the experts are not in page-locked RAM.
     fn read(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.read_keeping(tokens, &[]).map(|_| ())
+    }
+
+    /// In steps if it is short, or if the experts are not in page-locked RAM. The copies are made while the read passes their
+    /// places: to end it there would fetch the experts again for each.
+    fn read_keeping(&mut self, tokens: &[u32], at: &[usize]) -> Result<Vec<Kept>, String> {
         if tokens.len() > self.long_cap {
             return Err(format!("a read takes at most {} tokens", self.long_cap));
+        }
+        if !at.is_empty() && (tokens.len() <= T_MAX || self.ram.is_none()) {
+            return read_in_pieces(self, tokens, at);
         }
         if tokens.len() <= T_MAX || self.ram.is_none() {
             tokens.chunks(T_MAX).try_for_each(|c| self.step_batch(c, false).map(|_| ()))?;
             self.undo = 0;
-            return Ok(());
+            return Ok(Vec::new());
+        }
+        if !at.is_sorted_by(|a, b| a < b) || at.first().is_some_and(|a| *a == 0) || at.last().is_some_and(|a| *a >= tokens.len()) {
+            return Err("the copies of a read are not at rising places inside it".into());
         }
         self.undo = 0;
         self.fit(self.n + tokens.len())?;
@@ -486,16 +546,15 @@ impl Forward for NanoForward<'_> {
             self.mem.make_room(&self.gpu, SCRATCH * EXPERT_BYTES + WIDE_MAX * FfnWork::token_bytes(self.top))?;
             self.small_experts()?;
         }
-        let read = self.read_layers(tokens);
-        if tokens.len() > WIDE_MAX && self.mem.is_elastic() {
+        let read = self.read_layers(tokens, at);
+        if (tokens.len() > WIDE_MAX || !at.is_empty()) && self.mem.is_elastic() {
             // the bank takes the room back at the next step
-            let small = self.small_experts();
-            read.and(small)?;
-        } else {
-            read?;
+            self.small_experts()?;
         }
+        let before = self.n;
+        let carried = read?;
         self.n += tokens.len();
-        Ok(())
+        Ok(carried.into_iter().zip(at).map(|(c, a)| c.kept(before + a)).collect())
     }
 
     fn undo(&self) -> usize {
@@ -559,7 +618,7 @@ impl Forward for NanoForward<'_> {
         self.gpu.sync()?;
         let draft = self.draft.as_ref().map(|d| d.keep(&self.gpu)).transpose()?;
         let state = self.carried().map(|b| self.gpu.download(b)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Kept::new(self.n, state.iter().map(|s| std::mem::size_of_val(s.as_slice())).sum(), Carried { state, draft }))
+        Ok(Carried { state, draft }.kept(self.n))
     }
 
     fn restore(&mut self, kept: &Kept) -> Result<(), String> {
@@ -670,5 +729,25 @@ impl OnCard for NanoForward<'_> {
             out.push(("draft block before".into(), self.gpu.download(&d.heads(1))?));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_is_cut_where_a_copy_is_due() {
+        assert_eq!(runs(600, &[]), [(0, 256), (256, 256), (512, 88)]);
+        assert_eq!(runs(600, &[10, 266, 590]), [(0, 10), (10, 256), (266, 256), (522, 68), (590, 10)]);
+        assert_eq!(runs(5, &[2]), [(0, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn the_experts_take_as_many_runs_as_fit() {
+        assert_eq!(groups(&runs(1100, &[]), 512), [0..2, 2..4, 4..5]);
+        // 10 + 256 + 246, then the rest
+        assert_eq!(groups(&runs(600, &[10, 512]), 512), [0..3, 3..4]);
+        assert_eq!(groups(&runs(600, &[10]), 256), [0..1, 1..2, 2..3, 3..4]);
     }
 }

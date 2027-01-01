@@ -34,6 +34,10 @@ A slot has the size of an expert. In the Q5 file the last 8 layers have larger e
 
 A prompt is read up to 16,384 tokens at a time, layer by layer: all of them go through one layer before the next, so an expert is copied about once per read and its weights serve many tokens. Kernels for this path use the card's matrix instructions.
 
+**Going back.** Recurrent layers cannot take tokens out of their middle, so the server keeps copies of what they carry, at the starts of the last messages among other places, and a prompt that differs from what is held goes on from the nearest one. Mistral 5 Nano makes these copies while a read passes their places; Qwen4 ends the read at each.
+
+**Reasoning that a client leaves out.** Some clients send older replies back without their reasoning, and everything after the first of them would be read again. The server remembers the reasoning of its own replies and puts it back where that saves reading 1,024 tokens or more and leaves room for the reply (`src/reasoning.rs`). The model then reads more than the client sent, which can change a reply, and the prompt counts as longer. `--no-keep-reasoning` turns it off.
+
 **One rule holds throughout: reading in one piece and going token by token give the same bits.** Every sum has one fixed order, whatever the number of tokens. That makes most faults visible as a plain difference, and `check-wide` tests it.
 
 ## Accuracy
@@ -67,6 +71,7 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/memory.rs` | card memory shared out between the attention caches and the bank |
 | `src/draft_list.rs` | which tokens a draft may pick from |
 | `src/saved.rs` | the conversations that wait in RAM while another one is on the card |
+| `src/reasoning.rs` | the reasoning of older replies, put back when a client leaves it out |
 | `src/bank.rs` | the expert bank, one per size of expert |
 | `src/read_experts.rs` | where a read of many tokens finds its experts: in the bank, or copied to a scratch area in rounds |
 | `src/ram.rs` | experts in page-locked RAM, in blocks that are given back while other programs need them; only Mistral 5 Nano uses it |

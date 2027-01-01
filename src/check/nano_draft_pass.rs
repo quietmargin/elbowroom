@@ -199,6 +199,30 @@ pub fn check_nano_draft(model: &str, draft: &str, ids: &str, room: Room, n: usiz
         text[read..].chunks(T_MAX).try_for_each(|c| fwd.step_batch(c, false).map(|_| ()))?;
         compare("  again from a kept copy", &mut fwd)?;
     }
+    if ram.is_some() && text.len() >= 16 {
+        // copies made inside one read: close together, far apart, and one token before the end
+        let n = text.len();
+        let places = [3, 5, n / 3, n / 3 + 1, n / 2, n - 1];
+        for first in [0, 2] {
+            let places: Vec<usize> = places.iter().map(|p| p - first).filter(|p| *p > 0 && *p < n - first).collect();
+            fwd.reset()?;
+            text[..first].chunks(T_MAX).try_for_each(|c| fwd.step_batch(c, false).map(|_| ()))?;
+            let (mut kept, mut done) = (Vec::new(), 0);
+            let body = &text[first..];
+            while done < body.len() {
+                let t = fwd.long().min(body.len() - done);
+                let at: Vec<usize> = places.iter().filter(|p| (done + 1..done + t).contains(p)).map(|p| p - done).collect();
+                kept.extend(fwd.read_keeping(&body[done..done + t], &at)?);
+                done += t;
+            }
+            compare(&format!("{first} tokens in steps, a read with {} copies", kept.len()), &mut fwd)?;
+            for k in kept.iter().rev() {
+                fwd.restore(k)?;
+                text[k.n()..].chunks(fwd.long()).try_for_each(|c| fwd.read(c))?;
+                compare(&format!("  from its copy at {}", k.n()), &mut fwd)?;
+            }
+        }
+    }
 
     // the time of a guess, where the text goes on greedily
     for first in [65536, 0] {

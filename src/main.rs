@@ -20,6 +20,7 @@ mod quant;
 mod qwen4;
 mod ram;
 mod read_experts;
+mod reasoning;
 mod refdump;
 mod replay;
 mod sample;
@@ -132,7 +133,7 @@ const USAGE: &str = "usage:
   elbowroom serve <model.gguf> [--port=N] [--name=S] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--draft-vocab=N] [--mmproj=<file>]
                          [--draft-model=<file>]
                          [--reasoning-budget-message=S] [--reasoning-effort=S]
-                         [--copies=N] [--saved=MiB] [--read=N] [--give-back[=MiB]] [--no-warm-up] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
+                         [--copies=N] [--saved=MiB] [--read=N] [--give-back[=MiB]] [--no-warm-up] [--no-keep-reasoning] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
                                           the chat server on 127.0.0.1: /v1/chat/completions, /v1/models, /health.
                                           Port 9931 unless given, and the model's own name. It samples with the model
                                           file's values unless given; --temp=0 for the largest logit. --copies: the
@@ -142,11 +143,14 @@ const USAGE: &str = "usage:
                                           card, 4096 MiB unless given, 0 for none; Mistral 5 Nano only so far.
                                           --read: the most tokens of a prompt read at a time, 4096 to 16384, 16384
                                           unless given. More is faster (4096 takes about a sixth longer); a copy is
-                                          kept and a closed connection is seen only between two reads.
+                                          kept (but for Mistral 5 Nano) and a closed connection seen only between two reads.
                                           --give-back: with --vram, experts leave the card while other programs need
                                           its memory, so that 512 MiB (or as many as given) stay free; 0: they do not
                                           --no-warm-up: do not write a short reply for nobody before the first
                                           request; the first reply is then about half a second slower
+                                          --no-keep-reasoning: a client that leaves the reasoning out of older
+                                          replies gets its way; else the server puts it back where that saves
+                                          reading 1,024 tokens or more again
                                           --draft-model: the draft block's file, for a model that has it apart
   elbowroom converse <model.gguf> <conversation file>... [--n=N] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--give-back[=MiB]] [--draft-vocab=N]
                                          [--sample] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
@@ -388,6 +392,7 @@ fn main() -> ExitCode {
                 effort: args.iter().find_map(|a| a.strip_prefix("--reasoning-effort=")).unwrap_or("high").to_string(),
                 budget_message: args.iter().find_map(|a| a.strip_prefix("--reasoning-budget-message=")).unwrap_or("").to_string(),
                 warm_up: !flag("--no-warm-up"),
+                keep_reasoning: !flag("--no-keep-reasoning"),
             },
         ),
         ["converse", model, files @ ..] if !files.is_empty() => generate::converse(

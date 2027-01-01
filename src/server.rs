@@ -9,8 +9,9 @@ use crate::image::{self, Prep, Rgb};
 use crate::json::{obj, Json};
 use crate::models::{CardOpts, Room, Weights};
 use crate::output::Part;
+use crate::reasoning::Replies;
 use crate::sample::{SampleOpts, Sampler};
-use crate::saved::{usable, Shelf, Text};
+use crate::saved::{usable, Shelf, Text, LEAST};
 use crate::template::Chat;
 use crate::tokenizer::Tokenizer;
 use std::cell::RefCell;
@@ -51,6 +52,8 @@ pub struct ServeOpts {
     pub effort: String,
     /// a short reply that nobody sees before the first request, see `warm_up`
     pub warm_up: bool,
+    /// reasoning that a client leaves out of older replies is put back where that saves reading, see `Replies`
+    pub keep_reasoning: bool,
 }
 
 /// Tokens of a prompt between two kept copies while it is read.
@@ -79,10 +82,14 @@ impl Copies {
     /// A copy of the trunk as it is. When there are too many, the one that leaves the smallest gap goes, of the
     /// older ones if there are more than the `COPY_NEWEST` newest, and never one of the last two.
     fn add(&mut self, fwd: &dyn Forward) -> Result<(), String> {
-        if self.most == 0 {
-            return Ok(());
+        if self.most > 0 {
+            self.put(fwd.keep()?);
         }
-        let kept = fwd.keep()?;
+        Ok(())
+    }
+
+    /// `add` for a copy that was made before, past the newest one.
+    fn put(&mut self, kept: Kept) {
         self.kept.retain(|k| k.n() < kept.n());
         self.kept.push(Rc::new(kept));
         while self.kept.len() > self.most.max(2) {
@@ -91,9 +98,11 @@ impl Copies {
             let i = (0..if older > 0 { older } else { self.kept.len() - 2 }).min_by_key(|&i| gap(i)).expect("there are more than two copies");
             self.kept.remove(i);
         }
-        Ok(())
     }
 }
+
+/// Reasoning is put back only if this part of the context, or what the request allows, stays free for the reply.
+const REPLY_ROOM: usize = 8;
 
 const MAX_HEAD: usize = 64 << 10;
 const MAX_BODY: usize = 512 << 20;
@@ -224,9 +233,11 @@ fn feed_pictures(
             n
         } else {
             let n = body[at..].iter().take(per_step).take_while(|t| **t & ROW == 0).count();
-            // a read ends where a copy is due
-            let n = marks.iter().find(|m| (keep + at + 1..keep + at + n).contains(m)).map_or(n, |m| m - keep - at);
-            fwd.read(&body[at..at + n])?;
+            let inside = marks.iter().filter(|m| copies.most > 0 && (keep + at + 1..keep + at + n).contains(m)).map(|m| m - keep - at);
+            for k in fwd.read_keeping(&body[at..at + n], &inside.collect::<Vec<_>>())? {
+                copied = k.n();
+                copies.put(k);
+            }
             n
         };
         ctx.extend(&body[at..at + n]);
@@ -446,6 +457,8 @@ struct Engine<'a> {
     /// how many of `ctx` the last request had, the reply not counted
     asked: usize,
     shelf: Shelf,
+    /// None: older replies are read as the client sends them
+    replies: Option<Replies>,
     form: Box<dyn ChatForm>,
     sampler: Sampler,
     tok: &'a Tokenizer,
@@ -530,7 +543,7 @@ impl Engine<'_> {
     fn chat(&mut self, stream: &mut TcpStream, body: &[u8]) -> Result<(), Fail> {
         let text = std::str::from_utf8(body).map_err(|_| bad("the body is not UTF-8"))?;
         let body = Json::parse(text).map_err(bad)?;
-        let chat = Chat::from_request(&body, self.form.efforts(), self.effort).map_err(bad)?;
+        let mut chat = Chat::from_request(&body, self.form.efforts(), self.effort).map_err(bad)?;
         let streaming = match body.get("stream") {
             None | Some(Json::Null) => false,
             Some(Json::Bool(b)) => *b,
@@ -564,7 +577,6 @@ impl Engine<'_> {
             Some(Json::Int(n)) => *n as usize,
             Some(_) => return Err(bad("expected 'max_tokens' to be a whole number")),
         };
-        let (text, places) = self.form.render(&chat);
         // every image of the request: one the trunk holds, or a new one with the next free number
         let mut pictures: Vec<Picture> = Vec::new();
         let mut decoded: Vec<(u32, Rgb)> = Vec::new();
@@ -590,15 +602,34 @@ impl Engine<'_> {
             decoded.push((number, img));
             pictures.push(Picture { number, file: file.clone(), nx, ny, rows: RefCell::new(None) });
         }
-        let mut prompt = Vec::new();
-        let mut done = 0;
-        for &(at, file) in &places {
-            let p = &pictures[of_file[file]];
-            prompt.extend(self.tok.tokenize(&text.as_bytes()[done..at], done == 0, true));
-            prompt.extend((0..p.nx * p.ny).map(|r| row_id(p.number, r)));
-            done = at;
+        let prompt_of = |chat: &Chat| {
+            let (text, places) = self.form.render(chat);
+            let (mut prompt, mut done) = (Vec::new(), 0);
+            for &(at, file) in &places {
+                let p = &pictures[of_file[file]];
+                prompt.extend(self.tok.tokenize(&text.as_bytes()[done..at], done == 0, true));
+                prompt.extend((0..p.nx * p.ny).map(|r| row_id(p.number, r)));
+                done = at;
+            }
+            prompt.extend(self.tok.tokenize(&text.as_bytes()[done..], done == 0, true));
+            prompt
+        };
+        let mut prompt = prompt_of(&chat);
+        // how many replies got their reasoning back, and the tokens that need not be read for it
+        let mut put_back = None;
+        let changed = self.replies.as_ref().map_or(Vec::new(), |r| r.fill(&mut chat));
+        if !changed.is_empty() {
+            let full = prompt_of(&chat);
+            let to_read = |p: &[u32]| p.len() - self.shelf.reuse((&self.ctx, &self.copies.kept), self.fwd.undo(), p);
+            let saves = to_read(&prompt).saturating_sub(to_read(&full));
+            // not at the cost of the room for the reply
+            if saves >= LEAST && full.len() + self.draft + 1 + limit.min(self.n_ctx / REPLY_ROOM) <= self.n_ctx {
+                put_back = Some((changed.len(), saves));
+                prompt = full;
+            } else {
+                changed.iter().for_each(|&at| chat.messages[at].reasoning.clear());
+            }
         }
-        prompt.extend(self.tok.tokenize(&text.as_bytes()[done..], done == 0, true));
         if prompt.len() + self.draft + 1 > self.n_ctx {
             return Err(Fail::Request(400, "exceed_context_size_error", format!("the request has {} tokens, the context holds {}", prompt.len(), self.n_ctx)));
         }
@@ -614,6 +645,12 @@ impl Engine<'_> {
         }
 
         self.requests += 1;
+        if let Some(r) = &mut self.replies {
+            r.note(&chat);
+        }
+        if let Some((n, saves)) = put_back {
+            println!("request {}: the client left out the reasoning of {n} older replies; it was put back, which saves reading {saves} tokens", self.requests);
+        }
         // the request's values over the server's; without a seed each request draws its own way
         let d = &self.sampler;
         let seed = match body.get("seed") {
@@ -861,6 +898,9 @@ impl Engine<'_> {
         if r.stopped && !stopped_at {
             return Err(Fail::Gone);
         }
+        if let Some(known) = &mut self.replies {
+            known.remember(calls.first().and_then(|c| c.id.as_deref()), &content, &reasoning);
+        }
         let finish = Json::str(if !r.ended && !stopped_at {
             "length"
         } else if calls.is_empty() {
@@ -1087,6 +1127,7 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
         copies: Copies { kept: Vec::new(), most: o.copies },
         asked: 0,
         shelf: Shelf::new(o.saved << 20),
+        replies: o.keep_reasoning.then(Replies::default),
         form,
         sampler,
         tok: &tok,
