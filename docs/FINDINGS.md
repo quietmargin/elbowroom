@@ -371,6 +371,10 @@ The same 24 requests to the server, up to 500 tokens each, with up to three draf
 - The block has no kernel of its own: its single stream goes through the kernel for three, with weights that leave two out. Its experts are one more layer of the bank.
 - Against the block in 64-bit arithmetic with the same rounding its output is off by 0.6 to 0.7%, by 0.9% at worst; rounding itself makes 1.3 to 2.6%. The guesses are the same, but for the third at 3 places of 58.
 - A wrong guess never shows in a reply, so a damaged draft block would only make it slower. The checks therefore compare the block's own bits, and how many guesses were made and held. Both stay the same while card memory and RAM come and go between the steps (`nano-draft` with `ELBOW_BUDGET_JUMPS`), and in the server over a prompt of 9,700 tokens, turns after it, an edited message and tool calls: with random sizes of the bank (865 changes), and with another program taking 6 GiB of RAM.
+- **When to stop.** Eight requests of up to 300 tokens, sampled, two rounds, all tokens over all seconds: without drafts 59.2 both times; going on while the product of the block's probabilities is at least 0.5: 74.5 and 73.7; 0.6: 76.1 and 75.1; 0.7: 74.8 both times; 0.8: 72.2 and 74.0. It is 0.6.
+- **Its experts share the bank.** With all of them on the card, 1.7 GiB that the trunk's then lack, the same requests came to 72.6 and 74.4. Left out again.
+- **1 GiB less for the desktop gained nothing measurable here** (75.2 and 74.2): the desktop itself used about 1.4 GiB, so the engine could take 185 MiB more and no further.
+- Kept from swapping, the engine was 2% faster with drafts, in both of two rounds.
 - A reply that fills the context ends three tokens earlier with drafts: the server keeps their places free.
 
 ### How near to the exact result

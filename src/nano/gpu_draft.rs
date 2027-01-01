@@ -5,9 +5,9 @@
 use super::forward::Shared;
 use crate::bank::ExpertBank;
 use crate::draft_list::DraftList;
-use crate::hip::{regroup, DevBuf, Gpu, Kernel, NS_STREAMS, NS_WEIGHTS, NS_WIDTH, NX_EXPERTS, WIDE_MAX};
+use crate::hip::{regroup, DevBuf, Gpu, Kernel, NS_STREAMS, NS_WEIGHTS, NS_WIDTH, WIDE_MAX};
 use crate::nano::gpu_attention::{AttnWeights, GpuAttention};
-use crate::nano::gpu_ffn::{FfnWeights, GpuFfn, EXPERT_BYTES};
+use crate::nano::gpu_ffn::{FfnWeights, GpuFfn};
 use crate::nano::gpu_streams::{GpuStreams, Table};
 use crate::nano::model::Nano;
 use crate::ram::RamExperts;
@@ -20,21 +20,12 @@ const SURE: f32 = 0.6;
 /// A logit so far below the best one adds nothing to the sum of the shares that matters here.
 const FAR: f32 = 20.0;
 
-/// Where the block's experts are.
-pub enum Home {
-    /// in the trunk's bank, as one more layer with experts at this place
-    Bank(usize, Rc<RefCell<ExpertBank>>),
-    /// all of them on the card, in a bank of the block's own
-    Own,
-}
-
 pub struct GpuDraft<'a> {
     /// gains for the token's row, then for the output before it
     gains: DevBuf<f32>,
     join: DevBuf<u8>,
     pub attn: GpuAttention,
     ffn: GpuFfn<'a>,
-    own: bool,
     /// of the inputs of attention, the routed experts, the shared expert and the output matrix
     norms: [DevBuf<f32>; 4],
     /// of every pass: only the first stream counts
@@ -72,8 +63,9 @@ pub struct Guess {
 }
 
 impl<'a> GpuDraft<'a> {
-    /// `m`: the block's own file. `cap`: tokens its attention caches have room for at first.
-    pub fn new(gpu: &Gpu, m: &Nano<'a>, cap: usize, home: Home) -> Result<GpuDraft<'a>, String> {
+    /// `m`: the block's own file. `cap`: tokens its attention caches have room for at first. `place`: its number among the
+    /// layers with experts, of which the trunk's come first; `bank` holds them all.
+    pub fn new(gpu: &Gpu, m: &Nano<'a>, cap: usize, place: usize, bank: Rc<RefCell<ExpertBank>>) -> Result<GpuDraft<'a>, String> {
         let (s, il, n) = (&m.s, m.s.n_layer - 1, NS_WIDTH);
         if !m.is_draft || s.recurrent[il] || s.ff_exp[il] == 0 || s.n_embd != n {
             return Err("not a file with a draft block this pass knows".into());
@@ -81,17 +73,11 @@ impl<'a> GpuDraft<'a> {
         let norm = |t: &str| m.f32s(&format!("blk.{il}.{t}.weight"), n);
         let mut one = [0f32; NS_WEIGHTS];
         one.iter_mut().step_by(NS_STREAMS).for_each(|w| *w = 1.0);
-        let own = matches!(home, Home::Own);
-        let (place, bank) = match home {
-            Home::Bank(place, bank) => (place, bank),
-            Home::Own => (0, Rc::new(RefCell::new(ExpertBank::new(gpu, EXPERT_BYTES, NX_EXPERTS, NX_EXPERTS, vec![0], false, None)?))),
-        };
         Ok(GpuDraft {
             gains: gpu.upload(&[norm("nextn.enorm")?, norm("nextn.hnorm")?].concat())?,
             join: gpu.upload(&regroup(&[&m.q8(&format!("blk.{il}.nextn.eh_proj.weight"), 2 * n, n)?]))?,
             attn: GpuAttention::new(gpu, &AttnWeights::of(m, il)?, cap)?,
             ffn: GpuFfn::new(gpu, &FfnWeights::of(m, il)?, place, bank)?,
-            own,
             norms: [
                 gpu.upload(&norm("attn_norm")?)?,
                 gpu.upload(&norm("ffn_pre_exp_norm")?)?,
@@ -172,8 +158,7 @@ impl<'a> GpuDraft<'a> {
             self.enter(gpu, streams, table, &[token], &before, w)?;
             let made = self.attn.run(gpu, &w.k_attn, &w.x, 1, &w.attn)?;
             gpu.ns_pass(&self.k_pass, &res, Some(&made), &self.one, self.eps, (&self.norms[2], &w.x), None)?;
-            let ram = if self.own { None } else { ram.as_deref_mut() };
-            let (made, experts) = self.ffn.run(gpu, &w.k_ffn, &w.x, &w.routed, 1, &w.experts, ram)?;
+            let (made, experts) = self.ffn.run(gpu, &w.k_ffn, &w.x, &w.routed, 1, &w.experts, ram.as_deref_mut())?;
             gpu.ns_pass(&self.k_pass, &res, Some(&made), &self.one, self.eps, (&self.norms[3], &w.x), None)?;
             let (t, share) = self.pick(gpu, streams, w)?;
             out.push(Guess { token: t, share, experts });

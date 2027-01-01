@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 die() { echo "run.sh: $*" >&2; exit 1; }
 [ -f elbowroom.conf ] || die "no elbowroom.conf here. Run ./install.sh first, or copy elbowroom.conf.example and fill in MODEL."
-LEAVE_MIB=2048 GIVE_BACK=512 VRAM_MIB='' CTX=131072 DRAFT=3 COPIES=16 PORT=9931 MODEL='' MMPROJ=''
+LEAVE_MIB=2048 GIVE_BACK=512 VRAM_MIB='' CTX=131072 DRAFT=3 COPIES=16 PORT=9931 MODEL='' MMPROJ='' DRAFT_MODEL=''
 . ./elbowroom.conf
 bin=target/release/elbowroom
 [ -x "$bin" ] || die "the engine is not built. Run ./install.sh, or cargo build --release."
@@ -13,11 +13,19 @@ bin=target/release/elbowroom
 [ -f "$MODEL" ] || die "no such model file: $MODEL"
 for v in ${VRAM_MIB:+VRAM_MIB} LEAVE_MIB GIVE_BACK CTX DRAFT COPIES PORT; do [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number, not '${!v}'."; done
 
-# Mistral 5 Nano runs without drafts and images so far; the start of the file names its architecture
+# Mistral 5 Nano runs without images so far, and its draft block is a file of its own, looked for next to the model's. The
+# start of the file names the architecture
 note=''
 if LC_ALL=C grep -qa nemochonk <(head -c 4096 "$MODEL"); then
-  [ "$DRAFT" = 0 ] && [ -z "$MMPROJ" ] || note="Mistral 5 Nano: started without drafts and images, which the engine does not have for it yet"
-  DRAFT=0 MMPROJ=''
+  [ -z "$MMPROJ" ] || note="Mistral 5 Nano: started without images, which the engine does not have for it yet"
+  MMPROJ=''
+  if (( DRAFT > 0 )) && [ -z "$DRAFT_MODEL" ]; then
+    for f in "$(dirname "$MODEL")"/mtp-*.gguf; do [ ! -f "$f" ] || DRAFT_MODEL=$f; done
+    [ -n "$DRAFT_MODEL" ] || { DRAFT=0; note="${note:+$note. }Mistral 5 Nano: no draft block (mtp-*.gguf) next to the model, so replies are slower"; }
+  fi
+  (( DRAFT > 0 )) || DRAFT_MODEL=''
+else
+  DRAFT_MODEL=''
 fi
 
 # the card with the most memory, as an integrated GPU has little of its own
@@ -36,6 +44,8 @@ show=0; if [ "${1:-}" = --show ]; then show=1; shift; fi
 args=(serve "$MODEL" "$@" --port="$PORT" --ctx="$CTX" --vram="$vram" --pin --draft="$DRAFT" --draft-vocab=65536 --copies="$COPIES" --give-back="$GIVE_BACK")
 [ -z "$MMPROJ" ] || [ -f "$MMPROJ" ] || die "no such image encoder file: $MMPROJ"
 [ -z "$MMPROJ" ] || args+=(--mmproj="$MMPROJ")
+[ -z "$DRAFT_MODEL" ] || [ -f "$DRAFT_MODEL" ] || die "no such draft block file: $DRAFT_MODEL"
+[ -z "$DRAFT_MODEL" ] || args+=(--draft-model="$DRAFT_MODEL")
 if (( show )); then printf '%q ' "$bin" "${args[@]}"; echo; exit 0; fi
 shared=", more when other programs need it"
 case " ${args[*]} " in *' --give-back=0 '*) shared='' ;; esac

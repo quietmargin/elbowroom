@@ -22,6 +22,9 @@ CTX=131072
 # tokens guessed ahead per step, 0 to 3
 DRAFT=3
 
+# Mistral 5 Nano only: the file of its draft block. Empty: mtp-*.gguf next to the model
+DRAFT_MODEL=
+
 # states kept in RAM to go back to an earlier point of a conversation without reading it all again, 63 MiB each
 COPIES=16
 

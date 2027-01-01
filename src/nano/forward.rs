@@ -8,7 +8,7 @@ use crate::gguf::Gguf;
 use crate::hip::{DevBuf, Gpu, NaKernels, PartIn, NA_HEAD, NA_IDX, NS_STREAMS, NS_WIDTH, NX_EXPERTS, T_MAX, WIDE_MAX};
 use crate::memory::Memory;
 use crate::nano::gpu_attention::{AttnWeights, AttnWork, GpuAttention};
-use crate::nano::gpu_draft::{DraftKept, GpuDraft, Guess, Home};
+use crate::nano::gpu_draft::{DraftKept, GpuDraft, Guess};
 use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, EXPERT_BYTES};
 use crate::nano::gpu_gdp::{GdpLayerKernels, GdpWeights, GdpWork, GpuGdp};
 use crate::nano::gpu_streams::{GpuStreams, Table};
@@ -113,9 +113,7 @@ impl<'a> NanoForward<'a> {
         let top = s.n_expert_used;
         // the bank counts only the layers that have experts
         let n_trunk = s.ff_exp.iter().filter(|w| **w > 0).count();
-        // ELBOW_DRAFT_OWN: all experts of the draft block stay on the card, outside the bank
-        let own = std::env::var_os("ELBOW_DRAFT_OWN").is_some();
-        let n_routed = n_trunk + usize::from(draft.is_some() && !own);
+        let n_routed = n_trunk + usize::from(draft.is_some());
         // guesses stand at the places after the text
         let n_ctx = n_ctx + if draft.is_some() { T_MAX } else { 0 };
         let banks = Banks::new(&gpu, &vec![EXPERT_BYTES; n_routed], n_slots, NX_EXPERTS, T_MAX * top, false, budget.is_some())?;
@@ -142,11 +140,8 @@ impl<'a> NanoForward<'a> {
         }
         let draft = match draft {
             Some(d) => {
-                let home = if own { Home::Own } else { Home::Bank(n_trunk, banks.of(n_trunk)) };
-                if !own {
-                    experts.push((d.g, FfnWeights::of(d, d.s.n_layer - 1)?.experts));
-                }
-                Some(GpuDraft::new(&gpu, d, cap, home)?)
+                experts.push((d.g, FfnWeights::of(d, d.s.n_layer - 1)?.experts));
+                Some(GpuDraft::new(&gpu, d, cap, n_trunk, banks.of(n_trunk))?)
             }
             None => None,
         };
