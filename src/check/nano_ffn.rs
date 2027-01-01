@@ -138,7 +138,7 @@ impl Bench<'_> {
             self.put(&self.routed, &part.iter().flat_map(|t| t.routed.iter().flatten().copied()).collect::<Vec<_>>())?;
             l.begin_step()?;
             let (out, mut experts) = if wide {
-                l.run_wide(self.gpu, &self.k, &self.x, &self.routed, part.len(), w)?
+                l.run_wide(self.gpu, &self.k, &self.x, &self.routed, part.len(), w, None)?
             } else {
                 l.run(self.gpu, &self.k, &self.x, &self.routed, part.len(), w, None)?
             };
@@ -383,7 +383,7 @@ pub fn bench_nano_ffn(model: &str) -> Result<(), String> {
         time(t, "experts, a step", LAYERS, &mut || layers.iter_mut().try_for_each(|l| l.run(&gpu, &b.k, &b.x, &b.routed, t, &w, None).map(|_| ())))?;
     }
     for t in [64, WIDE_MAX] {
-        time(t, "experts, a read", LAYERS, &mut || layers.iter_mut().try_for_each(|l| l.run_wide(&gpu, &b.k, &b.x, &b.routed, t, &mut w).map(|_| ())))?;
+        time(t, "experts, a read", LAYERS, &mut || layers.iter_mut().try_for_each(|l| l.run_wide(&gpu, &b.k, &b.x, &b.routed, t, &mut w, None).map(|_| ())))?;
     }
     let plain = GpuPlain::new(&gpu, &m, 0)?;
     let pw = PlainWork::new(&gpu, WIDE_MAX, m.s.ff[0])?;

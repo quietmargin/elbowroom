@@ -1,4 +1,5 @@
 mod bank;
+mod chat_form;
 mod check;
 mod draft_list;
 mod forward;
@@ -128,10 +129,10 @@ const USAGE: &str = "usage:
                                           tokens per second of the GPU forward pass. --pin (also for generate): keep
                                           the experts in page-locked host memory, 25 GiB, and let the device fetch them
   elbowroom serve <model.gguf> [--port=N] [--name=S] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--draft-vocab=N] [--mmproj=<file>]
-                         [--reasoning-budget-message=S] [--reasoning-effort=xhigh|high|low|off]
+                         [--reasoning-budget-message=S] [--reasoning-effort=S]
                          [--copies=N] [--read=N] [--give-back[=MiB]] [--no-warm-up] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
                                           the chat server on 127.0.0.1: /v1/chat/completions, /v1/models, /health.
-                                          Port 9931 and name qwen4-a3b unless given. It samples with the model
+                                          Port 9931 unless given, and the model's own name. It samples with the model
                                           file's values unless given; --temp=0 for the largest logit. --copies: the
                                           most copies of the carried state it keeps on the host, 63 MiB each, to go
                                           on from when a prompt leaves what is held before its end; 16, 0 for none.
@@ -159,7 +160,8 @@ const USAGE: &str = "usage:
                                           Mistral 5 Nano in 64-bit arithmetic; writes <out>.layers, .head, .logits
                                           and .choices
   elbowroom nano-parts <model.gguf> <token ids>    the parts of Mistral 5 Nano that run on the card, each alone against that pass
-  elbowroom nano-pass <model.gguf> <token ids> [--slots=N] [--n=N] [--ram=MiB] [--ram-reserve=MiB] [--no-exact]
+  elbowroom nano-pass <model.gguf> <token ids> [--slots=N | --vram=MiB] [--n=N] [--ram=MiB] [--ram-reserve=MiB]
+                 [--no-exact]
                                           its whole pass on the card against that pass, then N more tokens;
                                           --ram: up to so much of the experts in page-locked RAM, given back
                                           while other programs need it
@@ -277,10 +279,12 @@ fn main() -> ExitCode {
         }
         ["check-parts", model, ids] => check::check_parts(model, ids),
         ["check-pick"] => check::check_pick(),
-        ["check-template", cases, dir] => template::check(cases, dir, None),
-        ["check-template", cases, dir, model] => {
-            gguf::Gguf::open(Path::new(model)).and_then(|g| tokenizer::Tokenizer::from_gguf(&g)).and_then(|tok| template::check(cases, dir, Some(&tok)))
-        }
+        ["check-template", cases, dir] => template::check(cases, dir, &qwen4::chat::EFFORTS, &|c| qwen4::chat::render(c).0, None),
+        ["check-template", cases, dir, model] => gguf::Gguf::open(Path::new(model)).and_then(|g| {
+            let tok = tokenizer::Tokenizer::from_gguf(&g)?;
+            let form = models::Weights::open(&g)?.chat_form(&tok)?;
+            template::check(cases, dir, form.efforts(), &|c| form.render(c).0, Some(&tok))
+        }),
         ["check-repeat", model, mmproj, tokens, images @ ..] => check::check_repeat(
             model,
             mmproj,
@@ -350,7 +354,7 @@ fn main() -> ExitCode {
             model,
             &server::ServeOpts {
                 port: value("--port").unwrap_or(9931) as u16,
-                name: args.iter().find_map(|a| a.strip_prefix("--name=")).unwrap_or("qwen4-a3b").to_string(),
+                name: args.iter().find_map(|a| a.strip_prefix("--name=")).map(str::to_string),
                 n_slots: value("--slots").unwrap_or(32),
                 draft: value("--draft").unwrap_or(0),
                 pin: flag("--pin"),
@@ -404,7 +408,7 @@ fn main() -> ExitCode {
         ["nano-pass", model, ids] => check::check_nano_pass(
             model,
             ids,
-            value("--slots").unwrap_or(64),
+            models::Room::of(value("--vram"), value("--slots").unwrap_or(64)),
             value("--n").unwrap_or(0),
             value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
             !flag("--no-exact"),

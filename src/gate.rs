@@ -12,7 +12,6 @@ use crate::forward::{Forward, OnCard};
 use crate::gguf::Gguf;
 use crate::math64::Rounding;
 use crate::models::{CardOpts, Room, Weights};
-use crate::qwen4::exact::Exact;
 use crate::qwen4::forward::GpuForward;
 use crate::qwen4::model::Model;
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -141,7 +140,7 @@ pub fn write_base(model_path: &str, tokens_path: &str, out_path: &str, n_ctx: us
 /// reference file, or token ids as `elbowroom tokenize` prints them, which are cut into chunks of `EXACT_CTX`.
 pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Rounding, at_once: usize, max_chunks: Option<usize>) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
-    let m = Model::new(&g)?;
+    let m = Weights::open(&g)?;
     let mut start = [0u8; 8];
     let is_base = std::fs::File::open(like).and_then(|mut f| f.read_exact(&mut start)).is_ok() && start == *MAGIC;
     let ([n_ctx, n_vocab, n_chunk], tokens) = if is_base {
@@ -153,9 +152,9 @@ pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Round
         if n_chunk == 0 {
             return Err(format!("{like}: {} tokens do not fill one chunk of {EXACT_CTX}", tokens.len()));
         }
-        ([EXACT_CTX, m.hp.n_vocab as i32, n_chunk], tokens)
+        ([EXACT_CTX, m.n_vocab() as i32, n_chunk], tokens)
     };
-    if n_ctx < 4 || n_vocab as usize != m.hp.n_vocab || tokens.iter().any(|t| *t < 0 || *t >= n_vocab) {
+    if n_ctx < 4 || n_vocab as usize != m.n_vocab() || tokens.iter().any(|t| *t < 0 || *t >= n_vocab) {
         return Err(format!("{like} does not fit this model"));
     }
     let (n_ctx, n_chunk) = (n_ctx as usize, max_chunks.map_or(n_chunk as usize, |c| c.clamp(1, n_chunk as usize)));
@@ -169,7 +168,7 @@ pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Round
         head.extend(v.to_le_bytes());
     }
     file.write_all_at(&head, 0).map_err(bad)?;
-    let (first, bytes) = (n_ctx / 2, 2 * record_len(m.hp.n_vocab));
+    let (first, bytes) = (n_ctx / 2, 2 * record_len(m.n_vocab()));
     let scored = n_ctx - 1 - first;
     let (next, failed, start) = (AtomicUsize::new(0), Mutex::new(None), Instant::now());
     std::thread::scope(|s| {
@@ -187,7 +186,7 @@ pub fn write_exact(model_path: &str, like: &str, out_path: &str, rounding: Round
                         *failed.lock().unwrap() = Some(bad(e));
                     }
                 };
-                match Exact::logits(&m, rounding, &tokens[c * n_ctx..(c + 1) * n_ctx - 1], first, keep) {
+                match m.exact_logits(rounding, &tokens[c * n_ctx..(c + 1) * n_ctx - 1], first, keep) {
                     Ok(()) => println!("chunk {} of {n_chunk} done after {:.0} s", c + 1, start.elapsed().as_secs_f64()),
                     Err(e) => *failed.lock().unwrap() = Some(e),
                 }
@@ -269,14 +268,14 @@ pub fn gate(model_path: &str, base_path: &str, rounded: Option<&str>, on_gpu: bo
     let pct = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
     let top = 100.0 * same as f64 / n;
     println!("positions compared: {}", kls.len());
-    println!("mean KL(reference || engine): {mean:.4} +- {:.4}", (var / n).sqrt());
-    println!("KL median {:.4}, 99% {:.4}, largest {:.4}", pct(0.5), pct(0.99), pct(1.0));
+    println!("mean KL(reference || engine): {mean:.5} +- {:.5}", (var / n).sqrt());
+    println!("KL median {:.5}, 99% {:.5}, largest {:.5}", pct(0.5), pct(0.99), pct(1.0));
     println!("same top token: {top:.1}%");
     println!("perplexity: engine {:.4}, reference {:.4}", (nll / n).exp(), (nll_base / n).exp());
     let Some((max_kl, min_top)) = limits else {
         return Ok(());
     };
-    let limits = format!("mean KL at most {max_kl:.4} and same top token at least {min_top:.1}%");
+    let limits = format!("mean KL at most {max_kl:.5} and same top token at least {min_top:.1}%");
     if mean > max_kl || top < min_top {
         return Err(format!("gate NOT passed: it takes {limits}"));
     }
@@ -560,7 +559,7 @@ pub fn base_kl(base_path: &str, other_path: &str) -> Result<(f64, f64), String> 
     }
     println!("positions compared: {n}");
     let (kl, top) = (kl_sum / n as f64, 100.0 * same as f64 / n as f64);
-    println!("mean KL({base_path} || {other_path}): {kl:.4}");
+    println!("mean KL({base_path} || {other_path}): {kl:.5}");
     println!("same top token: {top:.1}%");
     Ok((kl, top))
 }

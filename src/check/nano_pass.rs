@@ -2,10 +2,11 @@
 
 use super::argmax;
 use super::parts::quantile;
-use crate::forward::Forward;
+use crate::forward::{Forward, OnCard};
 use crate::gguf::Gguf;
 use crate::hip::T_MAX;
 use crate::math64::Rounding;
+use crate::models::Room;
 use crate::nano::forward::NanoForward;
 use crate::nano::model::Nano;
 use crate::tokenizer::Tokenizer;
@@ -31,10 +32,10 @@ fn digest(a: &[Vec<f32>]) -> u64 {
     a.iter().flatten().fold(0xcbf2_9ce4_8422_2325, |h, x| (h ^ x.to_bits() as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
-/// `nano-pass <model> <token ids> [--slots=N] [--n=N] [--ram=MiB] [--ram-reserve=MiB] [--no-exact]`: the logits of a text,
+/// `nano-pass <model> <token ids> [--slots=N | --vram=MiB] [--n=N] [--ram=MiB] [--ram-reserve=MiB] [--no-exact]`: the logits of a text,
 /// then `n` tokens the model goes on with. `ram`: see `NanoForward::new`. Without `against_exact` only the card against
 /// itself, for a text that is too long for the pass in 64-bit arithmetic.
-pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize, ram: Option<(usize, usize)>, against_exact: bool) -> Result<(), String> {
+pub fn check_nano_pass(model: &str, ids: &str, room: Room, n: usize, ram: Option<(usize, usize)>, against_exact: bool) -> Result<(), String> {
     /// Of the median token. Two passes that round the same way differ only where a value lies next to a step.
     const MAX_KL: f64 = 0.02;
     let g = Gguf::open(Path::new(model))?;
@@ -57,14 +58,20 @@ pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize, ram: Opti
     }
 
     let start = Instant::now();
-    let mut fwd = NanoForward::new(&m, 4096.max(tokens.len() + n + T_MAX), slots, ram)?;
-    println!("on the card in {:.1} s: {} MiB, {slots} slots a layer", start.elapsed().as_secs_f64(), crate::hip::allocated() >> 20);
+    let n_ctx = 4096.max(tokens.len() + n + T_MAX);
+    let mut fwd = match room {
+        Room::Slots(slots) => NanoForward::new(&m, n_ctx, slots, ram)?,
+        // the context may grow past its first size
+        Room::Bytes(budget) => NanoForward::new_elastic(&m, 2 * n_ctx, budget, ram)?,
+    };
+    println!("on the card in {:.1} s: {} MiB, {} slots a layer", start.elapsed().as_secs_f64(), crate::hip::allocated() >> 20, fwd.memory().slots());
     let in_ram = |fwd: &NanoForward| fwd.ram().map_or((0, 0), |r| (r.bytes(), r.from_file));
     if let Some(r) = fwd.ram() {
         println!("{} MiB of experts in page-locked RAM, in blocks of {}", r.bytes() >> 20, r.block() >> 20);
     }
     let start = Instant::now();
     let ones = tokens.iter().map(|t| fwd.step(*t, true).map(|s| s.logits.unwrap_or_default())).collect::<Result<Vec<_>, _>>()?;
+    println!("{} slots a layer", fwd.memory().slots());
     println!("one by one: {:.1} ms a token, {} experts copied", 1e3 * start.elapsed().as_secs_f64() / tokens.len() as f64, fwd.uploads());
     println!("logits {:016x}; {} experts read from the file", digest(&ones), in_ram(&fwd).1);
 
@@ -108,6 +115,48 @@ pub fn check_nano_pass(model: &str, ids: &str, slots: usize, n: usize, ram: Opti
     }
     if !same(&again, &ones) || fwd.len() != tokens.len() {
         failed.push("tokens taken back: other bits".into());
+    }
+
+    // a part read at once, in a few ways, then the rest in steps
+    if ram.is_some() {
+        let half = tokens.len() / 2;
+        for (read, first) in [(half, 0), (half, half / 3), (tokens.len() - 1, 1)] {
+            fwd.reset()?;
+            let mut after = Vec::new();
+            for c in tokens[..first].chunks(T_MAX) {
+                fwd.step_batch(c, false)?;
+            }
+            let (start, from) = (Instant::now(), in_ram(&fwd).1);
+            tokens[first..read].chunks(fwd.long()).try_for_each(|c| fwd.read(c))?;
+            fwd.gpu().sync()?;
+            let s = start.elapsed().as_secs_f64();
+            println!(
+                "read {} tokens in {:.0} ms, {:.0} a second; {} experts from the file",
+                read - first,
+                1e3 * s,
+                (read - first) as f64 / s,
+                in_ram(&fwd).1 - from
+            );
+            println!("  {} MiB of buffers, at most {}", crate::hip::allocated() >> 20, crate::hip::take_peak() >> 20);
+            let kept = fwd.keep()?;
+            for c in tokens[read..].chunks(T_MAX) {
+                after.extend(fwd.step_batch(c, true)?);
+            }
+            if !same(&after, &ones[read..]) {
+                failed.push(format!("{} tokens read at once after {first}: other bits", read - first));
+            }
+            // back to where the read ended, and once more
+            fwd.restore(&kept)?;
+            let again = fwd.step_batch(&tokens[read..tokens.len().min(read + T_MAX)], true)?;
+            if fwd.len() != read + again.len() || !same(&again, &ones[read..read + again.len()]) {
+                failed.push("after a kept copy: other bits".into());
+            }
+        }
+        // the whole text again, so that what follows goes on from it
+        fwd.reset()?;
+        for c in tokens.chunks(T_MAX) {
+            fwd.step_batch(c, false)?;
+        }
     }
 
     // goes on greedily; the clock starts when the bank has seen some of the text

@@ -1,0 +1,769 @@
+{
+ "user": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "Hi"
+   }
+  ]
+ },
+ "system_user": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief.\n"
+   },
+   {
+    "role": "user",
+    "content": "  Hi \n"
+   }
+  ]
+ },
+ "two_systems": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "One."
+   },
+   {
+    "role": "system",
+    "content": "Two."
+   },
+   {
+    "role": "user",
+    "content": "Hi"
+   },
+   {
+    "role": "system",
+    "content": "Three."
+   },
+   {
+    "role": "user",
+    "content": "On"
+   }
+  ]
+ },
+ "users_in_a_row": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "user",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": "b"
+   },
+   {
+    "role": "assistant",
+    "content": "c"
+   },
+   {
+    "role": "user",
+    "content": "d"
+   },
+   {
+    "role": "user",
+    "content": "e"
+   }
+  ]
+ },
+ "text_parts": {
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "One."
+     },
+     {
+      "type": "text",
+      "text": "Two."
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "x"
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "y"
+     }
+    ]
+   }
+  ]
+ },
+ "spaces_at_an_answers_end": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "content": " b  "
+   },
+   {
+    "role": "user",
+    "content": "c"
+   },
+   {
+    "role": "assistant",
+    "content": "d \n "
+   },
+   {
+    "role": "user",
+    "content": "e"
+   }
+  ]
+ },
+ "reasoning": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "content": "\nb  ",
+    "reasoning_content": " why\n"
+   },
+   {
+    "role": "user",
+    "content": "c"
+   }
+  ]
+ },
+ "reasoning_alone": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "reasoning_content": "why"
+   },
+   {
+    "role": "user",
+    "content": "c"
+   }
+  ]
+ },
+ "answers_in_a_row": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   },
+   {
+    "role": "assistant",
+    "content": "b "
+   },
+   {
+    "role": "assistant",
+    "content": "c "
+   },
+   {
+    "role": "assistant",
+    "content": "d",
+    "reasoning_content": "r"
+   },
+   {
+    "role": "assistant",
+    "content": "e "
+   },
+   {
+    "role": "user",
+    "content": "f"
+   }
+  ]
+ },
+ "efforts_low": {
+  "reasoning_effort": "low",
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   }
+  ]
+ },
+ "efforts_max": {
+  "reasoning_effort": "max",
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   }
+  ]
+ },
+ "effort_in_kwargs": {
+  "chat_template_kwargs": {
+   "reasoning_effort": "low"
+  },
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   }
+  ]
+ },
+ "effort_unknown": {
+  "reasoning_effort": "medium",
+  "messages": [
+   {
+    "role": "user",
+    "content": "a"
+   }
+  ]
+ },
+ "tools": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Wetter für \"Orte\" <b>&</b>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "default": "Zürich"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "f": {
+        "type": "number",
+        "default": 0.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "bare"
+    }
+   },
+   {
+    "type": "function",
+    "function": {
+     "name": "empty",
+     "description": "",
+     "parameters": {}
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "system",
+    "content": "S"
+   },
+   {
+    "role": "user",
+    "content": "go"
+   }
+  ]
+ },
+ "tools_second_user": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Wetter für \"Orte\" <b>&</b>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "default": "Zürich"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "f": {
+        "type": "number",
+        "default": 0.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": "ok"
+   },
+   {
+    "role": "user",
+    "content": "on"
+   }
+  ]
+ },
+ "call": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Wetter für \"Orte\" <b>&</b>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "default": "Zürich"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "f": {
+        "type": "number",
+        "default": 0.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+     {
+      "id": "a1",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{\"city\": \"Köln\",\"days\":2}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a1",
+    "content": "{\"t\": 3}"
+   },
+   {
+    "role": "assistant",
+    "content": "3 degrees"
+   },
+   {
+    "role": "user",
+    "content": "ok"
+   }
+  ]
+ },
+ "call_with_text": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Wetter für \"Orte\" <b>&</b>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "default": "Zürich"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "f": {
+        "type": "number",
+        "default": 0.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": "Looking. ",
+    "reasoning_content": "need it",
+    "tool_calls": [
+     {
+      "id": "a1",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{\"list\":[1,2.5,null,true],\"o\":{\"k\":\"v\\n\"}}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a1",
+    "content": "x"
+   }
+  ]
+ },
+ "calls_results_swapped": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Wetter für \"Orte\" <b>&</b>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "default": "Zürich"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "f": {
+        "type": "number",
+        "default": 0.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": ""
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "second"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "first"
+   }
+  ]
+ },
+ "results_without_ids": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Wetter für \"Orte\" <b>&</b>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "default": "Zürich"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "f": {
+        "type": "number",
+        "default": 0.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{}"
+      }
+     },
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "content": "none"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "zz",
+    "content": "unknown"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "B"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "A"
+   }
+  ]
+ },
+ "calls_over_two_answers": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Wetter für \"Orte\" <b>&</b>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "default": "Zürich"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "f": {
+        "type": "number",
+        "default": 0.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": "x",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "assistant",
+    "content": "y",
+    "tool_calls": [
+     {
+      "id": "b",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "b",
+    "content": "B"
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "A"
+   },
+   {
+    "role": "user",
+    "content": "z"
+   }
+  ]
+ },
+ "result_first": {
+  "messages": [
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": "A"
+   },
+   {
+    "role": "user",
+    "content": "z"
+   }
+  ]
+ },
+ "user_after_result": {
+  "tools": [
+   {
+    "type": "function",
+    "function": {
+     "name": "weather",
+     "description": "Wetter für \"Orte\" <b>&</b>",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "default": "Zürich"
+       },
+       "days": {
+        "type": "integer"
+       },
+       "f": {
+        "type": "number",
+        "default": 0.5
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   }
+  ],
+  "messages": [
+   {
+    "role": "user",
+    "content": "go"
+   },
+   {
+    "role": "assistant",
+    "content": "",
+    "tool_calls": [
+     {
+      "id": "a",
+      "type": "function",
+      "function": {
+       "name": "weather",
+       "arguments": "{}"
+      }
+     }
+    ]
+   },
+   {
+    "role": "tool",
+    "tool_call_id": "a",
+    "content": ""
+   },
+   {
+    "role": "user",
+    "content": "more"
+   }
+  ]
+ },
+ "unicode": {
+  "messages": [
+   {
+    "role": "system",
+    "content": "äöü 👋"
+   },
+   {
+    "role": "user",
+    "content": "日本語 [x] <s> é\r\n\ttab"
+   }
+  ]
+ },
+ "code": {
+  "messages": [
+   {
+    "role": "user",
+    "content": "```rust\nfn main() {\n    println!(\"{}\", 1);\n}\n```"
+   },
+   {
+    "role": "assistant",
+    "content": "ok"
+   },
+   {
+    "role": "user",
+    "content": "12345 3.14159 x2"
+   }
+  ]
+ }
+}

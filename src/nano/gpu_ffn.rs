@@ -151,6 +151,18 @@ impl FfnWork {
             cap,
         })
     }
+
+    /// Bytes of these buffers for each token of `cap`, the scratch area left out.
+    pub fn token_bytes(top: usize) -> usize {
+        // values of 4 bytes, and rounded ones of 1 with a scale of 4 for each 32
+        let (wide, rounded) = (4, |n: usize| n + n / 8);
+        let each = wide * (NX_EXPERTS + NX_LATENT + NX_FF + NS_WIDTH) + rounded(NX_LATENT) + rounded(JOINED);
+        each + top * (wide * (NX_FF + NX_LATENT + 3) + rounded(NX_FF) + 1)
+    }
+
+    pub fn can_read(&self) -> bool {
+        self.lists.is_some()
+    }
 }
 
 /// A layer with experts. The router and the experts take an input of their own (`routed`), which is made before the
@@ -305,8 +317,18 @@ impl<'a> GpuFfn<'a> {
     }
 
     /// `run` for any number of tokens `w` has room for, the same bits. The host waits for the device once and reads the
-    /// router's choice; each distinct expert is then read once. The bank does not change.
-    pub fn run_wide(&mut self, gpu: &Gpu, k: &FfnKernels, x: &PartIn, routed: &PartIn, t: usize, w: &mut FfnWork) -> Result<(DevBuf<f32>, Vec<u32>), String> {
+    /// router's choice; each distinct expert is then read once. The bank does not change. `ram`: as for `run`; None for a
+    /// bank that has them in page-locked memory itself.
+    pub fn run_wide(
+        &mut self,
+        gpu: &Gpu,
+        k: &FfnKernels,
+        x: &PartIn,
+        routed: &PartIn,
+        t: usize,
+        w: &mut FfnWork,
+        mut ram: Option<&mut RamExperts>,
+    ) -> Result<(DevBuf<f32>, Vec<u32>), String> {
         if t == 0 || t > w.cap || self.planned > 0 {
             return Err("experts: too many tokens for a read, or a plan that is not settled".into());
         }
@@ -320,7 +342,7 @@ impl<'a> GpuFfn<'a> {
         let by_exp = by_expert(&chosen, NX_EXPERTS).ok_or("experts: a choice out of range")?;
         let mut bank = self.bank.borrow_mut();
         let (lists, work) = w.lists.as_mut().ok_or("experts: no room for a read")?;
-        let found = lists.list(gpu, &bank, self.place, &by_exp)?;
+        let found = lists.list(gpu, &bank, self.place, &by_exp, ram.is_none())?;
         // per round its products' work, as (first int, ints)
         let (mut entries, mut parts) = (Vec::new(), Vec::new());
         for r in &found.rounds {
@@ -332,7 +354,17 @@ impl<'a> GpuFfn<'a> {
         let (xq, xd) = (w.small_q.0.slice(0, t * NX_LATENT), w.small_q.1.slice(0, t * NX_LATENT / 32));
         let (hq, hd) = (w.hidden_q.0.slice(0, sel * NX_FF), w.hidden_q.1.slice(0, sel * NX_FF / 32));
         for (r, &Round { first, count, .. }) in found.rounds.iter().enumerate() {
-            lists.fetch(gpu, &mut bank, &found, r)?;
+            match ram.as_deref_mut() {
+                Some(ram) => {
+                    let copies = found.copies(r);
+                    if r > 0 && !copies.is_empty() {
+                        // the copies of the round before read the same lists
+                        gpu.sync()?;
+                    }
+                    ram.fetch(gpu, self.place, &copies)?;
+                }
+                None => lists.fetch(gpu, &mut bank, &found, r)?,
+            }
             let at = (&lists.addr.slice(first, count), &lists.span.slice(2 * first, 2 * count));
             let work = work.slice(parts[r].0, parts[r].1);
             gpu.mx_read(&k.nx, NxMatrix::Up, at, &lists.sels, sel, &work, &xq, &xd, &w.hidden)?;

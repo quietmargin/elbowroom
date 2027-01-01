@@ -74,6 +74,8 @@ target/release/elbowroom write-exact "$MODEL" gate.ids rounded.bin --chunks=12 -
 tools/check.sh gate-exact exact.bin rounded.bin
 ```
 
+For Mistral 5 Nano, `write-exact` and `gate` work the same way, but its text needs the start token in front of each piece of 4,096, and it has no limits of its own yet ([figures](docs/FINDINGS.md#how-near-to-the-exact-result)).
+
 The gate goes one token at a time, so run `quick` first: it shows that prompt reading gives the same bits. The files are made once per model file and text, without the card: about 50 minutes each on a 16-core processor, 12 GB each. **Run nothing else that reads a model meanwhile, the gate least of all.** With 60 GB of RAM the two files pushed each other out of memory, and the card stood still for 28 minutes until the writer was done.
 
 | distance from the exact result | rounded pass | Elbowroom | llama.cpp b13144, `-ub 1024` | llama.cpp b13144, `-ub 256` | limits |
@@ -119,6 +121,7 @@ tools/check.sh gate base.bin
 | `check-parts` | the first half of `tools/check.sh exact`: every part of every layer alone, card against 64-bit arithmetic, each given the exact input, so that a small fault in any layer shows. With attention past 2,048 tokens, where the card chooses what to read. Of the draft block only its mixes; not the image encoder |
 | `check-exact` | the second half of `tools/check.sh exact`: the engine and llama.cpp against a pass in 64-bit arithmetic, on a file of `tests/exact/` or on a dump of a prompt with 30 tokens of text or more; fewer give no verdict. Fails if the engine is clearly further from it than llama.cpp. A small fault in a later layer, such as attention, does not show here: `check-parts` is for those |
 | `check-forward`, `check-image` | the whole pass, or a prompt with an image, beside llama.cpp's. They only report the distance, but `check-image --gpu` fails if an image read at once and in steps leaves different bits |
+| `tools/template-jinja.py`, then `check-template` | the prompts the engine writes, byte for byte beside those of the template in the model file, on `tools/template-cases*.json`. Needs Python's `jinja2`, no card |
 | `bench-launch`, `bench-merge`, `bench-overlap`, `bench-free` | what the card itself costs: a launch, a merge, a copy beside a product, a freed buffer. No model needed |
 
 `target/release/elbowroom` without arguments lists everything.

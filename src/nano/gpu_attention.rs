@@ -124,6 +124,26 @@ impl GpuAttention {
         })
     }
 
+    /// Tokens the caches have room for.
+    pub fn cap(&self) -> usize {
+        self.rows.cap()
+    }
+
+    /// Bytes of a layer's caches with room for `cap` tokens, and of the largest of them.
+    pub fn cap_bytes(cap: usize) -> (usize, usize) {
+        (2 * cap * (2 * NA_HEAD + NA_IDX), 2 * cap * NA_HEAD)
+    }
+
+    /// Gives the caches room for `cap` tokens and keeps the rows they hold.
+    pub fn set_cap(&mut self, gpu: &Gpu, cap: usize) -> Result<(), String> {
+        if cap < self.n {
+            return Err("the attention caches hold more tokens than the new size".into());
+        }
+        gpu.resize(&mut self.rows.k, cap * NA_HEAD, self.n * NA_HEAD)?;
+        gpu.resize(&mut self.rows.v, cap * NA_HEAD, self.n * NA_HEAD)?;
+        gpu.resize(&mut self.rows.idx, cap * NA_IDX, self.n * NA_IDX)
+    }
+
     /// Tokens the caches hold.
     pub fn len(&self) -> usize {
         self.n

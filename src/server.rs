@@ -1,13 +1,14 @@
 //! The chat server: `/v1/chat/completions` with and without `stream`, `/v1/models` and `/health`, on 127.0.0.1.
 //! One connection at a time and one request per connection: while a reply is written, the next client waits.
 
+use crate::chat_form::ChatForm;
 use crate::forward::{Forward, Kept, OnCard, ROW};
 use crate::generate::{end_tokens, feed, reply, Budget, Fed};
 use crate::gguf::Gguf;
 use crate::image::{self, Prep, Rgb};
 use crate::json::{obj, Json};
 use crate::models::{CardOpts, Room, Weights};
-use crate::output::{Output, Part, Tok};
+use crate::output::Part;
 use crate::sample::{SampleOpts, Sampler};
 use crate::template::Chat;
 use crate::tokenizer::Tokenizer;
@@ -21,7 +22,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub struct ServeOpts {
     pub port: u16,
     /// the model name the server answers to
-    pub name: String,
+    /// None: the model's own, `Weights::name`
+    pub name: Option<String>,
     pub n_slots: usize,
     pub draft: usize,
     pub pin: bool,
@@ -40,7 +42,7 @@ pub struct ServeOpts {
     pub read: Option<usize>,
     /// text the reasoning gets before its end when a request's budget is spent, unless the request has its own
     pub budget_message: String,
-    /// the reasoning effort of a request that names none: xhigh, high, low or off
+    /// the reasoning effort of a request that names none, one of `ChatForm::efforts`
     pub effort: String,
     /// a short reply that nobody sees before the first request, see `warm_up`
     pub warm_up: bool,
@@ -436,14 +438,10 @@ struct Engine<'a> {
     /// the tokens the trunk holds
     ctx: Vec<u32>,
     copies: Copies,
-    /// the token a message starts with
-    im_start: u32,
+    form: Box<dyn ChatForm>,
     sampler: Sampler,
     tok: &'a Tokenizer,
     end: Vec<u32>,
-    think_end: u32,
-    call_start: u32,
-    call_end: u32,
     n_ctx: usize,
     draft: usize,
     budget_message: &'a str,
@@ -464,7 +462,7 @@ impl Engine<'_> {
     fn chat(&mut self, stream: &mut TcpStream, body: &[u8]) -> Result<(), Fail> {
         let text = std::str::from_utf8(body).map_err(|_| bad("the body is not UTF-8"))?;
         let body = Json::parse(text).map_err(bad)?;
-        let chat = Chat::from_request_or(&body, self.effort).map_err(bad)?;
+        let chat = Chat::from_request(&body, self.form.efforts(), self.effort).map_err(bad)?;
         let streaming = match body.get("stream") {
             None | Some(Json::Null) => false,
             Some(Json::Bool(b)) => *b,
@@ -498,7 +496,7 @@ impl Engine<'_> {
             Some(Json::Int(n)) => *n as usize,
             Some(_) => return Err(bad("expected 'max_tokens' to be a whole number")),
         };
-        let (text, places) = chat.render_images();
+        let (text, places) = self.form.render(&chat);
         // every image of the request: one the trunk holds, or a new one with the next free number
         let mut pictures: Vec<Picture> = Vec::new();
         let mut decoded: Vec<(u32, Rgb)> = Vec::new();
@@ -593,9 +591,8 @@ impl Engine<'_> {
         let differs = first_difference(self.tok, &self.ctx, &prompt, self.fwd.undo());
         let start = Instant::now();
         // the starts of the last messages that are whole
-        let mut marks: Vec<usize> =
-            prompt.iter().enumerate().filter(|(i, t)| **t == self.im_start && *i > 0).map(|(i, _)| i).rev().skip(1).take(COPY_MESSAGES).collect();
-        marks.reverse();
+        let mut marks = self.form.message_starts(&prompt);
+        marks.drain(..marks.len().saturating_sub(COPY_MESSAGES));
         let fed =
             feed_pictures(&mut *self.fwd, &mut self.ctx, &mut self.copies, &prompt, &marks, self.eye.as_ref(), &pictures, &decoded, &mut || connected(stream));
         // the images the trunk holds now, whatever came of the request
@@ -653,9 +650,7 @@ impl Engine<'_> {
             _ => {}
         }
 
-        // the prompt ends inside the reasoning, unless reasoning is off or a given answer is continued
-        let thinking = chat.add_generation_prompt && chat.effort != "off";
-        let mut output = Output::new(thinking, &chat.tools);
+        let mut output = self.form.reply(&chat);
         let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
         let call_json = |index: usize, call: &crate::template::ToolCall| {
             obj([
@@ -729,24 +724,12 @@ impl Engine<'_> {
             }
             true
         };
-        let (tok, end, think_end, call_start, call_end) = (self.tok, &self.end, self.think_end, self.call_start, self.call_end);
+        let (tok, end) = (self.tok, &self.end);
         let mut on = |tokens: &[u32]| {
             if !connected(stream) {
                 return false;
             }
-            tokens.iter().filter(|t| !end.contains(t)).all(|&t| {
-                let piece;
-                let t = match t {
-                    t if t == think_end => Tok::ThinkEnd,
-                    t if t == call_start => Tok::CallStart,
-                    t if t == call_end => Tok::CallEnd,
-                    t => {
-                        piece = tok.piece(t);
-                        Tok::Bytes(&piece)
-                    }
-                };
-                emit(output.push(t), stream, false)
-            })
+            tokens.iter().filter(|t| !end.contains(t)).all(|&t| emit(output.push(t, &tok.piece(t)), stream, false))
         };
         let open = |tokens: &[u32]| {
             let bytes: Vec<u8> = tokens.iter().flat_map(|t| tok.piece(*t)).collect();
@@ -761,8 +744,9 @@ impl Engine<'_> {
                 bytes.len() - i < need
             })
         };
-        let budget = budget.filter(|_| thinking).map(|tokens| Budget {
-            end: think_end,
+        let budget = budget.zip(self.form.thinking(&chat)).map(|(tokens, thinking)| Budget {
+            start: thinking.start,
+            end: thinking.end,
             tokens,
             open: &open,
             message: tok.tokenize(budget_message.as_deref().unwrap_or(self.budget_message).as_bytes(), false, true),
@@ -968,8 +952,8 @@ const WARM_UP: usize = 32;
 /// Reads a short prompt and writes a reply that goes nowhere, so that the first request does not pay for what the
 /// first tokens after a start cost: kernels and buffers used for the first time, the slots of the expert bank.
 /// The trunk holds nothing afterwards, as after a start; no request number, seed or kept copy is used.
-fn warm_up(fwd: &mut dyn OnCard, tok: &Tokenizer, draft: usize) -> Result<(), String> {
-    let prompt = tok.tokenize(b"<|im_start|>user\nList some common tools and what they are used for.<|im_end|>\n<|im_start|>assistant\n", true, true);
+fn warm_up(fwd: &mut dyn OnCard, tok: &Tokenizer, form: &dyn ChatForm, draft: usize) -> Result<(), String> {
+    let prompt = tok.tokenize(form.sample().as_bytes(), true, true);
     let mut ctx = Vec::new();
     // ELBOW_WARM_UP_TEST=<n>: fails after n tokens, to try what a failure leaves
     let fail: Option<usize> = std::env::var("ELBOW_WARM_UP_TEST").ok().and_then(|v| v.parse().ok());
@@ -984,7 +968,6 @@ fn warm_up(fwd: &mut dyn OnCard, tok: &Tokenizer, draft: usize) -> Result<(), St
 }
 
 pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
-    let effort = crate::template::effort_name(if o.effort == "none" { "off" } else { &o.effort }).ok_or("--reasoning-effort takes xhigh, high, low or off")?;
     let g = Gguf::open(Path::new(model_path))?;
     let mut sample = o.sample.clone();
     sample.on = true;
@@ -992,17 +975,18 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     let m = Weights::open(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let end = end_tokens(&g, &tok);
-    let id = |name: &str| tok.tokens.iter().position(|t| t == name.as_bytes()).map(|i| i as u32).ok_or_else(|| format!("no {name} token"));
-    let (think_end, call_start, call_end, im_start) = (id("</think>")?, id("<tool_call>")?, id("</tool_call>")?, id("<|im_start|>")?);
+    let name = o.name.as_deref().unwrap_or(m.name());
+    let form = m.chat_form(&tok)?;
+    let efforts = form.efforts();
+    let effort = crate::template::effort_name(efforts, &o.effort).ok_or_else(|| format!("--reasoning-effort takes one of {}", efforts.join(", ")))?;
     // the port is taken before the model is loaded, so a second server stops at once
     let listener = TcpListener::bind(("127.0.0.1", o.port)).map_err(|e| format!("127.0.0.1:{}: {e}", o.port))?;
     let mmproj = o.mmproj.as_ref().map(|path| Gguf::open(Path::new(path))).transpose()?;
     let eye = mmproj.as_ref().map(|file| Prep::from_gguf(file).map(|prep| Eye { prep, held: Vec::new() })).transpose()?;
     let mut fwd = m.on_card(&CardOpts { n_ctx: o.n_ctx, room: Room::of(o.vram, o.n_slots), pin: o.pin, encoder: mmproj.as_ref() })?;
-    let shares = match o.give_back {
-        Some(mib) => fwd.share_card(mib << 20)?,
-        None => false,
-    };
+    if let Some(mib) = o.give_back {
+        fwd.share_card(mib << 20)?;
+    }
     if o.draft > 0 {
         fwd.load_draft(o.n_ctx, o.draft_vocab)?;
     }
@@ -1013,7 +997,7 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     fwd.set_long(read);
     if o.warm_up && o.n_ctx >= 256 {
         let start = Instant::now();
-        match warm_up(&mut *fwd, &tok, o.draft) {
+        match warm_up(&mut *fwd, &tok, &*form, o.draft) {
             Ok(()) => println!("warm-up: {WARM_UP} tokens in {:.2} s", start.elapsed().as_secs_f64()),
             // the requests find out by themselves whether the device works
             Err(e) => eprintln!("warm-up: {e}; going on without it"),
@@ -1023,35 +1007,26 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     println!("sampling: {}", sampler.describe());
     println!(
         "listening on http://127.0.0.1:{} as {}, context {} tokens, at most {} kept copies of the carried state, a prompt read {} tokens at a time",
-        o.port, o.name, o.n_ctx, o.copies, read
+        o.port, name, o.n_ctx, o.copies, read
     );
     let mut engine = Engine {
         fwd,
         ctx: Vec::new(),
         copies: Copies { kept: Vec::new(), most: o.copies },
-        im_start,
+        form,
         sampler,
         tok: &tok,
         end,
-        think_end,
-        call_start,
-        call_end,
         n_ctx: o.n_ctx,
         draft: o.draft,
         budget_message: &o.budget_message,
         effort,
-        name: &o.name,
+        name,
         requests: 0,
         ignored: String::new(),
         eye,
     };
-    if !shares {
-        for conn in listener.incoming() {
-            engine.take(conn)?;
-        }
-        return Ok(());
-    }
-    // Between requests too the card is looked at, on this thread, as it owns the card; so another one waits for the
+    // Between requests too the memory is looked at, on this thread, as it owns the card; so another one waits for the
     // clients. It holds one connection at most, the rest wait in the system's queue as without it.
     let (send, conns) = std::sync::mpsc::sync_channel(0);
     std::thread::spawn(move || {

@@ -20,6 +20,8 @@ const READERS: usize = 8;
 const MOVERS: usize = 4;
 /// Blocks of 256 threads that copy one expert to the card, as in `bank.rs`.
 const FETCH_BLOCKS: usize = 4;
+/// The most experts one launch copies.
+const FETCH_MOST: usize = 512;
 
 /// Which expert is in which slot. A slot is a place for one expert; `per` of them make a block. Knows nothing of the memory.
 struct Places {
@@ -61,15 +63,25 @@ impl Places {
         Some(slot)
     }
 
-    /// A slot to write to: an empty one, else that of the expert fetched longest ago, which is gone from then on. None if
-    /// this call uses all. Until `put` the slot holds nothing, but it is not handed out again in this call.
-    fn take(&mut self) -> Option<usize> {
-        let slot = (0..self.key_of.len()).filter(|s| self.stamp[*s] < self.now).min_by_key(|s| (self.key_of[*s].is_some(), self.stamp[*s]))?;
-        if let Some(key) = self.key_of[slot].take() {
-            self.slot_of[key] = None;
+    /// `n` slots to write to: empty ones, then those of the experts fetched longest ago, which are gone from then on. None if
+    /// there are not so many that this call does not use. Until `put` a slot holds nothing, but it is not handed out again in
+    /// this call.
+    fn take(&mut self, n: usize) -> Option<Vec<usize>> {
+        let mut free: Vec<usize> = (0..self.key_of.len()).filter(|s| self.stamp[*s] < self.now).collect();
+        if free.len() < n {
+            return None;
         }
-        self.stamp[slot] = self.now;
-        Some(slot)
+        if n < free.len() {
+            free.select_nth_unstable_by_key(n, |s| (self.key_of[*s].is_some(), self.stamp[*s], *s));
+            free.truncate(n);
+        }
+        for &slot in &free {
+            if let Some(key) = self.key_of[slot].take() {
+                self.slot_of[key] = None;
+            }
+            self.stamp[slot] = self.now;
+        }
+        Some(free)
     }
 
     fn put(&mut self, slot: usize, key: usize) {
@@ -171,8 +183,8 @@ impl<'a> RamExperts<'a> {
             blocks: Vec::new(),
             watch: Watch { rule, start: Instant::now(), looked: None },
             k_fetch: gpu.kernel("elb_fetch")?,
-            src: gpu.shared(64)?,
-            dst: gpu.shared(64)?,
+            src: gpu.shared(FETCH_MOST)?,
+            dst: gpu.shared(FETCH_MOST)?,
             from_file: 0,
         };
         // the same share of every layer
@@ -230,23 +242,28 @@ impl<'a> RamExperts<'a> {
         Ok(())
     }
 
-    /// Copies experts of the layer at place `il` to the card: (expert, device address) each, at most 64. What is not in RAM
-    /// is read from the file first. The caller has waited for the device, as for `ExpertBank::plan`.
+    /// Copies experts of the layer at place `il` to the card: (expert, device address) each, no expert twice. What is not
+    /// in RAM is read from the file first. The caller has waited for the device, as for `ExpertBank::plan`.
     pub fn fetch(&mut self, gpu: &Gpu, il: usize, wanted: &[(u32, u64)]) -> Result<(), String> {
-        if wanted.is_empty() {
-            return Ok(());
+        for (i, part) in wanted.chunks(FETCH_MOST.min(self.places.key_of.len())).enumerate() {
+            if i > 0 {
+                // the copies before read the lists, and slots that may be written to now
+                gpu.sync()?;
+            }
+            self.fetch_some(gpu, il, part)?;
         }
+        Ok(())
+    }
+
+    fn fetch_some(&mut self, gpu: &Gpu, il: usize, wanted: &[(u32, u64)]) -> Result<(), String> {
         self.places.now += 1;
         let keys: Vec<usize> = wanted.iter().map(|w| il * self.n_expert + w.0 as usize).collect();
         // those that are there first, so that none of them has to make way
-        let there: Vec<bool> = keys.iter().map(|k| self.places.touch(*k).is_some()).collect();
-        let mut missing = Vec::new();
-        for (key, _) in keys.iter().zip(&there).filter(|k| !k.1) {
-            missing.push((self.places.take().ok_or("experts in RAM: fewer slots than one step's experts")?, *key));
-        }
+        let missing: Vec<usize> = keys.iter().copied().filter(|k| self.places.touch(*k).is_none()).collect();
         if !missing.is_empty() {
+            let slots = self.places.take(missing.len()).ok_or("experts in RAM: fewer slots than one copy's experts")?;
             self.from_file += missing.len();
-            self.load(&missing)?;
+            self.load(&slots.into_iter().zip(missing).collect::<Vec<_>>())?;
         }
         let mut copies = Vec::with_capacity(keys.len());
         for (key, w) in keys.iter().zip(wanted) {
@@ -346,10 +363,10 @@ mod tests {
     fn the_expert_fetched_longest_ago_makes_way() {
         let mut p = places(&[5, 3, 0, 1, 2, 4]);
         p.now += 1;
-        assert_eq!(p.take(), Some(5));
+        assert_eq!(p.take(1), Some(vec![5]));
         p.put(5, 9);
         assert_eq!((p.slot_of[5], p.slot_of[9]), (None, Some(5)));
-        assert_eq!(p.take(), Some(3));
+        assert_eq!(p.take(1), Some(vec![3]));
     }
 
     #[test]
@@ -357,8 +374,13 @@ mod tests {
         let mut p = places(&[0, 1, 2, 3, 4, 5]);
         p.now += 1;
         p.touch(0);
-        let taken: Vec<_> = (0..6).map(|_| p.take()).collect();
-        assert_eq!(taken, [Some(1), Some(2), Some(3), Some(4), Some(5), None]);
+        assert_eq!(p.take(6), None);
+        let mut taken = p.take(3).unwrap();
+        taken.sort();
+        assert_eq!(taken, [1, 2, 3]);
+        assert_eq!(p.take(3), None);
+        assert_eq!(p.take(2).map(|s| s.len()), Some(2));
+        assert_eq!(p.slot_of[0], Some(0));
     }
 
     #[test]
@@ -366,7 +388,7 @@ mod tests {
         let mut p = places(&[0, 1, 2, 3, 4, 5]);
         p.grow();
         p.now += 1;
-        assert_eq!(p.take(), Some(6));
+        assert_eq!(p.take(1), Some(vec![6]));
         assert_eq!(p.slot_of[0], Some(0));
     }
 
@@ -419,7 +441,7 @@ mod tests {
             p.now += 1;
             let key = random(n_keys);
             if p.touch(key).is_none() {
-                let slot = p.take().unwrap();
+                let slot = p.take(1).unwrap()[0];
                 memory[slot] = Some(key);
                 p.put(slot, key);
             }

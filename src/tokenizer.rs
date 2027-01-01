@@ -101,6 +101,11 @@ impl Tokenizer {
         Ok(Tokenizer { tokens: tokens.clone(), types: types.clone(), token_to_id, ranks, special, byte_to_cpt: unicode::byte_to_cpt(), bos, add_bos, cut })
     }
 
+    /// The token that is written so.
+    pub fn id(&self, text: &str) -> Result<u32, String> {
+        self.tokens.iter().position(|t| t == text.as_bytes()).map(|i| i as u32).ok_or_else(|| format!("no {text} token"))
+    }
+
     /// The bytes a token prints, as llama.cpp's token_to_piece gives them. Control and unknown tokens print nothing.
     pub fn piece(&self, id: u32) -> Vec<u8> {
         let text = &self.tokens[id as usize];

@@ -314,6 +314,8 @@ pub fn feed(fwd: &mut dyn Forward, ctx: &mut Vec<u32>, prompt: &[u32], go_on: &m
 /// A limit for the reasoning at the start of a reply, as llama.cpp's reasoning budget: after `tokens` tokens of
 /// it the next token is `end`, the token that ends the reasoning, whatever the model would choose.
 pub struct Budget<'a> {
+    /// the token a reply with reasoning begins with; None if it begins inside the reasoning
+    pub start: Option<u32>,
     pub end: u32,
     pub tokens: usize,
     /// True if the bytes of these tokens end inside a character. Then the end waits, for a few tokens at most.
@@ -331,6 +333,9 @@ impl Budget<'_> {
     /// True if the reply so far, `before` then `more`, is all reasoning and has used the budget.
     fn spent(&self, before: &[u32], more: &[u32]) -> bool {
         let n = before.len() + more.len();
+        if self.start.is_some() && before.first().or(more.first()).copied() != self.start {
+            return false;
+        }
         if n < self.tokens || before.contains(&self.end) || more.contains(&self.end) {
             return false;
         }
@@ -356,7 +361,7 @@ pub const DRAFT_MAX: usize = crate::hip::T_MAX - 1;
 /// Decoding after a prompt whose last logits are `logits`, with draft and verify if `draft` is not 0.
 /// `ctx` gets every token the trunk has taken; on return the trunk holds exactly `ctx`.
 /// `on` gets the tokens as they become final, each once, and ends the reply by returning false.
-/// `think`: the reply begins inside the reasoning, which gets a budget.
+/// `think`: the reply has reasoning at its start, which gets a budget.
 pub fn reply(
     fwd: &mut dyn Forward,
     mut logits: Vec<f32>,
@@ -658,7 +663,7 @@ mod budget_tests {
 
     #[test]
     fn the_end_comes_at_the_budget() {
-        let b = Budget { end: 1, tokens: 3, open: &|_| false, message: vec![], at: Default::default() };
+        let b = Budget { start: None, end: 1, tokens: 3, open: &|_| false, message: vec![], at: Default::default() };
         assert_eq!(run(&b, 6), [7, 7, 7, 1, 7, 7]);
     }
 
@@ -666,22 +671,22 @@ mod budget_tests {
     fn the_end_waits_for_a_whole_character() {
         // token 8 opens a character and token 9 closes it
         let open = |t: &[u32]| t.last() == Some(&8);
-        let b = Budget { end: 1, tokens: 2, open: &open, message: vec![], at: Default::default() };
+        let b = Budget { start: None, end: 1, tokens: 2, open: &open, message: vec![], at: Default::default() };
         let mut out = vec![7, 8];
         assert_eq!(b.force(&out, &[]), None);
         out.push(9);
         assert_eq!(b.force(&out, &[]), Some(1));
         // a character that never closes is cut after 4 tokens
-        let b = Budget { end: 1, tokens: 2, open: &|_| true, message: vec![], at: Default::default() };
+        let b = Budget { start: None, end: 1, tokens: 2, open: &|_| true, message: vec![], at: Default::default() };
         assert_eq!(run(&b, 8), [7, 7, 7, 7, 7, 7, 1, 7]);
     }
 
     #[test]
     fn the_message_comes_before_the_end() {
-        let b = Budget { end: 1, tokens: 2, open: &|_| false, message: vec![4, 5], at: Default::default() };
+        let b = Budget { start: None, end: 1, tokens: 2, open: &|_| false, message: vec![4, 5], at: Default::default() };
         assert_eq!(run(&b, 7), [7, 7, 4, 5, 1, 7, 7]);
         // split between tokens before a round and drafted ones
-        let b = Budget { end: 1, tokens: 2, open: &|_| false, message: vec![4, 5], at: Default::default() };
+        let b = Budget { start: None, end: 1, tokens: 2, open: &|_| false, message: vec![4, 5], at: Default::default() };
         assert_eq!(b.force(&[7], &[]), None);
         assert_eq!(b.force(&[7], &[7]), Some(4));
         assert_eq!(b.force(&[7], &[7, 4]), Some(5));
@@ -690,8 +695,18 @@ mod budget_tests {
     }
 
     #[test]
+    fn a_budget_for_reasoning_the_reply_opens_itself() {
+        let b = Budget { start: Some(8), end: 1, tokens: 2, open: &|_| false, message: vec![], at: Default::default() };
+        // no reasoning: no budget
+        assert_eq!(b.force(&[], &[]), None);
+        assert_eq!(b.force(&[5, 5, 5], &[]), None);
+        assert_eq!(b.force(&[], &[8]), None);
+        assert_eq!(b.force(&[8], &[5]), Some(1));
+    }
+
+    #[test]
     fn reasoning_that_ended_gets_nothing() {
-        let b = Budget { end: 1, tokens: 3, open: &|_| false, message: vec![4], at: Default::default() };
+        let b = Budget { start: None, end: 1, tokens: 3, open: &|_| false, message: vec![4], at: Default::default() };
         assert_eq!(b.force(&[7, 1, 7, 7], &[]), None);
     }
 }

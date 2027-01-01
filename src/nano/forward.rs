@@ -1,9 +1,10 @@
-//! Mistral 5 Nano's forward pass on the card: steps of up to `T_MAX` tokens, of which each can be taken back. Text
-//! only, without the draft block. A read goes in steps too. The generator does not use it yet.
+//! Mistral 5 Nano's forward pass on the card: steps of up to `T_MAX` tokens, of which each can be taken back, and reads
+//! of many. Text only, without the draft block.
 
 use crate::bank::Banks;
-use crate::forward::{Forward, Step};
-use crate::hip::{DevBuf, Gpu, NaKernels, PartIn, NS_STREAMS, NS_WIDTH, NX_EXPERTS, T_MAX};
+use crate::forward::{Forward, Kept, OnCard, Step};
+use crate::hip::{DevBuf, Gpu, NaKernels, PartIn, NA_HEAD, NA_IDX, NS_STREAMS, NS_WIDTH, NX_EXPERTS, T_MAX, WIDE_MAX};
+use crate::memory::Memory;
 use crate::nano::gpu_attention::{AttnWeights, AttnWork, GpuAttention};
 use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, EXPERT_BYTES};
 use crate::nano::gpu_gdp::{GdpLayerKernels, GdpWeights, GdpWork, GpuGdp};
@@ -35,7 +36,7 @@ struct Shared {
     attn: AttnWork,
     plain: PlainWork,
     experts: FfnWork,
-    /// the streams of a step's tokens: [T_MAX][NS_STREAMS][NS_WIDTH]
+    /// the streams of a launch's tokens: [WIDE_MAX][NS_STREAMS][NS_WIDTH]
     res: DevBuf<f32>,
     x: PartIn,
     /// the input of the layer's experts, made before its mixer runs
@@ -44,17 +45,36 @@ struct Shared {
     logits: DevBuf<f32>,
 }
 
+/// A launch takes up to `WIDE_MAX` tokens, and the work buffers hold as many. Experts outside the bank a read can hold at a
+/// time while it is no longer than that:
+const SCRATCH: usize = 32;
+/// In a longer read the scratch area has a slot for each expert of a layer the bank has none for, and so many more: a layer
+/// may have fewer slots than the average.
+const SCRATCH_SPARE: usize = 8;
+/// The most tokens the experts take at a time in a long read.
+const FFN_STEP: usize = 2048;
+/// The most tokens of a read, if nothing else is asked for.
+const LONG_MAX: usize = 16384;
+
+/// What `keep` copies. The rows in the attention caches stay where they are.
+struct Carried {
+    state: Vec<Vec<f32>>,
+}
+
 pub struct NanoForward<'a> {
     gpu: Gpu,
     streams: GpuStreams,
     table: Table<'a>,
     layers: Vec<Layer<'a>>,
-    banks: Banks,
+    mem: Memory,
     ram: Option<RamExperts<'a>>,
     /// a step gives RAM back; not once `resize_ram` was used
     watch_ram: bool,
     shared: Shared,
     n_vocab: usize,
+    /// experts per token
+    top: usize,
+    long_cap: usize,
     /// tokens taken so far, and how many of the last ones can still be taken back
     n: usize,
     undo: usize,
@@ -65,18 +85,29 @@ impl<'a> NanoForward<'a> {
     /// most bytes of page-locked RAM for the others, and how much stays free for other programs; None if they are copied
     /// from the file's mapping when they are chosen.
     pub fn new(m: &Nano<'a>, n_ctx: usize, n_slots: usize, ram: Option<(usize, usize)>) -> Result<NanoForward<'a>, String> {
+        NanoForward::build(m, n_ctx, n_slots, ram, None)
+    }
+
+    /// As `new`, but with as many slots as fit in `budget` bytes of device buffers next to the context so far. `n_ctx` is the
+    /// most tokens the context may reach.
+    pub fn new_elastic(m: &Nano<'a>, n_ctx: usize, budget: usize, ram: Option<(usize, usize)>) -> Result<NanoForward<'a>, String> {
+        NanoForward::build(m, n_ctx, 1, ram, Some(budget))
+    }
+
+    fn build(m: &Nano<'a>, n_ctx: usize, n_slots: usize, ram: Option<(usize, usize)>, budget: Option<usize>) -> Result<NanoForward<'a>, String> {
         let (gpu, s) = (Gpu::new()?, &m.s);
         let top = s.n_expert_used;
         // the bank counts only the layers that have experts
         let n_routed = s.ff_exp.iter().filter(|w| **w > 0).count();
-        let banks = Banks::new(&gpu, &vec![EXPERT_BYTES; n_routed], n_slots, NX_EXPERTS, T_MAX * top, false, false)?;
+        let banks = Banks::new(&gpu, &vec![EXPERT_BYTES; n_routed], n_slots, NX_EXPERTS, T_MAX * top, false, budget.is_some())?;
+        let cap = Memory::first_ctx(budget.is_some(), n_ctx);
         let mut layers = Vec::with_capacity(s.n_layer);
         let (mut place, mut experts) = (0, Vec::new());
         for il in 0..s.n_layer {
             let mixer = if s.recurrent[il] {
                 Mixer::Gdp(GpuGdp::new(&gpu, &GdpWeights::of(m, il)?)?)
             } else {
-                Mixer::Attention(GpuAttention::new(&gpu, &AttnWeights::of(m, il)?, n_ctx)?)
+                Mixer::Attention(GpuAttention::new(&gpu, &AttnWeights::of(m, il)?, cap)?)
             };
             let ffn = if s.ff_exp[il] > 0 {
                 place += 1;
@@ -94,14 +125,14 @@ impl<'a> NanoForward<'a> {
             k_gdp: GdpLayerKernels::new(&gpu)?,
             k_attn: NaKernels::new(&gpu)?,
             k_ffn: FfnKernels::new(&gpu)?,
-            gdp: GdpWork::new(&gpu, T_MAX)?,
-            attn: AttnWork::new(&gpu, T_MAX, s.idx_top_k, n_ctx)?,
-            plain: PlainWork::new(&gpu, T_MAX, s.ff.iter().copied().max().unwrap_or(0))?,
-            experts: FfnWork::new(&gpu, T_MAX, top, None)?,
-            res: gpu.alloc(T_MAX * NS_STREAMS * NS_WIDTH)?,
-            x: PartIn::new(&gpu, T_MAX)?,
-            routed: PartIn::new(&gpu, T_MAX)?,
-            ids: gpu.alloc(T_MAX)?,
+            gdp: GdpWork::new(&gpu, WIDE_MAX)?,
+            attn: AttnWork::new(&gpu, WIDE_MAX, s.idx_top_k, n_ctx)?,
+            plain: PlainWork::new(&gpu, WIDE_MAX, s.ff.iter().copied().max().unwrap_or(0))?,
+            experts: FfnWork::new(&gpu, WIDE_MAX, top, ram.map(|_| SCRATCH))?,
+            res: gpu.alloc(WIDE_MAX * NS_STREAMS * NS_WIDTH)?,
+            x: PartIn::new(&gpu, WIDE_MAX)?,
+            routed: PartIn::new(&gpu, WIDE_MAX)?,
+            ids: gpu.alloc(WIDE_MAX)?,
             logits: gpu.alloc(T_MAX * s.n_vocab)?,
         };
         let ram = match ram {
@@ -110,26 +141,24 @@ impl<'a> NanoForward<'a> {
         };
         Ok(NanoForward {
             streams: GpuStreams::new(&gpu, m)?,
-            table: Table::on_host(&gpu, m, T_MAX)?,
+            table: Table::on_host(&gpu, m, WIDE_MAX)?,
             layers,
-            banks,
+            mem: Memory::new(banks, n_routed, budget, n_ctx),
             ram,
             watch_ram: true,
             shared,
             n_vocab: s.n_vocab,
+            top,
+            long_cap: LONG_MAX,
             n: 0,
             undo: 0,
             gpu,
         })
     }
 
-    pub fn gpu(&self) -> &Gpu {
-        &self.gpu
-    }
-
     /// Experts copied to the card so far.
     pub fn uploads(&self) -> usize {
-        self.banks.uploads()
+        self.mem.banks.uploads()
     }
 
     /// The experts in page-locked RAM, if there are any.
@@ -152,6 +181,142 @@ impl<'a> NanoForward<'a> {
     pub fn len(&self) -> usize {
         self.n
     }
+
+    fn attention(&mut self) -> impl Iterator<Item = &mut GpuAttention> + use<'_, 'a> {
+        self.layers.iter_mut().filter_map(|l| if let Mixer::Attention(a) = &mut l.mixer { Some(a) } else { None })
+    }
+
+    /// The history and the state of each recurrent layer.
+    fn carried(&self) -> impl Iterator<Item = &DevBuf<f32>> + use<'_, 'a> {
+        self.layers.iter().filter_map(|l| if let Mixer::Gdp(g) = &l.mixer { Some(g.carried()) } else { None }).flatten()
+    }
+
+    fn set_cap(&mut self, cap: usize) -> Result<(), String> {
+        let Self { gpu, layers, .. } = self;
+        for l in layers {
+            if let Mixer::Attention(a) = &mut l.mixer {
+                a.set_cap(gpu, cap)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// With elastic memory: the attention caches get room for `need` tokens, and the bank what they leave.
+    fn fit(&mut self, need: usize) -> Result<(), String> {
+        let Some(max_ctx) = self.mem.max_ctx() else { return Ok(()) };
+        let (mut cap, mut n) = (max_ctx, 0);
+        for a in self.attention() {
+            (cap, n) = (a.cap(), n + 1);
+        }
+        if let Some(new) = self.mem.next_ctx(need, cap)? {
+            let (all, largest) = GpuAttention::cap_bytes(new);
+            // a cache is copied into its larger self, so the largest one is there twice for a moment
+            if !self.mem.make_room(&self.gpu, n * (all - GpuAttention::cap_bytes(cap).0) + largest)? {
+                return Err(format!("no device memory left for a context of {new} tokens"));
+            }
+            self.set_cap(new)?;
+        } else if self.mem.is_settled() {
+            return Ok(());
+        }
+        self.mem.settle(&self.gpu)
+    }
+
+    /// For a read of `t` tokens: a place in the scratch area for all of a layer's missing experts, and room for the experts to
+    /// take more tokens at a time than the mixers, their inputs included, as far as the bank can give it up. Returns how many they take.
+    fn grow_experts(&mut self, t: usize) -> Result<usize, String> {
+        let Some(target) = self.mem.target() else { return Ok(WIDE_MAX) };
+        let most = std::env::var("ELBOW_FFN_STEP").ok().and_then(|v| v.parse().ok()).unwrap_or(FFN_STEP);
+        let mut step = t.min(most).div_ceil(WIDE_MAX).max(1) * WIDE_MAX;
+        // the buffers that are there make way first
+        self.shared.experts = FfnWork::new(&self.gpu, 1, self.top, None)?;
+        loop {
+            let mut slots = (NX_EXPERTS.saturating_sub(self.mem.slots()) + SCRATCH_SPARE).min(NX_EXPERTS);
+            let fits = |slots: usize| crate::hip::allocated() + step * (FfnWork::token_bytes(self.top) + 2 * PartIn::BYTES) + slots * EXPERT_BYTES <= target;
+            while !fits(slots) && self.mem.banks.drop_chunk(&self.gpu)? {
+                slots = (slots + 1).min(NX_EXPERTS);
+            }
+            if fits(slots) || step == WIDE_MAX {
+                let slots = if fits(slots) { slots } else { SCRATCH };
+                self.shared.experts = FfnWork::new(&self.gpu, step, self.top, Some(slots))?;
+                return Ok(step);
+            }
+            step = (step / 2).div_ceil(WIDE_MAX) * WIDE_MAX;
+        }
+    }
+
+    /// All of `tokens` through one layer, the mixer `WIDE_MAX` at a time, before the next layer starts: so a layer's experts
+    /// are copied once. The bits are those of steps.
+    fn read_layers(&mut self, tokens: &[u32]) -> Result<(), String> {
+        let (t, wide) = (tokens.len(), NS_STREAMS * NS_WIDTH);
+        let chunks: Vec<(usize, usize)> = (0..t).step_by(WIDE_MAX).map(|c| (c, WIDE_MAX.min(t - c))).collect();
+        // for the time of the read: the streams of all tokens, what the last part made of them, and the experts' inputs
+        let (mut all, mut step) = (None, WIDE_MAX);
+        if chunks.len() > 1 {
+            self.mem.make_room(&self.gpu, 4 * t * (wide + NS_WIDTH))?;
+            let (res, made) = (self.gpu.alloc::<f32>(t * wide)?, self.gpu.alloc::<f32>(t * NS_WIDTH)?);
+            step = self.grow_experts(t)?;
+            all = Some((res, made, PartIn::new(&self.gpu, step)?, PartIn::new(&self.gpu, step)?));
+        }
+        let Self { gpu, streams, table, layers, mem, ram, watch_ram, shared: w, .. } = self;
+        let res_of = |c: usize, tc: usize| all.as_ref().map_or(w.res.slice(0, tc * wide), |a| a.0.slice(c * wide, tc * wide));
+        for &(c, tc) in &chunks {
+            streams.embd(gpu, table, &tokens[c..c + tc], &w.ids, &res_of(c, tc))?;
+        }
+        // what the last part made of a chunk; of several it is a copy in `all`, as they share the work buffers
+        let keep = |c: usize, out: DevBuf<f32>| match &all {
+            Some(a) => {
+                let kept = a.1.slice(c * NS_WIDTH, out.len());
+                gpu.copy(&out, &kept)?;
+                Ok::<_, String>(kept)
+            }
+            None => Ok(out),
+        };
+        let (x_exp, routed) = all.as_ref().map_or((&w.x, &w.routed), |a| (&a.2, &a.3));
+        let mut part = 0;
+        let mut made: Vec<Option<DevBuf<f32>>> = chunks.iter().map(|_| None).collect();
+        for layer in layers.iter_mut() {
+            for (group, made) in chunks.chunks(step / WIDE_MAX).zip(made.chunks_mut(step / WIDE_MAX)) {
+                let (first, tg) = (group[0].0, group.iter().map(|g| g.1).sum::<usize>());
+                for (&(c, tc), made) in group.iter().zip(made.iter_mut()) {
+                    mem.give_back(gpu, false)?;
+                    if let Some(ram) = ram.as_mut().filter(|_| *watch_ram) {
+                        ram.give_back(gpu)?;
+                    }
+                    let (res, routed) = (res_of(c, tc), routed.slice(c - first, tc));
+                    streams.pass(gpu, part, &res, made.as_ref(), &w.x, &routed)?;
+                    let out = match &mut layer.mixer {
+                        Mixer::Gdp(l) => l.run_wide(gpu, &w.k_gdp, &w.x, tc, &w.gdp)?,
+                        Mixer::Attention(l) => l.run(gpu, &w.k_attn, &w.x, tc, &w.attn)?,
+                    };
+                    match &layer.ffn {
+                        None => *made = Some(keep(c, out)?),
+                        Some(FeedForward::Plain(l)) => {
+                            streams.pass(gpu, part + 1, &res, Some(&out), &w.x, &routed)?;
+                            *made = Some(keep(c, l.run(gpu, &w.k_ffn, &w.x, tc, &w.plain)?)?);
+                        }
+                        Some(FeedForward::Experts(_)) => streams.pass(gpu, part + 1, &res, Some(&out), &x_exp.slice(c - first, tc), &routed)?,
+                    }
+                }
+                if let Some(FeedForward::Experts(l)) = &mut layer.ffn {
+                    let out = l.run_wide(gpu, &w.k_ffn, x_exp, routed, tg, &mut w.experts, ram.as_mut())?.0;
+                    for (&(c, tc), made) in group.iter().zip(made) {
+                        *made = Some(keep(c, out.slice((c - first) * NS_WIDTH, tc * NS_WIDTH))?);
+                    }
+                }
+            }
+            part += 1 + layer.ffn.is_some() as usize;
+        }
+        // the launches so far read `all`; nothing of the last part is carried on
+        gpu.sync()
+    }
+
+    /// The experts' buffers as steps and short reads use them.
+    fn small_experts(&mut self) -> Result<(), String> {
+        self.gpu.sync()?;
+        self.shared.experts = FfnWork::new(&self.gpu, 1, self.top, None)?;
+        self.shared.experts = FfnWork::new(&self.gpu, WIDE_MAX, self.top, Some(SCRATCH))?;
+        Ok(())
+    }
 }
 
 impl Forward for NanoForward<'_> {
@@ -165,11 +330,13 @@ impl Forward for NanoForward<'_> {
         if t == 0 || t > T_MAX {
             return Err(format!("a step takes 1 to {T_MAX} tokens"));
         }
+        self.mem.give_back(&self.gpu, true)?;
         if self.watch_ram {
             self.give_back_ram()?;
         }
+        self.fit(self.n + t)?;
         let (gpu, w) = (&self.gpu, &self.shared);
-        self.banks.begin_step()?;
+        self.mem.banks.begin_step()?;
         // a step that fails half way leaves nothing to take back
         self.undo = 0;
         let res = w.res.slice(0, t * NS_STREAMS * NS_WIDTH);
@@ -207,9 +374,36 @@ impl Forward for NanoForward<'_> {
         Ok(logits)
     }
 
+    fn long(&self) -> usize {
+        self.long_cap
+    }
+
+    /// In steps if it is short, or if the experts are not in page-locked RAM.
     fn read(&mut self, tokens: &[u32]) -> Result<(), String> {
-        tokens.chunks(T_MAX).try_for_each(|c| self.step_batch(c, false).map(|_| ()))?;
+        if tokens.len() > self.long_cap {
+            return Err(format!("a read takes at most {} tokens", self.long_cap));
+        }
+        if tokens.len() <= T_MAX || self.ram.is_none() {
+            tokens.chunks(T_MAX).try_for_each(|c| self.step_batch(c, false).map(|_| ()))?;
+            self.undo = 0;
+            return Ok(());
+        }
         self.undo = 0;
+        self.fit(self.n + tokens.len())?;
+        if !self.shared.experts.can_read() {
+            // a read before this one took the buffers along when it failed
+            self.mem.make_room(&self.gpu, SCRATCH * EXPERT_BYTES + WIDE_MAX * FfnWork::token_bytes(self.top))?;
+            self.small_experts()?;
+        }
+        let read = self.read_layers(tokens);
+        if tokens.len() > WIDE_MAX && self.mem.is_elastic() {
+            // the bank takes the room back at the next step
+            let small = self.small_experts();
+            read.and(small)?;
+        } else {
+            read?;
+        }
+        self.n += tokens.len();
         Ok(())
     }
 
@@ -241,6 +435,82 @@ impl Forward for NanoForward<'_> {
             }
         }
         (self.n, self.undo) = (0, 0);
+        // a new pass starts with small caches again, and the bank gets their room at the next step
+        if let Some(max_ctx) = self.mem.max_ctx() {
+            self.mem.start_over();
+            self.set_cap(Memory::first_ctx(true, max_ctx))?;
+        }
         Ok(())
+    }
+
+    fn keep(&self) -> Result<Kept, String> {
+        self.gpu.sync()?;
+        Ok(Kept::new(self.n, Carried { state: self.carried().map(|b| self.gpu.download(b)).collect::<Result<_, _>>()? }))
+    }
+
+    fn restore(&mut self, kept: &Kept) -> Result<(), String> {
+        let (n, k) = (kept.n(), kept.state::<Carried>()?);
+        if n > self.n {
+            return Err("a kept copy is not of this pass".into());
+        }
+        // the kernels launched so far read and write what is replaced
+        self.gpu.sync()?;
+        for (b, h) in self.carried().zip(&k.state) {
+            self.gpu.put(b, h)?;
+        }
+        self.attention().for_each(|a| a.truncate(n));
+        (self.n, self.undo) = (n, 0);
+        Ok(())
+    }
+}
+
+impl OnCard for NanoForward<'_> {
+    fn gpu(&self) -> &Gpu {
+        &self.gpu
+    }
+
+    fn memory(&self) -> &Memory {
+        &self.mem
+    }
+
+    fn share_card(&mut self, reserve: usize) -> Result<bool, String> {
+        self.mem.share(&self.gpu, reserve)
+    }
+
+    fn give_back(&mut self, grow: bool) -> Result<(), String> {
+        self.mem.give_back(&self.gpu, grow)?;
+        if self.watch_ram {
+            self.give_back_ram()?;
+        }
+        Ok(())
+    }
+
+    fn load_draft(&mut self, _n_ctx: usize, _vocab: usize) -> Result<(), String> {
+        Err("the engine has no draft block for this model yet: start it without --draft".into())
+    }
+
+    fn set_long(&mut self, cap: usize) {
+        self.long_cap = cap.max(1);
+    }
+
+    fn state(&self) -> Result<Vec<(String, Vec<f32>)>, String> {
+        self.gpu.sync()?;
+        let mut out = Vec::new();
+        for (il, l) in self.layers.iter().enumerate() {
+            match &l.mixer {
+                Mixer::Gdp(g) => {
+                    let [hist, state] = g.carried();
+                    out.push((format!("layer {il} history"), self.gpu.download(hist)?));
+                    out.push((format!("layer {il} state"), self.gpu.download(state)?));
+                }
+                Mixer::Attention(a) => {
+                    for (name, rows, width) in [("keys", &a.rows.k, NA_HEAD), ("values", &a.rows.v, NA_HEAD), ("indexer", &a.rows.idx, NA_IDX)] {
+                        let bits = self.gpu.download(&rows.slice(0, a.len() * width))?;
+                        out.push((format!("layer {il} {name}"), bits.into_iter().map(f32::from).collect()));
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 }

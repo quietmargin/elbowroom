@@ -215,7 +215,7 @@ Its feed-forward parts: 4 plain ones, 28 with experts.
 - Seven faults on every run, each seen in all 4 layers it is tried in.
 - Put into the kernels once, all seen: weights with the choice's bias in them, the activation without its cap, a block's two halves swapped, a read that adds its parts in another order, the experts' sum not normed.
 
-`nano-pass` runs the whole pass, on the same 60 tokens. These are too few to judge accuracy by; that takes a gate of its own.
+`nano-pass` runs the whole pass, on the same 60 tokens. These are too few to judge accuracy by; the gate's figures are [below](#how-near-to-the-exact-result).
 
 | | KL median | worst | same top token |
 |---|--:|--:|--:|
@@ -307,7 +307,39 @@ The whole pass, text only, without drafts, 400 tokens after a prompt of 60. Miss
 
 - **About 50 tokens/s, one run each.** The text is the same with both.
 - Everything but the experts takes 4.5 GiB, with caches for 4,096 tokens.
-- Not run yet: reads in one go. A prompt is read four tokens at a time. A text of 2,100 tokens runs through the whole pass, with the same bits by single tokens, by fours and with tokens taken back; it was not compared with the exact pass.
+
+### Reading its prompts
+
+A prompt goes through layer by layer, as with Qwen4. The mixers take 256 tokens at a time, the experts more, and each expert the bank lacks is copied once per layer and read.
+
+| prompt | experts 256 at a time | 1,024 | 2,048 | 4,096 |
+|--:|--:|--:|--:|--:|
+| 3,448 | | 1,686 | 1,825 | 1,863 |
+| 8,036 | 1,443 | | 2,220 | |
+| 15,254 | | 2,135 | 2,306 | 2,384 |
+| 45,758 | | 1,849 | 1,972 | 2,014 |
+
+- **In tokens/s, through the server, one run each,** `--vram=14256` with all experts in RAM. Prompts of a few hundred tokens: about 600. Before, four tokens at a time, about 57.
+- **2,048 was taken.** 4,096 reads 2 to 3% faster, but its work buffers are larger and come out of the bank's room.
+- **Same bits** as single steps, in reads of 700, 1,050 and 2,098 tokens; in the server also with reads of 4,096 in place of 16,384 tokens, and with the bank's size jumping.
+- While a read lasts, the streams and the last part's output of all its tokens are on the card, 49 KB a token. The bank gives up the room and takes it back at the next step.
+- Replies after a prompt of 8,000 tokens: 56 to 59 tokens/s without drafts.
+- **Card memory outside the engine's buffers:** about 750 MiB, less than the 950 allowed for with Qwen4.
+
+### How near to the exact result
+
+The gate's text in 12 pieces of 4,096 tokens, each begun with `<s>`, 24,564 positions compared, one token at a time. The reference is the pass in 64-bit arithmetic, which was itself compared with Transformers, layer by layer.
+
+| distance from the exact result | mean KL | same top token |
+|---|--:|--:|
+| the exact pass, rounding as llama.cpp does | 0.00160 | 98.4% |
+| the card | 0.00166 | 98.4% |
+
+- **Perplexity** 3.3677 on the card, 3.3662 exact. Standard error of the card's KL: 0.00004.
+- **Qwen4's rule for the limits** would allow a KL of 0.00174 and 97.7%. No limits are set for this model yet.
+- **Rounding costs this model far less than Qwen4,** whose rounded pass is at 0.045.
+- llama.cpp itself was not run on it.
+- The two reference files took 90 minutes each, two pieces at a time, 12 GiB each.
 
 ### Its experts in RAM, given back when programs need it
 
@@ -325,7 +357,16 @@ All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks 
 - **Which experts are rare depends on the subject.** In 16 texts of some 1,000 tokens, each left 26 to 50% of the experts unused, but only 1.2% were used by none. The 30% that the other 15 texts used least got 21% of a text's choices in the median and 39% at worst. So no fixed list decides what goes.
 - **Same bits** with the RAM jumping between 1 and 12 blocks before every step.
 - **A program that takes 12 GiB in bursts** gets them. Least RAM available: 3.8 GiB at 1 GiB/s, 2.9 to 3.3 at 4 to 6 GiB/s in three runs each with the engine kept out of swap (one run at the slower rate).
-- **"Page-locked" memory is not locked.** The runtime backs `hipHostMalloc` with shared memory that the system may swap out (`Locked: 0 kB` in `smaps`). When free RAM ran out in such a burst, with 5 to 6 GiB still counted as available, the card's work stood still for 5 to 10 s. Our reading: the system tries to swap the blocks out and the driver stops the queue each time. With swap off for the engine alone (`systemd-run --user --scope -p MemorySwapMax=0`) the longest pause in a burst was 0.6 s, and 0.3 at 1 GiB/s. One pause of 2 s later in a run is not explained. Qwen4's experts are held in the same kind of memory; this was not tried with it.
+- **"Page-locked" memory is not locked.** The runtime backs `hipHostMalloc` with shared memory that the system may swap out (`Locked: 0 kB` in `smaps`). When free RAM ran out in such a burst, with 5 to 6 GiB still counted as available, the card's work stood still for 5 to 10 s. Our reading: the system tries to swap the blocks out and the driver stops the queue each time. With swap off for the engine alone (`systemd-run --user --scope -p MemorySwapMax=0`) the longest pause in a burst was 0.6 s, and 0.3 at 1 GiB/s. One pause of 2 s later in a run is not explained. 
+- **Qwen4 has the same pauses, shorter.** Q6, a reply running while another program three times took RAM until about 3 GiB were available, two runs each:
+
+| | tokens/s | longest pause | all long pauses |
+|---|--:|--:|--:|
+| nothing else running | about 119 | | |
+| as it is | 85 and 97 | 7.3 and 2.7 s | 9.6 and 5.2 s |
+| swap off for the engine | 103 and 104 | 2.3 and 2.3 s | 2.8 and 2.9 s |
+
+- **An idle server gives RAM back too.** A program that took 5 GiB in 3 s: 3.9 GiB still available at the lowest, about 15 ms a block. The engine had its blocks back 40 s after the program ended.
 
 ## Traps in measuring
 

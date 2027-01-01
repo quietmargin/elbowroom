@@ -77,6 +77,9 @@ struct Ffn<'a> {
     experts: Option<Experts<'a>>,
 }
 
+/// Threads for what comes after the last layer: the product with the vocabulary is the largest there is.
+const LAST: usize = 16;
+
 struct Layer<'a> {
     read: Read,
     write: Write,
@@ -213,15 +216,22 @@ impl<'a> Nano<'a> {
     }
 
     /// Runs the first `n_layers` layers for tokens from the start of a sequence; `step` takes a layer and one token's
-    /// streams on, and what it returns comes back as [layer][token].
-    fn run_layers<T: Send>(&self, tokens: &[u32], n_layers: usize, step: impl Fn(&mut Layer, &mut [f64]) -> T + Sync) -> Result<Vec<Vec<T>>, String> {
+    /// streams on, and what it returns comes back as [layer][token]. `last` gets each token's place and its streams after the
+    /// last of these layers, in any order and from several threads.
+    fn run_layers<T: Send>(
+        &self,
+        tokens: &[u32],
+        n_layers: usize,
+        step: impl Fn(&mut Layer, &mut [f64]) -> T + Sync,
+        last: impl Fn(usize, &[f64]) + Sync,
+    ) -> Result<Vec<Vec<T>>, String> {
         let s = &self.s;
         let table = self.q8("token_embd.weight", s.n_embd, s.n_vocab)?;
         if tokens.iter().any(|t| *t as usize >= s.n_vocab) {
             return Err("a token id beyond the vocabulary".into());
         }
         let mut layers = (0..s.n_layer.min(n_layers)).map(|il| self.layer(il)).collect::<Result<Vec<_>, _>>()?;
-        let step = &step;
+        let (step, last) = (&step, &last);
         Ok(std::thread::scope(|scope| {
             // a thread per layer, each handing its streams to the next
             let (first, mut from) = std::sync::mpsc::sync_channel::<Vec<f64>>(2);
@@ -246,8 +256,18 @@ impl<'a> Nano<'a> {
                     kept
                 }));
             }
-            // takes the streams after the last layer off the line, so that it never fills
-            from.into_iter().for_each(drop);
+            // takes the streams after the last layer off the line
+            let line = std::sync::Mutex::new(from.into_iter().enumerate());
+            std::thread::scope(|ends| {
+                for _ in 0..LAST {
+                    ends.spawn(|| loop {
+                        // the lock is let go before the work
+                        let next = line.lock().unwrap().next();
+                        let Some((i, streams)) = next else { break };
+                        last(i, &streams);
+                    });
+                }
+            });
             running.into_iter().map(|r| r.join().expect("a layer of the exact pass")).collect()
         }))
     }
@@ -257,20 +277,45 @@ impl<'a> Nano<'a> {
     pub fn trace(&self, rounding: Rounding, tokens: &[u32], n_layers: usize) -> Result<Vec<Vec<(Vec<f64>, Seen)>>, String> {
         // with few layers their threads leave cores idle
         let math = Math { rounding, spread: n_layers < 8 };
-        self.run_layers(tokens, n_layers, |layer, streams| {
-            let seen = layer.step(&self.s, math, streams, None);
-            (streams.to_vec(), seen)
-        })
+        self.run_layers(
+            tokens,
+            n_layers,
+            |layer, streams| {
+                let seen = layer.step(&self.s, math, streams, None);
+                (streams.to_vec(), seen)
+            },
+            |_, _| (),
+        )
+    }
+
+    /// Gives the logits of the tokens from `first` on to `keep`, in any order and from several threads.
+    pub fn logits(&self, rounding: Rounding, tokens: &[u32], first: usize, keep: impl Fn(usize, &[f64]) + Sync) -> Result<(), String> {
+        let math = Math { rounding, spread: false };
+        let (read, output) = (self.read("hc_head_read", "output_norm")?, self.q8("output.weight", self.s.n_embd, self.s.n_vocab)?);
+        let step = |layer: &mut Layer, streams: &mut [f64]| {
+            layer.step(&self.s, math, streams, None);
+        };
+        self.run_layers(tokens, self.s.n_layer, step, |i, streams| {
+            if i >= first {
+                keep(i, &math.mv_q8(&output, &read.of(&self.s, streams)));
+            }
+        })?;
+        Ok(())
     }
 
     /// Every part of every layer for tokens from the start of a sequence, [part][token], the parts in the order they run.
     pub fn parts(&self, rounding: Rounding, tokens: &[u32]) -> Result<Vec<Vec<PartIo>>, String> {
         let math = Math { rounding, spread: false };
-        let layers = self.run_layers(tokens, self.s.n_layer, |layer, streams| {
-            let mut io = Vec::new();
-            layer.step(&self.s, math, streams, Some(&mut io));
-            io
-        })?;
+        let layers = self.run_layers(
+            tokens,
+            self.s.n_layer,
+            |layer, streams| {
+                let mut io = Vec::new();
+                layer.step(&self.s, math, streams, Some(&mut io));
+                io
+            },
+            |_, _| (),
+        )?;
         // [layer][token][part] to [part][token]
         let mut out = Vec::new();
         for layer in layers {

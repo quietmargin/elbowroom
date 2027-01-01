@@ -46,13 +46,14 @@ What is the same for every model stands on one side of a line, and each model on
 
 - **Shared:** the server, the reply loop with its drafts, sampling, the card memory, the expert bank, the products and the other wrappers around the card.
 - **The line** is two traits in `src/forward.rs`. `Forward` is one sequence: step, read, draft, take tokens back, keep a copy and return to it. `OnCard` adds what the card brings along: sharing its memory, images, and a look at the state for checks.
+- **A second, smaller line** is in `src/chat_form.rs`: `ChatForm` writes a conversation the way the model was trained on and says how its reasoning starts and ends, `ReplyForm` takes a reply apart into reasoning, text and tool calls.
 - **Of the model:** its weights, layers and state, the kernels it launches and in which order, how it reads a long prompt, and the exact pass its results are measured by.
 
 The line goes around the whole model, not around its layers. Kernels are launched together across the parts of a layer and from one layer to the next, and a common "layer" would forbid that. It is crossed once per step, so it costs nothing that can be measured.
 
 Two models share code where the arithmetic is the same: one source, compiled for each shape. Where sharing would put a choice into a hot loop, or would change the kernels of a model that is done, the code is copied instead.
 
-`src/models.rs` picks the model by the file's architecture. Qwen4 is the only one that runs so far, and its prompt format and the taking apart of its replies (`template.rs`, `output.rs`, the names of its special tokens in `server.rs`) still sit on the shared side. The shared side can be tested without a card or a model: the tests in `src/generate.rs` run the reply loop on a rule that stands in for one.
+`src/models.rs` picks the model by the file's architecture. Mistral 5 Nano runs in the server too, text only and without drafts. The shared side can be tested without a card or a model: the tests in `src/generate.rs` run the reply loop on a rule that stands in for one.
 
 ## The source
 
@@ -75,6 +76,7 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/qwen4/gpu_*.rs` | its layers on the card |
 | `src/qwen4/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels; `host.rs` is the pass over them |
 | `src/qwen4/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
-| `src/nano/` | Mistral 5 Nano, not in the server yet: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, the layers on the card in `gpu_*.rs`, the pass over them in `forward.rs` |
-| `src/server.rs`, `template.rs`, `output.rs` | the chat server, the prompt, the reply taken apart |
+| `src/nano/` | Mistral 5 Nano, text only and without drafts so far: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, the layers on the card in `gpu_*.rs`, the pass over them in `forward.rs`, its chats in `chat.rs` and `reply.rs` |
+| `src/chat_form.rs` | what the server asks of a model's way of writing chats; Qwen4's is in `src/qwen4/chat.rs` and `reply.rs` |
+| `src/server.rs`, `template.rs`, `output.rs` | the chat server, the request read, the parts of a reply |
 | `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

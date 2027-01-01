@@ -18,9 +18,18 @@ pub struct PartIn {
 }
 
 impl PartIn {
+    /// of one token
+    pub const BYTES: usize = NS_WIDTH * 5 + NS_WIDTH / 8;
+
     pub fn new(gpu: &Gpu, n_tok: usize) -> Result<PartIn, String> {
         let n = n_tok * NS_WIDTH;
         Ok(PartIn { x: gpu.alloc(n)?, q: gpu.alloc(n)?, d: gpu.alloc(n / 32)? })
+    }
+
+    /// The input of `n_tok` tokens from token `first` on, a view.
+    pub fn slice(&self, first: usize, n_tok: usize) -> PartIn {
+        let (at, n) = (first * NS_WIDTH, n_tok * NS_WIDTH);
+        PartIn { x: self.x.slice(at, n), q: self.q.slice(at, n), d: self.d.slice(at / 32, n / 32) }
     }
 }
 
