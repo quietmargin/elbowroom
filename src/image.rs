@@ -135,6 +135,15 @@ impl Prep {
 /// A PNG or JPEG file to pixels. Alpha is dropped and gray becomes three equal channels, as stb_image does
 /// when llama.cpp asks it for 3 channels.
 pub fn decode(data: &[u8]) -> Result<Rgb, String> {
+    decoded(data, false)
+}
+
+/// `decode`, but what is transparent shows white behind it, as Mistral's library has it.
+pub fn decode_on_white(data: &[u8]) -> Result<Rgb, String> {
+    decoded(data, true)
+}
+
+fn decoded(data: &[u8], on_white: bool) -> Result<Rgb, String> {
     let checked = |w: usize, h: usize| match w.checked_mul(h) {
         Some(n) if n > 0 && n <= MAX_SOURCE_PIXELS => Ok(()),
         _ => Err(format!("an image of {w} x {h} pixels is not read")),
@@ -166,9 +175,10 @@ pub fn decode(data: &[u8]) -> Result<Rgb, String> {
         }
         let mut px = Vec::with_capacity(w * h * 3);
         for p in buf[..w * h * n].chunks_exact(n) {
-            match n {
-                1 | 2 => px.extend([p[0], p[0], p[0]]),
-                _ => px.extend(&p[..3]),
+            let rgb = if n < 3 { [p[0]; 3] } else { [p[0], p[1], p[2]] };
+            match p[n - 1] as u32 {
+                a if on_white && n % 2 == 0 => px.extend(rgb.map(|v| ((v as u32 * a + 255 * (255 - a) + 127) / 255) as u8)),
+                _ => px.extend(rgb),
             }
         }
         Ok(Rgb { w, h, px })

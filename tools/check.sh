@@ -67,6 +67,8 @@ if [ "$quant" = nano-q4 ]; then
   if [ -z "$DRAFT_MODEL" ]; then for f in "$(dirname "$MODEL")"/mtp-*.gguf; do [ ! -f "$f" ] || DRAFT_MODEL=$f; done; fi
   case "$what" in quick|speed|soak) [ -f "$DRAFT_MODEL" ] || die "no draft block (mtp-*.gguf) next to the model: python3 tools/model.py download --quant=nano-q4 <its folder> fetches it" ;; esac
   draft+=("--draft-model=$DRAFT_MODEL")
+  # its image encoder, if it is there
+  encoder=''; for f in "$(dirname "$MODEL")"/mmproj-*.gguf; do [ ! -f "$f" ] || encoder=$f; done
   # experts in page-locked RAM, as in the server: as many as fit, up to all of them
   ram=--ram=46000
   case "$what" in quick|exact) what=nano-$what ;; esac
@@ -107,7 +109,11 @@ case "$what" in
     r=0; "$E" nano-pass "$MODEL" ref/check/exact.ids "$vram" $ram > ref/check/exact.log 2>&1 || r=1
     grep -E '^(the card|the exact pass) ' ref/check/exact.log || true
     result $r "the whole pass near the exact result, $quant"
-    [ $failed = 0 ] || die "the logs are ref/check/parts.log and ref/check/exact.log"
+    if [ -n "$encoder" ]; then
+      r=0; "$E" check-nano-vision "$encoder" tests/images/rectangle.png --gpu > ref/check/vision.log 2>&1 || r=1
+      result $r "every part of the image encoder against the exact result"
+    fi
+    [ $failed = 0 ] || die "the logs are parts.log, exact.log and vision.log in ref/check/"
     ;;
   quick)
     out=ref/check; mkdir -p "$out"

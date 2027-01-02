@@ -119,7 +119,7 @@ impl<'a> Weights<'a> {
     pub fn image_prep(&self, file: &Gguf) -> Result<Box<dyn Prepare>, String> {
         Ok(match self {
             Weights::Qwen4(_) => Box::new(crate::image::Prep::from_gguf(file)?),
-            Weights::Nano(_) => return Err("the engine takes no images for this model yet: start it without --mmproj".into()),
+            Weights::Nano(_) => Box::new(nano::vision::Vision::open(file)?.prep),
         })
     }
 

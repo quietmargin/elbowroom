@@ -365,7 +365,7 @@ impl<'a> RamExperts<'a> {
 }
 
 /// Splits `work` among up to `most` threads. One piece needs none.
-fn in_threads<T: Send>(work: &mut [T], most: usize, run: impl Fn(&mut [T]) -> Result<(), String> + Sync) -> Result<(), String> {
+pub fn in_threads<T: Send>(work: &mut [T], most: usize, run: impl Fn(&mut [T]) -> Result<(), String> + Sync) -> Result<(), String> {
     if work.len() < 2 {
         return run(work);
     }

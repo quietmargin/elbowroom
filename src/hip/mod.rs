@@ -29,9 +29,11 @@ mod nano_attention;
 mod nano_experts;
 mod nano_gdp;
 mod nano_streams;
+mod nano_vision;
 mod products;
 mod vision;
 
+pub use args::Plain;
 pub use bench::{bench_free, bench_launch, bench_merge, bench_mv, bench_overlap, bench_q6, selftest};
 pub use expert_products::{mvw_q6_name, MVS_MIN};
 pub use hc::LayerOut;
@@ -40,6 +42,7 @@ pub use nano_attention::*;
 pub use nano_experts::*;
 pub use nano_gdp::*;
 pub use nano_streams::{PartIn, NS_STREAMS, NS_WEIGHTS, NS_WIDTH};
+pub use nano_vision::*;
 pub use products::{regroup, regroup_glu};
 
 use args::{Arg, Param, MAX_ARGS, SIGNATURES};

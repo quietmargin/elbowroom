@@ -18,3 +18,4 @@
 #include "nano_gdp.hip"
 #include "nano_attention.hip"
 #include "nano_experts.hip"
+#include "nano_vision.hip"

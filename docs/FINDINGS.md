@@ -567,6 +567,13 @@ All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks 
 - **Blocks made of 2 MiB pages are stopped for less. Tried, not built in.** The system leaves a page alone that is already as large as the one it wants. With the blocks in memory of our own (`mmap`, `MADV_HUGEPAGE`, `hipHostRegister`) the card was stopped for 1.4, 1.4, 2.4 and 4.3 s the first time after a start, and for 0 to 0.25 s later. Same replies, same speed (73.7 and 73.9 tokens/s). About a fifth of the blocks still got small pages. `MADV_COLLAPSE` failed for those, and taking all blocks before filling them changed little.
 - **An idle server gives RAM back too.** A program that took 5 GiB in 3 s: 3.9 GiB still available at the lowest, about 15 ms a block. The engine had its blocks back 40 s after the program ended.
 
+### Its image encoder
+
+Pixtral's form: patches of 14 x 14 pixels, 30 layers of width 2,048, every patch sees every other, then 2 x 2 patches become one row for the model, with a break row after each line of the grid. `check-nano-vision`.
+
+- **Two encoders that are both right end far apart.** Given the same input, every part agrees within 3e-4 with llama.cpp's on the processor, and within 1.3e-3 on the card. Over 30 layers such differences grow: at the end llama.cpp is 1.1% away from 64-bit arithmetic for an image of 17 rows and 17% for one of 383 rows, the card 1.5% and 8% from that arithmetic with llama.cpp's roundings. So a check has to take each part alone; the distance at the end says little.
+- **Time on the card**, without loading the weights: 23 ms for 17 rows, 0.29 s for 383, 0.49 s for 649, 3.4 s for the largest image (3,079 rows, 12,100 patches), which takes 885 MiB besides the weights' 3.4 GB.
+
 ### Only the columns that are needed
 
 After the activation and its rounding, 86% of the values that go into an expert's second matrix are zero (three replies of 500 tokens: code, prose, reasoning). One token needs 572 of the 4,096 columns of an expert, the tokens of a step of four together 756. So the card keeps only the first matrix of an expert and the scales of the second. The second lies in page-locked RAM by column, and `elb_mxs_down_cols` reads the columns it needs at every use and multiplies while they arrive. There are 169 slots a layer where there were 89, and experts are copied 35 times a token instead of 77.

@@ -30,7 +30,7 @@ tools/check.sh gate <base file>          # the same figures against llama.cpp, f
 
 Run `quick` before every pull request, and `exact` and `speed` as well if you touched the forward pass or a kernel. Stop the server first: two copies do not fit on one card.
 
-**With Mistral 5 Nano,** `quick` also checks drafts and conversations saved to RAM, and has no image. It takes about seven minutes, most of them for 2,304 tokens that go through in steps, in reads, with drafts taken back and with changing RAM, all to the same bits. `exact` compares every part and then the whole pass with 64-bit arithmetic, against fixed limits, as there are no figures of llama.cpp for this model. The model is the one that `MODEL` in `elbowroom.conf` names, so a change to code that both share needs `quick` twice, once with each.
+**With Mistral 5 Nano,** `quick` also checks drafts and conversations saved to RAM, and has no image. `exact` checks the image encoder if `mmproj-BF16.gguf` is next to the model. It takes about seven minutes, most of them for 2,304 tokens that go through in steps, in reads, with drafts taken back and with changing RAM, all to the same bits. `exact` compares every part and then the whole pass with 64-bit arithmetic, against fixed limits, as there are no figures of llama.cpp for this model. The model is the one that `MODEL` in `elbowroom.conf` names, so a change to code that both share needs `quick` twice, once with each.
 
 There are two known texts for each quant in `tests/traces/`; `quick` takes those of your model. They were made on `gfx1201`. On another chip a near tie may go the other way, which is no fault by itself; `gate` decides then.
 
@@ -129,6 +129,7 @@ tools/check.sh gate base.bin
 | `check-parts` | the first half of `tools/check.sh exact`: every part of every layer alone, card against 64-bit arithmetic, each given the exact input, so that a small fault in any layer shows. With attention past 2,048 tokens, where the card chooses what to read. Of the draft block only its mixes; not the image encoder |
 | `check-exact` | the second half of `tools/check.sh exact`: the engine and llama.cpp against a pass in 64-bit arithmetic, on a file of `tests/exact/` or on a dump of a prompt with 30 tokens of text or more; fewer give no verdict. Fails if the engine is clearly further from it than llama.cpp. A small fault in a later layer, such as attention, does not show here: `check-parts` is for those |
 | `check-forward`, `check-image` | the whole pass, or a prompt with an image, beside llama.cpp's. They only report the distance, but `check-image --gpu` fails if an image read at once and in steps leaves different bits |
+| `check-nano-vision` | Mistral 5 Nano's image encoder in 64-bit arithmetic beside a dump of llama.cpp's (`tools/dump-vision.cpp`), reported only; with `--gpu` the card beside that arithmetic, which fails if a part is off; with `--gpu --time` only the time |
 | `tools/template-jinja.py`, then `check-template` | the prompts the engine writes, byte for byte beside those of the template in the model file, on `tools/template-cases*.json`. Needs Python's `jinja2`, no card |
 | `bench-launch`, `bench-merge`, `bench-overlap`, `bench-free` | what the card itself costs: a launch, a merge, a copy beside a product, a freed buffer. No model needed |
 

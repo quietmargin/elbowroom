@@ -9,5 +9,7 @@ pub mod gpu_draft;
 pub mod gpu_ffn;
 pub mod gpu_gdp;
 pub mod gpu_streams;
+pub mod gpu_vision;
 pub mod model;
 pub mod reply;
+pub mod vision;

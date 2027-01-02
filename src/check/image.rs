@@ -64,6 +64,137 @@ pub fn check_vision(mmproj: &str, image: &str, dump_dir: &str, rounding: crate::
     Ok(())
 }
 
+/// Mistral 5 Nano's image encoder in 64-bit arithmetic against a dump of llama.cpp's (`tools/dump-vision.cpp`), as `check_vision`.
+pub fn check_nano_vision(mmproj: &str, image: &str, dump_dir: &str, rounding: crate::nano::vision::Rounding, from_dump: bool) -> Result<(), String> {
+    use crate::nano::vision::Vision;
+    let g = Gguf::open(Path::new(mmproj))?;
+    let vis = Vision::open(&g)?;
+    let dump = Dump::open(Path::new(dump_dir))?;
+    let img = crate::image::decode(&std::fs::read(image).map_err(|e| format!("{image}: {e}"))?)?;
+    let (w, h) = vis.prep.target_size(img.w, img.h);
+    println!(
+        "{} x {} to {w} x {h} pixels, {} rows; rounding: {rounding:?}{}",
+        img.w,
+        img.h,
+        vis.prep.rows(w, h),
+        if from_dump { "; every tensor continues from the dump" } else { "" }
+    );
+    println!("{:18} {:>12} {:>12}", "tensor", "rel. RMS", "largest");
+    let mut compared = 0;
+    let mut compare = |name: &str, got: &mut [f64]| -> Result<(), String> {
+        let file = format!("{name}.bin");
+        if !dump.has(&file) {
+            return Ok(());
+        }
+        let want = dump.load(&file, 1)?.data;
+        if want.len() != got.len() {
+            return Err(format!("{name}: {} values, the dump has {}", got.len(), want.len()));
+        }
+        let off = || got.iter().zip(&want).map(|(a, b)| (a - *b as f64).abs());
+        let norm: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum();
+        println!("{name:18} {:12.3e} {:12.3e}", (off().map(|d| d * d).sum::<f64>() / norm.max(1e-30)).sqrt(), off().fold(0.0, f64::max));
+        compared += 1;
+        if from_dump {
+            got.iter_mut().zip(&want).for_each(|(a, b)| *a = *b as f64);
+        }
+        Ok(())
+    };
+    let px = vis.prep.pixels(&img, w, h);
+    // the dump has them channel by channel
+    let mut planes: Vec<f64> = (0..3).flat_map(|c| px.iter().skip(c).step_by(3).map(|v| *v as f64)).collect();
+    compare("inp_raw", &mut planes)?;
+    let mut failed = Ok(());
+    let start = std::time::Instant::now();
+    vis.encode(&px, w, h, rounding, &mut |name, got| {
+        if failed.is_ok() {
+            failed = compare(name, got);
+        }
+    })?;
+    failed?;
+    if compared == 0 {
+        return Err(format!("{dump_dir}: no tensor of the encoder is in the dump"));
+    }
+    println!("{compared} tensors compared, encoded in {:.1} s", start.elapsed().as_secs_f64());
+    Ok(())
+}
+
+/// The largest relative RMS that passes for a piece of Mistral 5 Nano's encoder alone.
+const NANO_PIECE_MAX_RMS: f64 = 0.003;
+
+/// Mistral 5 Nano's image encoder on the card against the one on the host with the same roundings: each piece from the host's
+/// values, which has to agree, then the whole, whose differences this encoder makes larger from layer to layer; and its time.
+/// `time_only` leaves the host out, which takes minutes for a large image.
+pub fn check_nano_vision_gpu(mmproj: &str, image: &str, time_only: bool) -> Result<(), String> {
+    use crate::nano::{gpu_vision::GpuVision, vision};
+    let g = Gpu::new()?;
+    let file = Gguf::open(Path::new(mmproj))?;
+    let vis = vision::Vision::open(&file)?;
+    let img = crate::image::decode(&std::fs::read(image).map_err(|e| format!("{image}: {e}"))?)?;
+    let (w, h) = vis.prep.target_size(img.w, img.h);
+    let px = vis.prep.pixels(&img, w, h);
+    println!("{} x {} to {w} x {h} pixels, {} rows", img.w, img.h, vis.prep.rows(w, h));
+    let on_card = GpuVision::new(&g, &file, &vis)?;
+    println!("{} MiB of card memory while it works, besides the weights", GpuVision::work_bytes(&vis, w, h) >> 20);
+    let mut want = std::collections::HashMap::new();
+    if !time_only {
+        vis.encode(&px, w, h, vision::Rounding::Llama, &mut |name, x| {
+            if ["pre_ln", "attn_out", "ffn_out", "layer_out", "final"].iter().any(|n| name.starts_with(n)) {
+                want.insert(name.to_string(), x.iter().map(|v| *v as f32).collect::<Vec<f32>>());
+            }
+        })?;
+    }
+    let mut worst = (0f64, String::new());
+    for alone in [true, false].into_iter().filter(|_| !time_only) {
+        println!("{}", if alone { "each piece from the host's values:" } else { "the whole encoder:" });
+        on_card.encode(
+            &g,
+            &vis,
+            &px,
+            w,
+            h,
+            &mut || Ok(()),
+            Some(&mut |name: &str, got: &[f32]| {
+                let want = want.get(name).ok_or_else(|| format!("{name}: the host has none"))?;
+                let err: f64 = got.iter().zip(want).map(|(a, b)| ((a - b) as f64).powi(2)).sum();
+                let norm: f64 = want.iter().map(|b| (*b as f64).powi(2)).sum();
+                let rel = (err / norm.max(1e-30)).sqrt();
+                if got.len() != want.len() {
+                    return Err(format!("{name}: {} values, the host has {}", got.len(), want.len()));
+                }
+                // `max` would drop a NaN
+                if alone && (rel.is_nan() || rel > worst.0) {
+                    worst = (rel, name.to_string());
+                }
+                if !alone || !name.starts_with("layer_out") {
+                    println!("  {name:14} {rel:10.2e}");
+                }
+                Ok(alone.then(|| want.clone()))
+            }),
+        )?;
+    }
+    let mut best = f64::MAX;
+    let mut first = Vec::new();
+    for i in 0..3 {
+        let start = std::time::Instant::now();
+        let rows = on_card.encode(&g, &vis, &px, w, h, &mut || Ok(()), None)?;
+        best = best.min(start.elapsed().as_secs_f64());
+        if i == 0 {
+            first = rows;
+        } else if first != rows {
+            return Err("two runs of the encoder gave other bits".to_string());
+        }
+    }
+    println!("encoded on the card in {:.0} ms (best of 3, the same bits each time)", best * 1e3);
+    if time_only {
+        return Ok(());
+    }
+    println!("worst piece: {} with {:.1e}", worst.1, worst.0);
+    if worst.0.is_nan() || worst.0 > NANO_PIECE_MAX_RMS {
+        return Err(format!("a piece of the encoder on the card is too far from the host's: {} {:.1e}, at most {NANO_PIECE_MAX_RMS} passes", worst.1, worst.0));
+    }
+    Ok(())
+}
+
 /// The blocks of the vision encoder that `check_vision_gpu` takes apart.
 const PIECE_LAYERS: [usize; 3] = [0, 13, 26];
 

@@ -35,8 +35,10 @@ struct dump_state {
 };
 
 static const char * const EVERY_LAYER[] = {"layer_out"};
-static const char * const DETAIL[] = {"ln1", "Qcur_rope", "Kcur_rope", "kqv_out", "attn_out", "ffn_inp", "ffn_inp_normed", "ffn_out"};
-static const char * const ONCE[] = {"patch_bias", "inp_pos_emb"};
+static const char * const DETAIL[] = {"ln1", "Qcur_rope", "Kcur_rope", "kqv_out", "attn_out", "ffn_inp", "ffn_inp_normed", "ffn_out",
+    // names of the graph for Mistral 5 Nano's file
+    "layer_inp_normed", "Qcur_pos", "Kcur_pos"};
+static const char * const ONCE[] = {"patch_bias", "inp_pos_emb", "pre_ln"};
 
 static bool wanted(const dump_state & st, const ggml_tensor * t) {
     std::string s = t->name;
@@ -80,6 +82,14 @@ static void write_file(dump_state & st, const std::string & file, const char * t
 static bool cb_eval(ggml_tensor * t, bool ask, void * user_data) {
     auto & st = *(dump_state *) user_data;
     if (ask) {
+        // the prepared pixels are an input of the graph and no step of it: taken when the first step that reads them comes
+        for (const ggml_tensor * s : t->src) {
+            if (s && strcmp(s->name, "inp_raw") == 0 && st.seen[s->name]++ == 0) {
+                st.buf.resize(ggml_nbytes(s));
+                ggml_backend_tensor_get(s, st.buf.data(), 0, st.buf.size());
+                write_file(st, "inp_raw.bin", ggml_type_name(s->type), s->ne, s->name, st.buf.data(), st.buf.size());
+            }
+        }
         return wanted(st, t);
     }
     if (!wanted(st, t)) {

@@ -177,6 +177,11 @@ const USAGE: &str = "usage:
   elbowroom nano-exact <model.gguf> <token ids file> <out> [--llama-rounding] [--layers=N] [--top-k=N]
                                           Mistral 5 Nano in 64-bit arithmetic; writes <out>.layers, .head, .logits
                                           and .choices
+  elbowroom check-nano-vision <mmproj.gguf> <image> <dump dir> [--llama-rounding] [--from-dump]
+                                          Mistral 5 Nano's image encoder in 64-bit arithmetic against llama.cpp's
+  elbowroom check-nano-vision <mmproj.gguf> <image> --gpu [--time]
+                                          the same encoder on the card against that one, piece by piece, and its time;
+                                          with --time only that
   elbowroom nano-parts <model.gguf> <token ids>    the parts of Mistral 5 Nano that run on the card, each alone against that pass
   elbowroom nano-pass <model.gguf> <token ids> [--slots=N | --vram=MiB] [--n=N] [--ram=MiB] [--ram-reserve=MiB]
                  [--no-exact]
@@ -305,6 +310,11 @@ fn main() -> ExitCode {
                 vision::Rounding::Matrix
             };
             check::check_vision(mmproj, image, dump, rounding, flag("--from-dump"))
+        }
+        ["check-nano-vision", mmproj, image] if flag("--gpu") => check::check_nano_vision_gpu(mmproj, image, flag("--time")),
+        ["check-nano-vision", mmproj, image, dump] => {
+            let rounding = if flag("--llama-rounding") { nano::vision::Rounding::Llama } else { nano::vision::Rounding::None };
+            check::check_nano_vision(mmproj, image, dump, rounding, flag("--from-dump"))
         }
         ["check-parts", model, ids] => check::check_parts(model, ids),
         ["check-pick"] => check::check_pick(),
