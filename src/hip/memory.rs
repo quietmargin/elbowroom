@@ -2,9 +2,10 @@
 
 use super::args::{Arg, Plain};
 use super::ffi::{
-    hipDeviceGetPCIBusId, hipFree, hipHostFree, hipHostGetDevicePointer, hipHostMalloc, hipMalloc, hipMemGetInfo, hipMemcpy, hipMemset,
-    HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
+    hipDeviceGetPCIBusId, hipDeviceSynchronize, hipFree, hipHostFree, hipHostGetDevicePointer, hipHostMalloc, hipHostRegister, hipHostUnregister, hipMalloc,
+    hipMemGetInfo, hipMemcpy, hipMemset, HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
 };
+use super::pages::LargePages;
 use super::{check, need, Gpu};
 use crate::system::card::{release_time, release_usual, used};
 use std::ffi::{c_char, c_void, CStr};
@@ -137,6 +138,8 @@ pub struct Pinned {
     pub(super) host: *mut u8,
     dev: *mut c_void,
     pub(super) len: usize,
+    /// the memory, if it is our own and not the runtime's
+    pages: Option<LargePages>,
 }
 
 impl Pinned {
@@ -219,8 +222,19 @@ impl<T: Plain> Shared<T> {
 impl Drop for Pinned {
     fn drop(&mut self) {
         LIVE.lock().unwrap().remove(&(self.dev as u64));
-        // SAFETY: `pin` got this memory and it is freed once. The runtime first waits for the device.
-        unsafe { hipHostFree(self.host as *mut c_void) };
+        let Some(pages) = self.pages.take() else {
+            // SAFETY: `pin` got this memory and it is freed once. The runtime first waits for the device.
+            unsafe { hipHostFree(self.host as *mut c_void) };
+            return;
+        };
+        // SAFETY: waits for the device, which may still read the memory; then ends what `pin_large` began, once.
+        let freed = check("hipDeviceSynchronize", unsafe { hipDeviceSynchronize() })
+            .and_then(|()| check("hipHostUnregister", unsafe { hipHostUnregister(self.host as *mut c_void) }));
+        if let Err(e) = freed {
+            // the card may still know the memory: it stays
+            eprintln!("page-locked memory is not given back: {e}");
+            std::mem::forget(pages);
+        }
     }
 }
 
@@ -399,9 +413,35 @@ impl Gpu {
         let mut host = ptr::null_mut();
         // SAFETY: `host` is where the address goes.
         check("hipHostMalloc", unsafe { hipHostMalloc(&mut host, len, 0) })?;
-        let mut mem = Pinned { host: host as *mut u8, dev: ptr::null_mut(), len };
+        let mut mem = Pinned { host: host as *mut u8, dev: ptr::null_mut(), len, pages: None };
         // SAFETY: `host` is from the call above, and `dev` is where its address on the device goes.
         check("hipHostGetDevicePointer", unsafe { hipHostGetDevicePointer(&mut mem.dev, host, 0) })?;
+        LIVE.lock().unwrap().insert(mem.dev as u64, len);
+        Ok(mem)
+    }
+
+    /// `pin` for memory in many blocks: of large pages if `ELBOW_LARGE_PAGES` is 1, and where that fails as `pin` has it.
+    /// Not for one block of all experts: the card then stood still for longer, not shorter.
+    pub fn pin_block(&self, len: usize) -> Result<Pinned, String> {
+        static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ASKED.get_or_init(|| std::env::var_os("ELBOW_LARGE_PAGES").is_some_and(|v| v == "1")) {
+            match self.pin_large(len) {
+                Ok(mem) => return Ok(mem),
+                Err(e) => eprintln!("{e}; the usual page-locked memory instead"),
+            }
+        }
+        self.pin(len)
+    }
+
+    /// `pin` with memory of our own in large pages.
+    fn pin_large(&self, len: usize) -> Result<Pinned, String> {
+        let pages = LargePages::new(len)?;
+        let host = pages.start();
+        // SAFETY: the memory is mapped, `pages.len()` bytes from `host` on, and stays so until `Pinned` has unregistered it.
+        check("hipHostRegister", unsafe { hipHostRegister(host as *mut c_void, pages.len(), 0) })?;
+        let mut mem = Pinned { host, dev: ptr::null_mut(), len, pages: Some(pages) };
+        // SAFETY: `host` was registered above, and `dev` is where its address on the device goes.
+        check("hipHostGetDevicePointer", unsafe { hipHostGetDevicePointer(&mut mem.dev, host as *mut c_void, 0) })?;
         LIVE.lock().unwrap().insert(mem.dev as u64, len);
         Ok(mem)
     }

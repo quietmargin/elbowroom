@@ -65,7 +65,7 @@ Two models share code where the arithmetic is the same: one source, compiled for
 
 | file | what is in it |
 |---|---|
-| `src/hip/` | the only place that calls the HIP runtime: the card in `mod.rs`, buffers in `memory.rs`, argument checks in `args.rs`, and a typed wrapper per kernel in files named as those of `kernels/` |
+| `src/hip/` | the only place that calls the HIP runtime: the card in `mod.rs`, buffers in `memory.rs`, RAM in pages of 2 MiB in `pages.rs`, argument checks in `args.rs`, and a typed wrapper per kernel in files named as those of `kernels/` |
 | `src/system/` | what the engine asks of the operating system and the graphics driver: the room on the card in `card.rs`, the mapping of the model file in `file.rs` (with `hip/` the only place with `unsafe` code), the free RAM in `ram.rs`, printed figures in `process.rs`. `simulated.rs` has drivers that are not there, for tests |
 | `kernels/` | the kernels, a file per kind of layer; `kernels.hip` includes them all, `common.hip` has what they share |
 | `src/forward.rs`, `models.rs` | what the engine asks of a model, and which model a file is |

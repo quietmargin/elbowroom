@@ -51,6 +51,8 @@ extern "C" {
     pub(super) fn hipMemset(dst: *mut c_void, value: i32, size: usize) -> i32;
     pub(super) fn hipHostMalloc(ptr: *mut *mut c_void, size: usize, flags: u32) -> i32;
     pub(super) fn hipHostFree(ptr: *mut c_void) -> i32;
+    pub(super) fn hipHostRegister(ptr: *mut c_void, size: usize, flags: u32) -> i32;
+    pub(super) fn hipHostUnregister(ptr: *mut c_void) -> i32;
     pub(super) fn hipHostGetDevicePointer(dev: *mut *mut c_void, host: *mut c_void, flags: u32) -> i32;
     pub(super) fn hipFree(ptr: *mut c_void) -> i32;
     pub(super) fn hipMemcpy(dst: *mut c_void, src: *const c_void, size: usize, kind: u32) -> i32;

@@ -216,7 +216,7 @@ impl<'a> RamExperts<'a> {
     }
 
     fn add_block(&mut self, gpu: &Gpu) -> Result<(), String> {
-        self.blocks.push(gpu.pin(self.block())?);
+        self.blocks.push(gpu.pin_block(self.block())?);
         self.places.grow();
         Ok(())
     }

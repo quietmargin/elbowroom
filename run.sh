@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 die() { echo "run.sh: $*" >&2; exit 1; }
 [ -f elbowroom.conf ] || die "no elbowroom.conf here. Run ./install.sh first, or copy elbowroom.conf.example and fill in MODEL."
-LEAVE_MIB=2048 GIVE_BACK=512 VRAM_MIB='' CTX=131072 DRAFT=3 COPIES=16 PORT=9931 MODEL='' MMPROJ='' DRAFT_MODEL=''
+LEAVE_MIB=2048 GIVE_BACK=512 VRAM_MIB='' CTX=131072 DRAFT=3 COPIES=16 PORT=9931 MODEL='' MMPROJ='' DRAFT_MODEL='' LARGE_PAGES=0
 . ./elbowroom.conf
 bin=target/release/elbowroom
 [ -x "$bin" ] || die "the engine is not built. Run ./install.sh, or cargo build --release."
@@ -32,6 +32,10 @@ else
   DRAFT_MODEL=''
 fi
 
+# only the blocks of Mistral 5 Nano's experts are made of them
+[[ $LARGE_PAGES =~ ^[01]$ ]] || die "LARGE_PAGES must be 0 or 1, not '$LARGE_PAGES'."
+[ "$LARGE_PAGES" = 0 ] || export ELBOW_LARGE_PAGES=1
+
 # the card with the most memory, as an integrated GPU has little of its own
 total=${VRAM_MIB:-0}
 [ -n "$VRAM_MIB" ] || for f in /sys/class/drm/card*/device/mem_info_vram_total; do
@@ -50,7 +54,7 @@ args=(serve "$MODEL" "$@" --port="$PORT" --ctx="$CTX" --vram="$vram" --pin --dra
 [ -z "$MMPROJ" ] || args+=(--mmproj="$MMPROJ")
 [ -z "$DRAFT_MODEL" ] || [ -f "$DRAFT_MODEL" ] || die "no such draft block file: $DRAFT_MODEL"
 [ -z "$DRAFT_MODEL" ] || args+=(--draft-model="$DRAFT_MODEL")
-if (( show )); then printf '%q ' "$bin" "${args[@]}"; echo; exit 0; fi
+if (( show )); then [ "$LARGE_PAGES" = 0 ] || printf "ELBOW_LARGE_PAGES=1 "; printf '%q ' "$bin" "${args[@]}"; echo; exit 0; fi
 shared=", more when other programs need it"
 case " ${args[*]} " in *' --give-back=0 '*) shared='' ;; esac
 [ -z "$note" ] || echo "$note"

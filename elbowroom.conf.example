@@ -37,3 +37,7 @@ GPU_ARCH=gfx1201
 # for contributors: a llama.cpp folder and its built libraries, to compare with. tools/setup-llama.sh sets both
 LLAMA_DIR=
 LLAMA_BIN=
+
+# 1: Mistral 5 Nano's experts lie in RAM in pages of 2 MiB. The card then mostly stands still for less time when another
+# program takes a lot of RAM. New; nothing changes for Qwen4
+LARGE_PAGES=0

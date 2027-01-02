@@ -564,7 +564,17 @@ All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks 
 
   With `HSA_USERPTR_FOR_PAGED_MEM=0` Qwen4 was still stopped for 1.0 and 0.3 s.
 - **Once stopped, the card stays stopped until memory is free again.** During an accuracy gate with about 46 GiB in blocks, another process read a file of 3.4 GB and ended. The card did nothing for two minutes more, with some 500 MiB free, and went on at once when that file was dropped from the system's cache. Compiling beside a gate cost another 75 s.
-- **Blocks made of 2 MiB pages are stopped for less. Tried, not built in.** The system leaves a page alone that is already as large as the one it wants. With the blocks in memory of our own (`mmap`, `MADV_HUGEPAGE`, `hipHostRegister`) the card was stopped for 1.4, 1.4, 2.4 and 4.3 s the first time after a start, and for 0 to 0.25 s later. Same replies, same speed (73.7 and 73.9 tokens/s). About a fifth of the blocks still got small pages. `MADV_COLLAPSE` failed for those, and taking all blocks before filling them changed little.
+- **Blocks made of 2 MiB pages are mostly stopped for less: a switch, `LARGE_PAGES=1`, off by default.** The system leaves a page alone that is already as large as the one it wants. The blocks then lie in memory of our own (`mmap`, `MADV_HUGEPAGE`, `hipHostRegister`), about four fifths of it in large pages. A reply of 1,500 tokens while another program three times took up to 12 GiB in 2 MiB pages, the two taking turns; time the card was stopped, median and range:
+
+| Nano | starts each | as it was | large pages |
+|---|--:|--:|--:|
+| first time after a start | 5 | 5.9 s (4.4 to 6.8) | 1.9 s (1.0 to 3.5) |
+| second time | 5 | 0.3 s (0.04 to 1.3) | under 0.02 s |
+| free RAM in pieces before the start | 9 | 11.1 s (10.2 to 11.9) | 2.9 s (1.3 to 10.7) |
+
+  Same replies, and as fast when nothing disturbs them (76 and 77 tokens/s). Blocks come back during replies in 11 ms each where it was 26, without a pause over 0.1 s. Swap was full throughout; with room in it this was not tried.
+- **The longest single pause can still be long.** With RAM in pieces it was 2.2 to 3.1 s as it was; with large pages 0.4 to 2.1 s in seven starts of nine, 4.1 and 7.8 s in the other two. Blocks are given back between steps only. If the card is stopped within a step while RAM is short, nothing is given back, and it waits until the other program lets go.
+- **For Qwen4 large pages are worse,** so it does not get them. Its experts are one block that is never given back. With 13 GiB still available the card was stopped for 0.1 to 1.0 s the first time in five starts, and not at all without. With RAM taken down to about 1.3 GiB, ten replies each: 27 s (21 to 31) against 16 s (12 to 20).
 - **An idle server gives RAM back too.** A program that took 5 GiB in 3 s: 3.9 GiB still available at the lowest, about 15 ms a block. The engine had its blocks back 40 s after the program ended.
 
 ### Its image encoder

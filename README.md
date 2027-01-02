@@ -129,6 +129,7 @@ The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b` o
 | `PORT` | 9931 | the server's port |
 | `MODEL`, `MMPROJ` | set by the installer | the model's first file, and the image encoder's (empty: no images). For Mistral 5 Nano the encoder is looked for next to the model |
 | `DRAFT_MODEL` | empty: `mtp-*.gguf` next to the model | the file of the draft block, for Mistral 5 Nano only |
+| `LARGE_PAGES` | 0 | 1: Mistral 5 Nano's experts lie in RAM in pages of 2 MiB, so the card mostly stands still for less time when another program takes a lot of RAM. New and off by default ([figures](docs/FINDINGS.md#its-experts-in-ram-given-back-when-programs-need-it)) |
 | `VRAM_MIB` | empty: ask the driver | how much memory the card has in total, in MiB. Only needed if the driver gives no size or that of another card. `LEAVE_MIB` is taken off it |
 
 A lower `LEAVE_MIB` gains perhaps 3 to 5% on a 16 GB card, and risks stutter when another program needs the memory. By our sums a 32 GB card holds every Q6 expert at once.

@@ -30,6 +30,7 @@ mod nano_experts;
 mod nano_gdp;
 mod nano_streams;
 mod nano_vision;
+mod pages;
 mod products;
 mod vision;
 
