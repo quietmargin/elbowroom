@@ -1,5 +1,5 @@
 //! Experts in page-locked RAM, from which the card copies them, in blocks that can be given back while other programs need
-//! the memory. What is not there is read from the model file when it is chosen, in place of the expert that was fetched
+//! the memory. What is not there is read from the model file when it is chosen, in place of the expert that was used
 //! longest ago. Page-locked is the runtime's word: the system may still try to swap this memory out, and the card's work
 //! stands still while it does, see docs/FINDINGS.md. Where an expert comes from changes the time a step takes and nothing else.
 //!
@@ -16,6 +16,10 @@ use std::time::{Duration, Instant};
 const BLOCK: usize = 256 << 20;
 /// Threads that read from the file at once: more did not read more a second.
 const READERS: usize = 8;
+/// Threads that bring experts into their form.
+const FORMERS: usize = 16;
+/// Those a single one gets: to start more takes longer than they save.
+const FORM_SHARE: usize = 4;
 /// Threads that move experts between blocks.
 const MOVERS: usize = 4;
 /// Blocks of 256 of the card's threads that copy one expert. 4 do not fill the link when only one or two experts are
@@ -141,6 +145,8 @@ pub struct RamExperts<'a> {
     layers: Vec<(&'a Gguf, Experts<'a>)>,
     n_expert: usize,
     record: usize,
+    /// what is done to an expert as the file has it before the card sees it, with so many threads
+    form: fn(&mut [u8], usize),
     places: Places,
     blocks: Vec<Pinned>,
     watch: Watch,
@@ -152,14 +158,15 @@ pub struct RamExperts<'a> {
 }
 
 impl<'a> RamExperts<'a> {
-    /// Locks memory for the experts of `layers`, `record` bytes each, and fills it. Never more than `limit` bytes, never so
+    /// Locks memory for the experts of `layers`, `record` bytes each, and fills it; `form` turns an expert as the file has it
+    /// into what the card reads, in its place. Never more than `limit` bytes, never so
     /// much that less than `reserve` would be left for other programs, and never less than one block. An error if the free
     /// RAM cannot be read: memory nobody watches would not be given back.
     pub fn new(
         gpu: &Gpu,
         layers: Vec<(&'a Gguf, Experts<'a>)>,
         n_expert: usize,
-        record: usize,
+        (record, form): (usize, fn(&mut [u8], usize)),
         limit: usize,
         reserve: usize,
     ) -> Result<RamExperts<'a>, String> {
@@ -177,6 +184,7 @@ impl<'a> RamExperts<'a> {
             layers,
             n_expert,
             record,
+            form,
             places: Places::new(per, n_keys),
             blocks: Vec::new(),
             watch: Watch { rule, start: Instant::now(), looked: None },
@@ -234,42 +242,71 @@ impl<'a> RamExperts<'a> {
             }
         }
         in_threads(&mut work, READERS, |w| w.iter_mut().try_for_each(|(g, from, to)| g.read(from, to)))?;
+        let form = self.form;
+        let mut records = self.records();
+        let mut work: Vec<&mut [u8]> = part.iter().filter_map(|(slot, _)| records[*slot].take()).collect();
+        // of few experts each gets several
+        let threads = (FORM_SHARE / work.len().max(1)).max(1);
+        in_threads(&mut work, FORMERS, |w| {
+            w.iter_mut().for_each(|r| form(r, threads));
+            Ok(())
+        })?;
         for &(slot, key) in part {
             self.places.put(slot, key);
         }
         Ok(())
     }
 
-    /// Copies experts of the layer at place `il` to the card: (expert, device address) each, no expert twice. What is not
-    /// in RAM is read from the file first. The caller has waited for the device, as for `ExpertBank::plan`.
-    pub fn fetch(&mut self, gpu: &Gpu, il: usize, wanted: &[(u32, u64)]) -> Result<(), String> {
-        for (i, part) in wanted.chunks(FETCH_MOST.min(self.places.key_of.len())).enumerate() {
+    /// Copies the first `bytes` of experts of the layer at place `il` to the card: (expert, device address) each, no expert
+    /// twice. What is not in RAM is read from the file first. The caller has waited for the device, as for `ExpertBank::plan`.
+    pub fn fetch(&mut self, gpu: &Gpu, il: usize, wanted: &[(u32, u64)], bytes: usize) -> Result<(), String> {
+        let experts: Vec<u32> = wanted.iter().map(|w| w.0).collect();
+        self.in_parts(gpu, il, &experts, |ram, part, at| {
+            let copies: Vec<(u64, u64)> = at.iter().zip(&wanted[part]).map(|(a, w)| (*a, w.1)).collect();
+            gpu.fetch_at(&ram.k_fetch, &copies, bytes, &ram.src, &ram.dst, FETCH_BLOCKS)
+        })
+    }
+
+    /// Calls `launch` with the addresses of `experts` of the layer at place `il`, as many at a time as RAM can hold, and waits
+    /// for the device between the calls. No expert twice.
+    pub fn in_parts(
+        &mut self,
+        gpu: &Gpu,
+        il: usize,
+        experts: &[u32],
+        mut launch: impl FnMut(&Self, std::ops::Range<usize>, &[u64]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let most = FETCH_MOST.min(self.places.key_of.len());
+        for (i, part) in experts.chunks(most).enumerate() {
             if i > 0 {
-                // the copies before read the lists, and slots that may be written to now
+                // the launches before read lists that are written to now
                 gpu.sync()?;
             }
-            self.fetch_some(gpu, il, part)?;
+            let at = self.find(gpu, il, part)?;
+            launch(self, i * most..i * most + part.len(), &at)?;
         }
         Ok(())
     }
 
-    fn fetch_some(&mut self, gpu: &Gpu, il: usize, wanted: &[(u32, u64)]) -> Result<(), String> {
+    /// The addresses at which the card reads `experts` of the layer at place `il`, each given once and all used now: none
+    /// makes way for another. What is not in RAM is read from the file first, after a wait for the device.
+    pub fn find(&mut self, gpu: &Gpu, il: usize, experts: &[u32]) -> Result<Vec<u64>, String> {
         self.places.now += 1;
-        let keys: Vec<usize> = wanted.iter().map(|w| il * self.n_expert + w.0 as usize).collect();
+        let keys: Vec<usize> = experts.iter().map(|e| il * self.n_expert + *e as usize).collect();
         // those that are there first, so that none of them has to make way
         let missing: Vec<usize> = keys.iter().copied().filter(|k| self.places.touch(*k).is_none()).collect();
         if !missing.is_empty() {
-            let slots = self.places.take(missing.len()).ok_or("experts in RAM: fewer slots than one copy's experts")?;
+            gpu.sync()?;
+            let slots = self.places.take(missing.len()).ok_or("experts in RAM: fewer slots than one launch's experts")?;
             self.from_file += missing.len();
             self.load(&slots.into_iter().zip(missing).collect::<Vec<_>>())?;
         }
-        let mut copies = Vec::with_capacity(keys.len());
-        for (key, w) in keys.iter().zip(wanted) {
-            let slot = self.places.slot_of[*key].ok_or("experts in RAM: one is not where it was put")?;
-            let (block, at) = (slot / self.places.per, slot % self.places.per);
-            copies.push((self.blocks[block].addr() + (at * self.record) as u64, w.1));
-        }
-        gpu.fetch_at(&self.k_fetch, &copies, self.record, &self.src, &self.dst, FETCH_BLOCKS)
+        keys.iter()
+            .map(|key| {
+                let slot = self.places.slot_of[*key].ok_or("experts in RAM: one is not where it was put")?;
+                Ok(self.blocks[slot / self.places.per].addr() + (slot % self.places.per * self.record) as u64)
+            })
+            .collect()
     }
 
     /// Makes the memory as many whole blocks as fit in `bytes`, at least one. New blocks are empty and fill as experts are

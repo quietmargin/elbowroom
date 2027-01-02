@@ -16,6 +16,7 @@ pub struct ReadExperts {
     src_off: DevBuf<u64>,
     dst: DevBuf<u64>,
     scratch: DevBuf<u8>,
+    slot_bytes: usize,
     held: Held,
 }
 
@@ -48,6 +49,12 @@ impl Found {
     pub fn copies(&self, r: usize) -> Vec<(u32, u64)> {
         let Round { first, count, fetch } = self.rounds[r];
         (first + count - fetch..first + count).map(|i| (self.order[i], self.addr[i])).collect()
+    }
+
+    /// The experts of round `r`, and how many of them are there already; those come first.
+    pub fn round(&self, r: usize) -> (&[u32], usize) {
+        let Round { first, count, fetch } = self.rounds[r];
+        (&self.order[first..first + count], count - fetch)
     }
 }
 
@@ -126,21 +133,23 @@ impl ReadExperts {
             src_off: gpu.alloc(n_expert)?,
             dst: gpu.alloc(n_expert)?,
             scratch: gpu.alloc(slots * slot_bytes)?,
+            slot_bytes,
             held: Held { il: usize::MAX, slot_exp: vec![None; slots] },
         })
     }
 
     /// Finds a place for every expert of layer `il` that `by_exp` (see `by_expert`) has selections for, and puts the lists
-    /// on the card. The device must be done with those of the read before. `from_bank`: the bank has the experts in
+    /// on the card. The device must be done with those of the read before. `bank`: None if the experts have no slots there.
+    /// `from_bank`: the bank has the experts in
     /// page-locked memory and `fetch` copies them; else the caller does, see `Found::copies`.
-    pub fn list(&mut self, gpu: &Gpu, bank: &ExpertBank, il: usize, by_exp: &[Vec<i32>], from_bank: bool) -> Result<Found, String> {
+    pub fn list(&mut self, gpu: &Gpu, bank: Option<&ExpertBank>, il: usize, by_exp: &[Vec<i32>], from_bank: bool) -> Result<Found, String> {
         let used: Vec<bool> = by_exp.iter().map(|s| !s.is_empty()).collect();
-        let (order, n_miss, rounds) = self.held.place(il, &used, |e| bank.addr_of(il, e));
+        let (order, n_miss, rounds) = self.held.place(il, &used, |e| bank.and_then(|b| b.addr_of(il, e)));
         let (mut addr, mut span, mut sels) = (Vec::with_capacity(order.len()), Vec::with_capacity(2 * order.len()), Vec::new());
         for (e, at) in &order {
             addr.push(match at {
                 At::Bank(a) => *a,
-                At::Slot(slot) => self.scratch.addr() + (slot * bank.slot_bytes) as u64,
+                At::Slot(slot) => self.scratch.addr() + (slot * self.slot_bytes) as u64,
             });
             span.extend([sels.len() as i32, by_exp[*e].len() as i32]);
             sels.extend(&by_exp[*e]);
@@ -148,13 +157,18 @@ impl ReadExperts {
         gpu.put(&self.addr, &addr)?;
         gpu.put(&self.span, &span)?;
         gpu.put(&self.sels, &sels)?;
-        if n_miss > 0 && from_bank {
+        if let Some(bank) = bank.filter(|_| n_miss > 0 && from_bank) {
             let ready = order.len() - n_miss;
             let src_off = order[ready..].iter().map(|(e, _)| bank.record_of(il, *e)).collect::<Result<Vec<u64>, String>>()?;
             gpu.put(&self.src_off, &src_off)?;
             gpu.put(&self.dst, &addr[ready..])?;
         }
         Ok(Found { rounds, addr, span, order: order.iter().map(|o| o.0 as u32).collect() })
+    }
+
+    /// What the scratch area holds counts as gone.
+    pub fn forget(&mut self) {
+        self.held.slot_exp.fill(None);
     }
 
     /// Launches the copies of round `r`.

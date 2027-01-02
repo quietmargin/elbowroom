@@ -7,9 +7,10 @@ use crate::forward::{read_in_pieces, Forward, Kept, OnCard, Saved, Step};
 use crate::gguf::Gguf;
 use crate::hip::{DevBuf, Gpu, NaKernels, PartIn, NA_HEAD, NA_IDX, NS_STREAMS, NS_WIDTH, NX_EXPERTS, T_MAX, WIDE_MAX};
 use crate::memory::Memory;
+use crate::nano::columns::by_column;
 use crate::nano::gpu_attention::{AttnWeights, AttnWork, GpuAttention, SavedRows};
 use crate::nano::gpu_draft::{DraftKept, DraftSaved, GpuDraft, Guess};
-use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, EXPERT_BYTES};
+use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, Scratch, EXPERT_BYTES, FIRST_BYTES};
 use crate::nano::gpu_gdp::{GdpLayerKernels, GdpWeights, GdpWork, GpuGdp};
 use crate::nano::gpu_streams::{GpuStreams, Table};
 use crate::nano::model::Nano;
@@ -50,9 +51,9 @@ pub(super) struct Shared {
 
 /// A launch takes up to `WIDE_MAX` tokens, and the work buffers hold as many. Experts outside the bank a read can hold at a
 /// time while it is no longer than that:
-const SCRATCH: usize = 32;
-/// In a longer read the scratch area has a slot for each expert of a layer the bank has none for, and so many more: a layer
-/// may have fewer slots than the average.
+const SCRATCH: Scratch = Scratch::Halves(16, 48);
+/// In a longer read there is a slot for each down matrix of a layer, and one for each up matrix the bank has none for and so
+/// many more: a layer may have fewer slots than the average.
 const SCRATCH_SPARE: usize = 8;
 /// The most tokens the experts take at a time in a long read.
 const FFN_STEP: usize = 2048;
@@ -154,7 +155,8 @@ impl<'a> NanoForward<'a> {
         let n_routed = n_trunk + usize::from(draft.is_some());
         // guesses stand at the places after the text
         let n_ctx = n_ctx + if draft.is_some() { T_MAX } else { 0 };
-        let banks = Banks::new(&gpu, &vec![EXPERT_BYTES; n_routed], n_slots, NX_EXPERTS, T_MAX * top, false, budget.is_some())?;
+        let slot_bytes = if ram.is_some() { FIRST_BYTES } else { EXPERT_BYTES };
+        let banks = Banks::new(&gpu, &vec![slot_bytes; n_routed], n_slots, NX_EXPERTS, T_MAX * top, false, budget.is_some())?;
         let cap = Memory::first_ctx(budget.is_some(), n_ctx);
         let mut layers = Vec::with_capacity(s.n_layer);
         let (mut place, mut experts) = (0, Vec::new());
@@ -198,7 +200,7 @@ impl<'a> NanoForward<'a> {
             logits: gpu.alloc(T_MAX * s.n_vocab)?,
         };
         let ram = match ram {
-            Some((most, reserve)) => Some(RamExperts::new(&gpu, experts, NX_EXPERTS, EXPERT_BYTES, most, reserve)?),
+            Some((most, reserve)) => Some(RamExperts::new(&gpu, experts, NX_EXPERTS, (EXPERT_BYTES, by_column), most, reserve)?),
             None => None,
         };
         Ok(NanoForward {
@@ -341,12 +343,13 @@ impl<'a> NanoForward<'a> {
         self.shared.experts = FfnWork::new(&self.gpu, 1, self.top, None)?;
         loop {
             let mut slots = (NX_EXPERTS.saturating_sub(self.mem.slots()) + SCRATCH_SPARE).min(NX_EXPERTS);
-            let fits = |slots: usize| crate::hip::allocated() + step * (FfnWork::token_bytes(self.top) + 2 * PartIn::BYTES) + slots * EXPERT_BYTES <= target;
+            let area = |slots: usize| Scratch::Halves(slots, NX_EXPERTS);
+            let fits = |slots: usize| crate::hip::allocated() + step * (FfnWork::token_bytes(self.top) + 2 * PartIn::BYTES) + area(slots).bytes() <= target;
             while !fits(slots) && self.mem.banks.drop_chunk(&self.gpu)? {
                 slots = (slots + 1).min(NX_EXPERTS);
             }
             if fits(slots) || step == WIDE_MAX {
-                let slots = if fits(slots) { slots } else { SCRATCH };
+                let slots = if fits(slots) { area(slots) } else { SCRATCH };
                 self.shared.experts = FfnWork::new(&self.gpu, step, self.top, Some(slots))?;
                 return Ok(step);
             }
@@ -423,7 +426,7 @@ impl<'a> NanoForward<'a> {
                     }
                 }
                 if let Some(FeedForward::Experts(l)) = &mut layer.ffn {
-                    let out = l.run_wide(gpu, &w.k_ffn, x_exp, routed, tg, &mut w.experts, ram.as_mut())?.0;
+                    let out = l.run_wide(gpu, &w.k_ffn, x_exp, routed, tg, &mut w.experts, ram.as_mut(), groups.len() > 1)?.0;
                     for (&(c, tc), made) in group.iter().zip(made) {
                         *made = Some(keep(c, out.slice((c - first) * NS_WIDTH, tc * NS_WIDTH))?);
                     }
@@ -543,7 +546,7 @@ impl Forward for NanoForward<'_> {
         self.fit(self.n + tokens.len())?;
         if !self.shared.experts.can_read() {
             // a read before this one took the buffers along when it failed
-            self.mem.make_room(&self.gpu, SCRATCH * EXPERT_BYTES + WIDE_MAX * FfnWork::token_bytes(self.top))?;
+            self.mem.make_room(&self.gpu, SCRATCH.bytes() + WIDE_MAX * FfnWork::token_bytes(self.top))?;
             self.small_experts()?;
         }
         let read = self.read_layers(tokens, at);

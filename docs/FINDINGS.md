@@ -556,6 +556,25 @@ All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks 
 
 - **An idle server gives RAM back too.** A program that took 5 GiB in 3 s: 3.9 GiB still available at the lowest, about 15 ms a block. The engine had its blocks back 40 s after the program ended.
 
+### Only the columns that are needed
+
+After the activation and its rounding, 86% of the values that go into an expert's second matrix are zero (three replies of 500 tokens: code, prose, reasoning). One token needs 572 of the 4,096 columns of an expert, the tokens of a step of four together 756. So the card keeps only the first matrix of an expert and the scales of the second. The second lies in page-locked RAM by column, and `elb_mxs_down_cols` reads the columns it needs at every use and multiplies while they arrive. There are 169 slots a layer where there were 89, and experts are copied 35 times a token instead of 77.
+
+| tokens/s with drafts, the same replies | before | now |
+|---|--:|--:|
+| a story | 70.8 | 80.1 |
+| a sum | 92.7 | 105.2 |
+| code | 73.5 | 81.6 |
+| 400 tokens after 20,000, prose and code | 70.2, 67.5 | 79.1, 75.8 |
+| 400 tokens after 60,000, prose and code | 70.3, 66.4 | 79.1, 78.3 |
+| without drafts, a story | 62.7 | 67 |
+
+- **Same bits.** Block sums are whole numbers, so a zero left out changes nothing, and the sums keep their order. `nano-parts` compares the products before they are rounded, and steps and reads with RAM for 76 experts only. Six faults put in by hand are all found; two that only changed the order of adding were not before the products were compared alone.
+- **Many threads have to wait at once.** 28 layers' products of one token, columns included: 6.6 ms with one block of threads an expert, 2.2 with eight, each with its own 512 columns. The last three levels of the sum are then left to `elb_nx_sum_split`.
+- **The card reads RAM in units of 256 bytes.** Random pieces of 256 or 512 bytes come at 52 GB/s, a column of 384 at 40.
+- **Prompts.** `elb_mx_rows` brings the columns that any of an expert's tokens needs into rows for the products of a read. Up to 1,300 tokens are mostly read faster, by up to 10%. In a long read, 2,048 tokens at a time go through a layer's experts, and adding columns to those already there made it 11 to 18% slower. There the whole matrix is fetched once, which leaves 1 to 5% slower than before, from 4,600 to 59,000 tokens.
+- **Less RAM, less gain.** An expert on the card now needs its columns in RAM as well, and one read from the SSD has to be brought into columns first (0.3 ms on one thread, now spread over four). 400 tokens without drafts: with 45 GiB of experts in RAM 18.2 to 16.4 ms a token, with 37 about the same as before, with 29 about 4% slower.
+
 ## Traps in measuring
 
 - The first run of a series is slower. Compare from the second on, and run both builds within the same hour.

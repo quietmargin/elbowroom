@@ -3,12 +3,14 @@
 use super::parts::{quantile, rel};
 use crate::bank::{Banks, ExpertBank};
 use crate::gguf::Gguf;
-use crate::hip::{Gpu, NxKernels, NxMatrix, PartIn, NS_WIDTH, NX_EXPERTS, NX_FF, NX_LATENT, NX_MATRIX, T_MAX, WIDE_MAX};
+use crate::hip::{Gpu, NxKernels, NxMatrix, PartIn, NS_WIDTH, NX_EXPERTS, NX_FF, NX_LATENT, NX_MATRIX, NX_ROWS, NX_SPLIT, T_MAX, WIDE_MAX};
 use crate::math64::{par_map, Rounding};
+use crate::nano::columns::by_column;
 use crate::nano::exact::{FfnIo, PartIo};
-use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, EXPERT_BYTES};
+use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, Scratch, EXPERT_BYTES, FIRST_BYTES};
 use crate::nano::model::Nano;
 use crate::quant::{quantize_q8_0, Format, Matrix};
+use crate::ram::RamExperts;
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
@@ -62,7 +64,7 @@ fn check_products(gpu: &Gpu, m: &Nano, il: usize, failed: &mut Vec<String>) -> R
         let uniq: Vec<i32> = (0..EXPERTS.len())
             .flat_map(|e| of(e).chunks(4).flat_map(|c| [e as i32].into_iter().chain((0..4).map(|i| c.get(i).copied().unwrap_or(-1)))).collect::<Vec<_>>())
             .collect();
-        gpu.mx_step(&k, which, (&table, EXPERTS.len()), &gpu.upload(&uniq)?, N_SEL, &xq, &xd, &y)?;
+        gpu.mx_step(&k, which, (&table, EXPERTS.len()), EXPERT_BYTES, &gpu.upload(&uniq)?, N_SEL, &xq, &xd, &y)?;
         gpu.sync()?;
         let step = gpu.download(&y)?;
         if !bits(&read).eq(bits(&step)) {
@@ -86,6 +88,83 @@ fn check_products(gpu: &Gpu, m: &Nano, il: usize, failed: &mut Vec<String>) -> R
     if worst.is_nan() || worst > MAX_PRODUCT {
         failed.push(format!("experts' products: {worst:.1e}, limit {MAX_PRODUCT:.0e}"));
     }
+    Ok(())
+}
+
+/// The sum of a value's parts in the order of a whole row.
+fn joined(p: [f32; NX_SPLIT]) -> f32 {
+    ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]))
+}
+
+/// The down matrix by column: its products before anything is rounded against those with the matrix as the file has it, and
+/// the sum of their parts on values of which little is left, so that another order of adding shows.
+fn check_columns(gpu: &Gpu, m: &Nano, il: usize, failed: &mut Vec<String>) -> Result<(), String> {
+    // three selections of one expert, one of another, and two inputs all zero
+    const N_SEL: usize = 6;
+    let k = NxKernels::new(gpu)?;
+    let all = FfnWeights::of(m, il)?.experts;
+    let file: Vec<u8> = [7, 400].iter().flat_map(|e| [&all[0][e * NX_MATRIX..][..NX_MATRIX], &all[1][e * NX_MATRIX..][..NX_MATRIX]].concat()).collect();
+    let mut form = file.clone();
+    form.chunks_mut(EXPERT_BYTES).for_each(|e| by_column(e, 1));
+    let (slots, form) = (gpu.upload(&file)?, gpu.upload(&form)?);
+    let table = gpu.upload(&[slots.addr()])?;
+    let uniq = gpu.upload(&[0, 0, 2, 4, 5, 1, 1, 3, -1, -1])?;
+    for dense in [false, true] {
+        let used = |i: usize| i / NX_FF < 4 && (dense || i * 7919 % 100 < 14);
+        let q: Vec<i8> = (0..N_SEL * NX_FF).map(|i| if used(i) { ((i * 6007 + i / 31 * 13) % 255) as i32 - 127 } else { 0 } as i8).collect();
+        let d: Vec<f32> = (0..N_SEL * NX_FF / 32).map(|i| 0.001 * (1 + i * 31 % 97) as f32).collect();
+        let (xq, xd) = (gpu.upload(&q)?, gpu.upload(&d)?);
+        let y = gpu.alloc::<f32>(N_SEL * NX_SPLIT * NX_LATENT)?;
+        gpu.mx_step(&k, NxMatrix::Down, (&table, 2), EXPERT_BYTES, &uniq, N_SEL, &xq, &xd, &y)?;
+        gpu.sync()?;
+        let want = gpu.download(&y.slice(0, N_SEL * NX_LATENT))?;
+
+        let place = |e: usize| form.addr() + (e * EXPERT_BYTES) as u64;
+        let at = gpu.upload(&[0, 1].map(|e| [place(e) + NX_MATRIX as u64, place(e) + FIRST_BYTES as u64]).concat())?;
+        gpu.mx_step_columns(&k, &at, &uniq, N_SEL, &xq, &xd, &y)?;
+        gpu.sync()?;
+        let parts = gpu.download(&y)?;
+        let step: Vec<f32> =
+            (0..N_SEL * NX_LATENT).map(|i| joined(std::array::from_fn(|g| parts[(i / NX_LATENT * NX_SPLIT + g) * NX_LATENT + i % NX_LATENT]))).collect();
+
+        let rows = gpu.alloc::<u8>(2 * NX_ROWS)?;
+        let to = |e: usize| rows.addr() + (e * NX_ROWS) as u64;
+        let (span, sels, work) = (gpu.upload(&[0, 4, 4, 2])?, gpu.upload(&[0, 2, 4, 5, 1, 3])?, gpu.upload(&Gpu::mvq_work([4, 2].into_iter()))?);
+        gpu.mx_rows(&k, &gpu.upload(&[0, 1].map(|e| [place(e) + NX_MATRIX as u64, to(e), 1]).concat())?, &span, &sels, N_SEL, &xq)?;
+        gpu.mx_read(&k, NxMatrix::DownAlone, (&gpu.upload(&[to(0), to(1)])?, &span), &sels, N_SEL, &work, &xq, &xd, &y)?;
+        gpu.sync()?;
+        let read = gpu.download(&y.slice(0, N_SEL * NX_LATENT))?;
+        for (what, got) in [("step", &step), ("read", &read)] {
+            if !bits(got).eq(bits(&want)) {
+                failed.push(format!("down matrices by column, {what}, {} inputs: other bits", if dense { "all" } else { "few" }));
+            }
+        }
+    }
+
+    // parts up to a million times what they add up to
+    let large = |i: usize| ((i * 7919 % 2003) as f32 - 1001.0) * 977.3;
+    let parts: Vec<f32> = (0..NX_SPLIT * NX_LATENT)
+        .map(|i| {
+            let (g, r) = (i / NX_LATENT, i % NX_LATENT);
+            if g < 4 {
+                large(g * NX_LATENT + r)
+            } else {
+                -large((g - 4) * NX_LATENT + r) + (r % 5) as f32 * 0.1
+            }
+        })
+        .collect();
+    let whole: Vec<f32> = (0..NX_LATENT).map(|r| joined(std::array::from_fn(|g| parts[g * NX_LATENT + r]))).collect();
+    let (one, gain) = (gpu.upload(&[1f32])?, gpu.upload(&vec![1f32; NX_LATENT])?);
+    let sum = |v: &[f32], split: bool| -> Result<(Vec<i8>, Vec<f32>), String> {
+        let (q, d) = (gpu.alloc::<i8>(NX_LATENT)?, gpu.alloc::<f32>(NX_LATENT / 32)?);
+        gpu.nx_sum(&k, &gpu.upload(v)?, &one, (1, 1), (&gain, 1e-6), (&q, &d, NX_LATENT), split)?;
+        gpu.sync()?;
+        Ok((gpu.download(&q)?, gpu.download(&d)?))
+    };
+    if sum(&parts, true)? != sum(&whole, false)? {
+        failed.push("the sum of a product's parts: another order".into());
+    }
+    println!("down matrices by column: products and sums compared");
     Ok(())
 }
 
@@ -132,15 +211,29 @@ impl Bench<'_> {
 
     /// All tokens, `per` at a time; as a read where `wide`.
     fn run(&self, l: &mut GpuFfn, io: &[PartIo], per: usize, wide: bool, w: &mut FfnWork) -> Result<Got, String> {
+        self.run_from(l, io, per, wide, w, None, false)
+    }
+
+    /// `run` with the experts in `ram`, if given; `again` as for `GpuFfn::run_wide`.
+    fn run_from(
+        &self,
+        l: &mut GpuFfn,
+        io: &[PartIo],
+        per: usize,
+        wide: bool,
+        w: &mut FfnWork,
+        mut ram: Option<&mut RamExperts>,
+        again: bool,
+    ) -> Result<Got, String> {
         let mut got = Got::default();
         for part in io.chunks(per) {
             self.put(&self.x, &part.iter().flat_map(|t| t.x.iter().copied()).collect::<Vec<_>>())?;
             self.put(&self.routed, &part.iter().flat_map(|t| t.routed.iter().flatten().copied()).collect::<Vec<_>>())?;
             l.begin_step()?;
             let (out, mut experts) = if wide {
-                l.run_wide(self.gpu, &self.k, &self.x, &self.routed, part.len(), w, None)?
+                l.run_wide(self.gpu, &self.k, &self.x, &self.routed, part.len(), w, ram.as_deref_mut(), again)?
             } else {
-                l.run(self.gpu, &self.k, &self.x, &self.routed, part.len(), w, None)?
+                l.run(self.gpu, &self.k, &self.x, &self.routed, part.len(), w, ram.as_deref_mut())?
             };
             experts.extend(l.settle(self.gpu)?);
             self.gpu.sync()?;
@@ -252,6 +345,7 @@ pub fn check_ffn(gpu: &Gpu, m: &Nano, io: &[Vec<PartIo>], failed: &mut Vec<Strin
     }
 
     check_products(gpu, m, routed[0].0, failed)?;
+    check_columns(gpu, m, routed[0].0, failed)?;
     let exact = par_map(routed.len() * n, |i| {
         let (il, io) = routed[i / n];
         m.ffn(il, Rounding::Engine, &io[i % n].x, io[i % n].routed.as_deref())
@@ -261,7 +355,7 @@ pub fn check_ffn(gpu: &Gpu, m: &Nano, io: &[Vec<PartIo>], failed: &mut Vec<Strin
     if exact.iter().enumerate().any(|(i, e)| !bits(&e.out).eq(bits(&routed[i / n].1[i % n].out))) {
         return Err("a feed-forward part of the exact pass gives another output alone".into());
     }
-    let mut w = FfnWork::new(gpu, n, top, Some(FEW_SLOTS))?;
+    let mut w = FfnWork::new(gpu, n, top, Some(Scratch::Whole(FEW_SLOTS)))?;
     // one bank for a layer after the other, with room for all its experts
     let bank = || Ok::<_, String>(Rc::new(RefCell::new(ExpertBank::new(gpu, EXPERT_BYTES, NX_EXPERTS, NX_EXPERTS, vec![0], false, None)?)));
     let mut far = Far::default();
@@ -282,7 +376,7 @@ pub fn check_ffn(gpu: &Gpu, m: &Nano, io: &[Vec<PartIo>], failed: &mut Vec<Strin
     for &(il, io) in [&routed[0], &routed[routed.len() - 1]] {
         let weights = FfnWeights::of(m, il)?;
         // a scratch area knows a layer by its place in the bank, so each bank needs its own
-        let mut w = FfnWork::new(gpu, n, top, Some(FEW_SLOTS))?;
+        let mut w = FfnWork::new(gpu, n, top, Some(Scratch::Whole(FEW_SLOTS)))?;
         let banks = Banks::new(gpu, &[EXPERT_BYTES], FEW_SLOTS, NX_EXPERTS, T_MAX * top, true, false)?;
         banks.pin_all(gpu, &[weights.experts], |_| ())?;
         let mut small = GpuFfn::new(gpu, &weights, 0, banks.of(0))?;
@@ -296,6 +390,33 @@ pub fn check_ffn(gpu: &Gpu, m: &Nano, io: &[Vec<PartIo>], failed: &mut Vec<Strin
             }
         }
         println!("layer {il} with {FEW_SLOTS} slots, the device placing the experts: {} copies", banks.uploads());
+    }
+    // experts in RAM by column: too few slots on the card, and RAM for 76 of them
+    for &(il, io) in [&routed[0], &routed[routed.len() - 1]] {
+        let weights = FfnWeights::of(m, il)?;
+        let mut w = FfnWork::new(gpu, n, top, Some(Scratch::Whole(FEW_SLOTS)))?;
+        let want = b.run(&mut GpuFfn::new(gpu, &weights, 0, bank()?)?, io, 1, false, &mut w)?;
+        let mut ram = RamExperts::new(gpu, vec![(m.g, weights.experts)], NX_EXPERTS, (EXPERT_BYTES, by_column), 1, 0)?;
+        for (few, scratch) in [("few", Scratch::Halves(FEW_SLOTS / 3, FEW_SLOTS)), ("enough", Scratch::Halves(NX_EXPERTS, NX_EXPERTS))] {
+            let mut w = FfnWork::new(gpu, n, top, Some(scratch))?;
+            let banks = Banks::new(gpu, &[FIRST_BYTES], FEW_SLOTS, NX_EXPERTS, T_MAX * top, false, false)?;
+            let mut l = GpuFfn::new(gpu, &weights, 0, banks.of(0))?;
+            // a read in parts finds columns of the part before
+            for (what, per, wide, again) in [
+                ("one by one", 1, false, false),
+                ("in fours", T_MAX, false, false),
+                ("in a read", n, true, false),
+                ("in a read of parts", 7, true, false),
+                ("in a read of parts, whole matrices", 7, true, true),
+                ("in a read after that", n, true, false),
+            ] {
+                let got = b.run_from(&mut l, io, per, wide, &mut w, Some(&mut ram), again)?;
+                if !got.same(&want) {
+                    failed.push(format!("experts, layer {il}, in RAM by column, {few} places for a read, {what}: {}", got.differs(&want, top)));
+                }
+            }
+        }
+        println!("layer {il} with the experts in RAM by column: {} read from the file", ram.from_file);
     }
     if !other_bits.is_empty() {
         failed.push(format!("feed-forward parts: other bits with another number of tokens at a time, layers {other_bits:?}"));
@@ -347,7 +468,7 @@ pub fn bench_nano_ffn(model: &str) -> Result<(), String> {
     let some = |by: usize| (0..WIDE_MAX * NS_WIDTH).map(|i| (i * by % 2003) as f32 / 1000.0 - 1.0).collect::<Vec<_>>();
     b.put(&b.x, &some(7919))?;
     b.put(&b.routed, &some(104_729))?;
-    let mut w = FfnWork::new(&gpu, WIDE_MAX, top, Some(1))?;
+    let mut w = FfnWork::new(&gpu, WIDE_MAX, top, Some(Scratch::Whole(1)))?;
     let which: Vec<usize> = (0..m.s.n_layer).filter(|il| m.s.ff_exp[*il] > 0).take(LAYERS).collect();
     let bank = Rc::new(RefCell::new(ExpertBank::new(&gpu, EXPERT_BYTES, LAYERS * NX_EXPERTS, NX_EXPERTS, (0..LAYERS).collect(), false, None)?));
     let mut layers = Vec::new();
@@ -383,7 +504,9 @@ pub fn bench_nano_ffn(model: &str) -> Result<(), String> {
         time(t, "experts, a step", LAYERS, &mut || layers.iter_mut().try_for_each(|l| l.run(&gpu, &b.k, &b.x, &b.routed, t, &w, None).map(|_| ())))?;
     }
     for t in [64, WIDE_MAX] {
-        time(t, "experts, a read", LAYERS, &mut || layers.iter_mut().try_for_each(|l| l.run_wide(&gpu, &b.k, &b.x, &b.routed, t, &mut w, None).map(|_| ())))?;
+        time(t, "experts, a read", LAYERS, &mut || {
+            layers.iter_mut().try_for_each(|l| l.run_wide(&gpu, &b.k, &b.x, &b.routed, t, &mut w, None, false).map(|_| ()))
+        })?;
     }
     let plain = GpuPlain::new(&gpu, &m, 0)?;
     let pw = PlainWork::new(&gpu, WIDE_MAX, m.s.ff[0])?;

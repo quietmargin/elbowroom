@@ -2,7 +2,9 @@
 //! experts are copied into a bank of slots, see `bank.rs`; one expert that every token uses is always on the card.
 
 use crate::bank::{ExpertBank, Experts};
-use crate::hip::{regroup, DevBuf, Gpu, Kernel, NxKernels, NxMatrix, PartIn, Shared, NS_WIDTH, NX_EXPERTS, NX_FF, NX_LATENT, NX_MATRIX, T_MAX};
+use crate::hip::{
+    regroup, DevBuf, Gpu, Kernel, NxKernels, NxMatrix, PartIn, Shared, NS_WIDTH, NX_EXPERTS, NX_FF, NX_LATENT, NX_MATRIX, NX_ROWS, NX_SCALES, NX_SPLIT, T_MAX,
+};
 use crate::nano::model::Nano;
 use crate::quant::Matrix;
 use crate::ram::RamExperts;
@@ -12,6 +14,9 @@ use std::rc::Rc;
 
 /// Bytes of an expert.
 pub const EXPERT_BYTES: usize = 2 * NX_MATRIX;
+/// Bytes of a slot in the bank if the experts are in page-locked RAM by column: the up matrix and the scales of the other,
+/// of which a step reads the columns it needs from RAM each time.
+pub const FIRST_BYTES: usize = NX_MATRIX + NX_SCALES;
 /// The input of the last product of a layer with experts: the shared expert's inner values, then the normed sum of the
 /// routed ones.
 const JOINED: usize = NX_FF + NX_LATENT;
@@ -123,16 +128,52 @@ pub struct FfnWork {
     joined: (DevBuf<i8>, DevBuf<f32>),
     out: DevBuf<f32>,
     /// for reads
-    lists: Option<(ReadExperts, DevBuf<i32>)>,
+    lists: Option<Lists>,
     cap: usize,
 }
 
+/// Experts a read can hold outside the bank at a time.
+#[derive(Clone, Copy)]
+pub enum Scratch {
+    /// whole ones
+    Whole(usize),
+    /// for experts in RAM by column: so many up matrices, and so many down matrices
+    Halves(usize, usize),
+}
+
+impl Scratch {
+    pub fn bytes(self) -> usize {
+        match self {
+            Scratch::Whole(n) => n * EXPERT_BYTES,
+            Scratch::Halves(up, down) => up * FIRST_BYTES + down * NX_ROWS,
+        }
+    }
+}
+
+/// What a read needs beside the buffers of a step.
+struct Lists {
+    experts: ReadExperts,
+    /// the down matrices, if they are on their own, and the list `mx_rows` takes
+    down: Option<(ReadExperts, Shared<u64>)>,
+    /// of a down matrix that is there, some columns may be missing
+    sparse: bool,
+    /// of the products of a layer; where the down matrices are on their own theirs come behind
+    work: DevBuf<i32>,
+}
+
 impl FfnWork {
-    /// `scratch`: experts a read can hold outside the bank at a time; none if there are no reads.
-    pub fn new(gpu: &Gpu, cap: usize, top: usize, scratch: Option<usize>) -> Result<FfnWork, String> {
+    /// `scratch`: none if there are no reads.
+    pub fn new(gpu: &Gpu, cap: usize, top: usize, scratch: Option<Scratch>) -> Result<FfnWork, String> {
         let sel = cap * top;
+        let area = |slots, bytes| ReadExperts::new(gpu, NX_EXPERTS, sel, slots, bytes);
         let lists = match scratch {
-            Some(slots) => Some((ReadExperts::new(gpu, NX_EXPERTS, sel, slots, EXPERT_BYTES)?, gpu.alloc(3 * (NX_EXPERTS + sel / 32 + 1))?)),
+            Some(s) => {
+                let (experts, down) = match s {
+                    Scratch::Whole(n) => (area(n, EXPERT_BYTES)?, None),
+                    Scratch::Halves(up, down) => (area(up, FIRST_BYTES)?, Some((area(down, NX_ROWS)?, gpu.shared(3 * NX_EXPERTS)?))),
+                };
+                Some(Lists { experts, down, sparse: false, work: gpu.alloc(2 * 3 * (NX_EXPERTS + sel / 32 + 1))? })
+            }
             None => None,
         };
         Ok(FfnWork {
@@ -143,7 +184,8 @@ impl FfnWork {
             small_q: (gpu.alloc(cap * NX_LATENT)?, gpu.alloc(cap * NX_LATENT / 32)?),
             hidden: gpu.alloc(sel * NX_FF)?,
             hidden_q: (gpu.alloc(sel * NX_FF)?, gpu.alloc(sel * NX_FF / 32)?),
-            down: gpu.alloc(sel * NX_LATENT)?,
+            // a step may leave its sums in parts
+            down: gpu.alloc(sel.max(NX_SPLIT * sel.min(T_MAX * top)) * NX_LATENT)?,
             shared: gpu.alloc(cap * NX_FF)?,
             joined: (gpu.alloc(cap * JOINED)?, gpu.alloc(cap * JOINED / 32)?),
             out: gpu.alloc(cap * NS_WIDTH)?,
@@ -186,6 +228,7 @@ pub struct GpuFfn<'a> {
     ids: Shared<i32>,
     slots: Shared<i32>,
     uniq: Shared<i32>,
+    at: Shared<u64>,
     plan_log: Shared<i32>,
     /// the tokens of a plan the host has not followed yet
     planned: usize,
@@ -212,6 +255,7 @@ impl<'a> GpuFfn<'a> {
             ids: gpu.shared(sel)?,
             slots: gpu.shared(sel)?,
             uniq: gpu.shared(5 * sel)?,
+            at: gpu.shared(2 * sel)?,
             plan_log: gpu.shared(1 + 2 * sel)?,
             planned: 0,
         })
@@ -236,19 +280,20 @@ impl<'a> GpuFfn<'a> {
         gpu.nx_act(&k.nx, &w.shared, t, NX_FF, &w.joined.0, &w.joined.1, JOINED)
     }
 
-    /// From the experts' outputs to the layer's.
-    fn finish(&self, gpu: &Gpu, k: &FfnKernels, t: usize, w: &FfnWork) -> Result<DevBuf<f32>, String> {
+    /// From the experts' outputs to the layer's. `split`: as for `nx_sum`.
+    fn finish(&self, gpu: &Gpu, k: &FfnKernels, t: usize, w: &FfnWork, split: bool) -> Result<DevBuf<f32>, String> {
         let (q, d) = &w.joined;
         // the experts' part of each token's row
         let to = (&q.slice(NX_FF, t * JOINED - NX_FF), &d.slice(NX_FF / 32, (t * JOINED - NX_FF) / 32), JOINED);
-        gpu.nx_sum(&k.nx, &w.down, &w.weights, (t, self.top), (&self.latent_norm, self.eps), to)?;
+        gpu.nx_sum(&k.nx, &w.down, &w.weights, (t, self.top), (&self.latent_norm, self.eps), to, split)?;
         gpu.mvg_q8_0(&self.joined, JOINED, NS_WIDTH, q, d, &w.out, 1.0, 0, t, JOINED, NS_WIDTH)?;
         Ok(w.out.slice(0, t * NS_WIDTH))
     }
 
     /// The layer for up to `T_MAX` tokens, and the experts chosen, token after token. Where the device places the experts
     /// itself they come from `settle`, which the caller owes; the list here is then empty.
-    /// `ram`: where the missing ones are copied from, by the layer's place there as in the bank; None for the model file.
+    /// `ram`: the experts by column, by the layer's place there as in the bank, whose slots then hold `FIRST_BYTES` of each;
+    /// None for whole experts from the model file.
     pub fn run(
         &mut self,
         gpu: &Gpu,
@@ -269,6 +314,7 @@ impl<'a> GpuFfn<'a> {
         // the device works on this while the host places the experts
         self.shared(gpu, k, x, t, w)?;
         let mut bank = self.bank.borrow_mut();
+        let mut columns = None;
         let (experts, uniq) = if bank.on_device() {
             self.plan_log.write(&vec![-1; 1 + 2 * sel]);
             let uniq = self.uniq.dev().slice(0, sel * 5);
@@ -279,8 +325,25 @@ impl<'a> GpuFfn<'a> {
             let experts = in_range(&gpu.await_ids(&self.ids, sel)?)?;
             let slots = match ram {
                 Some(ram) => {
-                    ram.fetch(gpu, self.place, &bank.place(self.place, &experts, t)?)?;
-                    bank.slots_of(self.place, &experts)?
+                    let missing = bank.place(self.place, &experts, t)?;
+                    let slots = bank.slots_of(self.place, &experts)?;
+                    // all of them in one call, in the order of `uniq`: the columns come from there, whoever has a slot
+                    let mut each: Vec<u32> = Vec::with_capacity(sel);
+                    experts.iter().for_each(|e| {
+                        if !each.contains(e) {
+                            each.push(*e)
+                        }
+                    });
+                    let from = ram.find(gpu, self.place, &each)?;
+                    let mut at = Vec::with_capacity(2 * each.len());
+                    for (e, from) in each.iter().zip(&from) {
+                        let held = bank.addr_of(self.place, *e as usize).ok_or("an expert has no slot")?;
+                        at.extend([held + NX_MATRIX as u64, from + FIRST_BYTES as u64]);
+                    }
+                    self.at.write(&at);
+                    columns = Some(self.at.dev().slice(0, at.len()));
+                    ram.fetch(gpu, self.place, &missing, FIRST_BYTES)?;
+                    slots
                 }
                 None => bank.plan(gpu, self.place, &experts, t, self.experts)?,
             };
@@ -289,11 +352,14 @@ impl<'a> GpuFfn<'a> {
             (experts, self.uniq.dev().slice(0, uniq.len()))
         };
         let (xq, xd) = (w.small_q.0.slice(0, t * NX_LATENT), w.small_q.1.slice(0, t * NX_LATENT / 32));
-        gpu.mx_step(&k.nx, NxMatrix::Up, bank.mem(), &uniq, sel, &xq, &xd, &w.hidden)?;
+        gpu.mx_step(&k.nx, NxMatrix::Up, bank.mem(), bank.slot_bytes, &uniq, sel, &xq, &xd, &w.hidden)?;
         gpu.nx_act(&k.nx, &w.hidden, sel, NX_FF, &w.hidden_q.0, &w.hidden_q.1, NX_FF)?;
         let (hq, hd) = (w.hidden_q.0.slice(0, sel * NX_FF), w.hidden_q.1.slice(0, sel * NX_FF / 32));
-        gpu.mx_step(&k.nx, NxMatrix::Down, bank.mem(), &uniq, sel, &hq, &hd, &w.down)?;
-        Ok((self.finish(gpu, k, t, w)?, experts))
+        match &columns {
+            Some(at) => gpu.mx_step_columns(&k.nx, at, &uniq, sel, &hq, &hd, &w.down)?,
+            None => gpu.mx_step(&k.nx, NxMatrix::Down, bank.mem(), bank.slot_bytes, &uniq, sel, &hq, &hd, &w.down)?,
+        }
+        Ok((self.finish(gpu, k, t, w, columns.is_some())?, experts))
     }
 
     /// After a `run` whose experts the device placed: waits for its plan and lets the bank follow it. Returns the experts.
@@ -318,7 +384,8 @@ impl<'a> GpuFfn<'a> {
 
     /// `run` for any number of tokens `w` has room for, the same bits. The host waits for the device once and reads the
     /// router's choice; each distinct expert is then read once. The bank does not change. `ram`: as for `run`; None for a
-    /// bank that has them in page-locked memory itself.
+    /// bank that has them in page-locked memory itself. `again`: more tokens of this read follow or came before, so a down
+    /// matrix is fetched whole, once: to add columns to what is there takes longer.
     pub fn run_wide(
         &mut self,
         gpu: &Gpu,
@@ -328,6 +395,7 @@ impl<'a> GpuFfn<'a> {
         t: usize,
         w: &mut FfnWork,
         mut ram: Option<&mut RamExperts>,
+        again: bool,
     ) -> Result<(DevBuf<f32>, Vec<u32>), String> {
         if t == 0 || t > w.cap || self.planned > 0 {
             return Err("experts: too many tokens for a read, or a plan that is not settled".into());
@@ -341,8 +409,11 @@ impl<'a> GpuFfn<'a> {
         let experts = in_range(&chosen)?;
         let by_exp = by_expert(&chosen, NX_EXPERTS).ok_or("experts: a choice out of range")?;
         let mut bank = self.bank.borrow_mut();
-        let (lists, work) = w.lists.as_mut().ok_or("experts: no room for a read")?;
-        let found = lists.list(gpu, &bank, self.place, &by_exp, ram.is_none())?;
+        let Lists { experts: lists, down, sparse, work } = w.lists.as_mut().ok_or("experts: no room for a read")?;
+        if ram.is_some() != down.is_some() {
+            return Err("experts: the scratch area is not made for where they come from".into());
+        }
+        let found = lists.list(gpu, Some(&bank), self.place, &by_exp, ram.is_none())?;
         // per round its products' work, as (first int, ints)
         let (mut entries, mut parts) = (Vec::new(), Vec::new());
         for r in &found.rounds {
@@ -361,18 +432,51 @@ impl<'a> GpuFfn<'a> {
                         // the copies of the round before read the same lists
                         gpu.sync()?;
                     }
-                    ram.fetch(gpu, self.place, &copies)?;
+                    ram.fetch(gpu, self.place, &copies, FIRST_BYTES)?;
                 }
                 None => lists.fetch(gpu, &mut bank, &found, r)?,
             }
             let at = (&lists.addr.slice(first, count), &lists.span.slice(2 * first, 2 * count));
             let work = work.slice(parts[r].0, parts[r].1);
             gpu.mx_read(&k.nx, NxMatrix::Up, at, &lists.sels, sel, &work, &xq, &xd, &w.hidden)?;
-            // over all selections: those of a later round are done again then
-            gpu.nx_act(&k.nx, &w.hidden, sel, NX_FF, &hq, &hd, NX_FF)?;
-            gpu.mx_read(&k.nx, NxMatrix::Down, at, &lists.sels, sel, &work, &hq, &hd, &w.down)?;
+            if down.is_none() {
+                // over all selections: those of a later round are done again then
+                gpu.nx_act(&k.nx, &w.hidden, sel, NX_FF, &hq, &hd, NX_FF)?;
+                gpu.mx_read(&k.nx, NxMatrix::Down, at, &lists.sels, sel, &work, &hq, &hd, &w.down)?;
+            }
         }
-        Ok((self.finish(gpu, k, t, w)?, experts))
+        if let (Some((lists, at)), Some(ram)) = (down, ram) {
+            gpu.nx_act(&k.nx, &w.hidden, sel, NX_FF, &hq, &hd, NX_FF)?;
+            // the down matrices, for which the bank has no slots: of each the columns that are needed and not there yet
+            if again && *sparse {
+                lists.forget();
+            }
+            *sparse = !again;
+            let found = lists.list(gpu, None, self.place, &by_exp, false)?;
+            let of: Vec<Vec<i32>> = found.rounds.iter().map(|r| Gpu::mvq_work((r.first..r.first + r.count).map(|e| found.span[2 * e + 1] as usize))).collect();
+            let (mut first_work, of_all) = (entries.len(), of.concat());
+            gpu.put(&work.slice(first_work, of_all.len()), &of_all)?;
+            for (r, (&Round { first, count, .. }, of)) in found.rounds.iter().zip(&of).enumerate() {
+                if r > 0 {
+                    gpu.sync()?;
+                }
+                let (experts, there) = found.round(r);
+                // of a whole matrix nothing is left to bring
+                let skip = if again { there } else { 0 };
+                ram.in_parts(gpu, self.place, &experts[skip..], |_, part, from| {
+                    let part = skip + part.start..skip + part.end;
+                    let how = |i: usize| if i < there { 0 } else { 1 + u64::from(again) };
+                    let list: Vec<u64> = part.clone().zip(from).flat_map(|(i, from)| [from + NX_MATRIX as u64, found.addr[first + i], how(i)]).collect();
+                    at.write(&list);
+                    let span = lists.span.slice(2 * (first + part.start), 2 * part.len());
+                    gpu.mx_rows(&k.nx, &at.dev().slice(0, list.len()), &span, &lists.sels, sel, &hq)
+                })?;
+                let to = (&lists.addr.slice(first, count), &lists.span.slice(2 * first, 2 * count));
+                gpu.mx_read(&k.nx, NxMatrix::DownAlone, to, &lists.sels, sel, &work.slice(first_work, of.len()), &hq, &hd, &w.down)?;
+                first_work += of.len();
+            }
+        }
+        Ok((self.finish(gpu, k, t, w, false)?, experts))
     }
 }
 

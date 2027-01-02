@@ -57,6 +57,8 @@ The line goes around the whole model, not around its layers. Kernels are launche
 
 Two models share code where the arithmetic is the same: one source, compiled for each shape. Where sharing would put a choice into a hot loop, or would change the kernels of a model that is done, the code is copied instead.
 
+**Half an expert on the card.** Most inputs of the second matrix of a Mistral 5 Nano expert are zero. With the experts in page-locked RAM the bank's slots hold the first matrix and the scales of the second; its weights stay in RAM by column, and a step reads the columns it needs each time. A read brings them into rows on the card first.
+
 `src/models.rs` picks the model by the file's architecture. Mistral 5 Nano runs in the server too, text only. Its draft block is a file of its own (`--draft-model`), and a round's guesses end where the block is no longer sure of them. The shared side can be tested without a card or a model: the tests in `src/generate.rs` run the reply loop on a rule that stands in for one.
 
 ## The source
@@ -82,7 +84,7 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/qwen4/gpu_*.rs` | its layers on the card |
 | `src/qwen4/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels; `host.rs` is the pass over them |
 | `src/qwen4/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
-| `src/nano/` | Mistral 5 Nano, text only: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, the layers on the card in `gpu_*.rs`, its draft block in `gpu_draft.rs`, the pass over them in `forward.rs`, its chats in `chat.rs` and `reply.rs` |
+| `src/nano/` | Mistral 5 Nano, text only: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, the layers on the card in `gpu_*.rs`, the form of the experts in RAM in `columns.rs`, its draft block in `gpu_draft.rs`, the pass over them in `forward.rs`, its chats in `chat.rs` and `reply.rs` |
 | `src/chat_form.rs` | what the server asks of a model's way of writing chats; Qwen4's is in `src/qwen4/chat.rs` and `reply.rs` |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the request read, the parts of a reply |
 | `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

@@ -457,7 +457,7 @@ impl<'a> GpuFfn<'a> {
             return Err(router_failure(gpu, self.il, &chosen, top, ne, &w.logits.slice(0, t * ne), Some(&x)));
         };
         let mut bank = self.bank.borrow_mut();
-        let found = w.experts.list(gpu, &bank, self.il, &by_exp, true)?;
+        let found = w.experts.list(gpu, Some(&bank), self.il, &by_exp, true)?;
         let (rounds, addr, span) = (&found.rounds, &found.addr, &found.span);
         // the down product per round: experts with few selections stay with the wide kernel
         let tiles = self.tiles(gpu, n, ff);
