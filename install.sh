@@ -172,13 +172,21 @@ fi
 if [ -z "$model" ]; then
   new=1 fits=654; (( ram >= 44 )) || fits=546
   (( vram == 0 || vram >= 15000 )) || fits=456
-  echo "  Qwen4-35B-A3B by Unsloth (Apache 2.0), from huggingface.co. Three versions:"
+  echo "  Two models, in files by Unsloth from huggingface.co. Qwen4-35B-A3B (Apache 2.0) in three versions:"
   echo "    Q6  closest to the original; for 48 GB of RAM or more. 49 GiB of disk"
   echo "    Q5  holds 2 GiB less RAM, which suits 32 GB. 46 or 40 GiB of disk"
   echo "    Q4  the fastest and the furthest from the original; for 12 GB cards. 44 or 34 GiB of disk"
-  ask "Q[6], Q[5] or Q[4]? (${fits:0:1})" "$fits"
+  echo "  and Mistral 5 Nano (Mistral's own licence):"
+  echo "    N   the larger model, and slower; for 64 GB of RAM and a 16 GB card. 53 GiB of disk"
+  ask "Q[6], Q[5], Q[4] or [N]ano? (${fits:0:1})" "${fits}n"
   quant=q6 name=Qwen4-35B-A3B-UD-Q6_K_XL size=49 usual_way=p
-  if [ "$answer" != 6 ]; then
+  if [ "$answer" = n ]; then
+    quant=nano-q4 name=NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL size=53
+    echo "  Read its licence before you use it: https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md"
+    # 64 GB show as 60 to 62 GiB
+    (( ram >= 56 )) || note "$ram GiB of RAM: it gets slower the fewer of its experts fit, and no machine with less than 64 GB has run it."
+    (( vram == 0 || vram >= 15000 )) || note "it has only run on a 16 GB card."
+  elif [ "$answer" != 6 ]; then
     bits=$answer more=6 mix=46
     quant=q$bits name=Qwen4-35B-A3B-UD-Q${bits}_K_XL size=40
     [ "$bits" = 5 ] || size=34 more=10 mix=44
@@ -221,37 +229,46 @@ if [ -n "$model" ]; then
   # so that a settings file from before shows it too
   grep -qs '^GIVE_BACK=' elbowroom.conf || keep GIVE_BACK 512
   copies=''; [ ! -f elbowroom.conf ] || copies=$(. ./elbowroom.conf; echo "${COPIES:-16}")
-  if [ -n "$new" ] && (( ram < 44 )) && [ "${copies:-16}" = 16 ]; then
+  if [ -n "$new" ] && [ "$quant" != nano-q4 ] && (( ram < 44 )) && [ "${copies:-16}" = 16 ]; then
     keep COPIES 4; note "COPIES is 4 in place of 16, to hold 750 MiB less RAM. Going back in a long conversation may read more of it again."
   fi
-  enc=''
-  if [ "$(python3 -I tools/model.py quant "$model" 2> /dev/null)" = nano-q4 ]; then
-    enc="$(dirname "$model")/mmproj-BF16.gguf"
-    if [ -f "$enc" ]; then ok "images: $enc"; keep MMPROJ "$enc"
-    else note "Mistral 5 Nano: to read images it needs its own image encoder, mmproj-BF16.gguf of 3.4 GB, in the folder of the model. Then run this again."; fi
+  # each model has an encoder of its own, and MMPROJ may be that of the other one
+  kind=$(python3 -I tools/model.py quant "$model" 2> /dev/null)
+  enc='' had='' beside=$(dirname "$model")/mmproj-BF16.gguf bytes=902822144 others=3375479264 gb=0.9
+  [ "$kind" != nano-q4 ] || bytes=3375479264 others=902822144 gb=3.4
+  has_bytes() { [ -f "$1" ] && [ "$(stat -Lc %s "$1")" = "$2" ]; }
+  echo "  To read images it needs one more file, its image encoder, mmproj-BF16.gguf, $gb GB."
+  [ ! -f elbowroom.conf ] || had=$(. ./elbowroom.conf; echo "${MMPROJ:-}")
+  if [ "$kind" = nano-q4 ]; then
+    # run.sh takes the one next to this model
+    ! has_bytes "$beside" "$bytes" || enc=$beside
   else
-    echo "  To read images it needs one more file, mmproj-BF16.gguf, 0.9 GB."
-    [ ! -f elbowroom.conf ] || enc=$(. ./elbowroom.conf; echo "${MMPROJ:-}")
-    [ -f "$enc" ] || enc=$(find "$(dirname "$model")" "$HOME/models" -maxdepth 3 -name mmproj-BF16.gguf -size 902822144c 2> /dev/null | head -1)
-    if [ -n "$enc" ]; then
-      ok "already here: $enc"; keep MMPROJ "$enc"
-    else
-      while [ -z "$enc" ]; do
-        ask "[d]ownload it next to the model, [p]oint to a file or folder that has it, [s]kip or [q]uit? (d)" dpsq
-        case "$answer" in
-          q) stop ;;
-          s) break ;;
-          d)
-            if (( dry )); then echo "  would fetch it next to the model"; break; fi
-            enc=$(python3 -I tools/model.py image-encoder "$(dirname "$model")") || enc='' ;;
-          p)
-            printf '  file or folder: '; read -r where || stop "No answer to read."
-            [ -z "$where" ] || enc=$(python3 -I tools/model.py find-encoder "$where") || enc='' ;;
-        esac
-      done
-      if [ -n "$enc" ]; then ok "$enc"; keep MMPROJ "$enc"; elif [ "$answer" = s ]; then note "images are off for now."; fi
-    fi
+    enc=$had; if [ ! -f "$enc" ] || has_bytes "$enc" "$others"; then enc=''; fi
+    [ -n "$enc" ] || enc=$(find "$(dirname "$model")" "$HOME/models/" -maxdepth 3 -name mmproj-BF16.gguf -size "${bytes}c" 2> /dev/null | head -1)
   fi
+  if [ -n "$enc" ]; then
+    ok "already here: $enc"
+  else
+    while [ -z "$enc" ]; do
+      ask "[d]ownload it next to the model, [p]oint to a file or folder that has it, [s]kip or [q]uit? (d)" dpsq
+      case "$answer" in
+        q) stop ;;
+        s) break ;;
+        d)
+          if (( dry )); then echo "  would fetch it next to the model"; break; fi
+          enc=$(python3 -I tools/model.py image-encoder --quant="$kind" "$(dirname "$model")") || enc='' ;;
+        p)
+          printf '  file or folder: '; read -r where || stop "No answer to read."
+          [ -z "$where" ] || enc=$(python3 -I tools/model.py find-encoder --quant="$kind" "$where") || enc=''
+          if [ -n "$enc" ] && [ "$kind" = nano-q4 ] && [ "$(dirname "$enc")" != "$(dirname "$model")" ]; then
+            if run ln -s "$enc" "$beside"; then echo "  linked next to the model; keep that file"; enc=$beside; else enc=''; fi
+          fi ;;
+      esac
+    done
+    if [ -n "$enc" ]; then ok "$enc"; elif [ "$answer" = s ]; then note "images are off for now."; fi
+  fi
+  # with Nano a path that is there stays, for the day MODEL is changed back: run.sh looks next to the model then
+  if [ -n "$enc" ] && ! { [ "$kind" = nano-q4 ] && [ -f "$had" ]; }; then keep MMPROJ "$enc"; fi
 fi
 
 bold "Done"

@@ -4,8 +4,8 @@
   model.py check <folder or first file> [--quant=Q] [--sha]   is it a quant Elbowroom runs, and complete? --sha also reads every byte
   model.py download [--quant=Q] [<folder> [<other>]]          fetch it, to ~/models/ unless given; a broken-off download goes on
   model.py quant <first file>                                 which quant it is
-  model.py image-encoder <folder>                             fetch Qwen4's image encoder
-  model.py find-encoder <folder or file>                      is that image encoder there? Under any name
+  model.py image-encoder [--quant=Q] <folder>                 fetch the image encoder; each of the two models has its own
+  model.py find-encoder [--quant=Q] <folder or file>          is that image encoder there? Under any name
 
 For Qwen4-35B-A3B, Q is q6, q5, q4, or q5-q8table or q4-q8table: that file with the lookup table of the Q6 file, which is closer
 to the original. For those two, `download` links the parts that are in ~/models, beside <folder> or in <other>, and fetches the rest.
@@ -53,6 +53,8 @@ QUANTS = {
     'nano-q4': (NANO, NANO_FILES),
 }
 ENCODER = ('mmproj-BF16.gguf', 902822144, 'db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e')
+# run.sh looks for mmproj-*.gguf next to the model
+NANO_ENCODER = ('mmproj-BF16.gguf', 3375479264, '6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b')
 ARCH, LAYERS = 'qwen4exp', 40
 # so many of its layers have experts
 NANO_ARCH, NANO_EXPERTS = 'nemochonk', 28
@@ -228,18 +230,18 @@ def check(where, sha, quant=None):
     return first, is_quant
 
 
-def find_encoder(where):
+def find_encoder(where, encoder):
     where = os.path.abspath(os.path.expanduser(where))
     if not os.path.exists(where):
         raise Bad(f'no such file or folder: {where}')
-    _, size, digest = ENCODER
+    _, size, digest = encoder
     paths = [where] if os.path.isfile(where) else []
     for folder, files in walk(where):
         paths += [os.path.join(folder, name) for name in files if name.endswith('.gguf')]
     for p in paths:
         if os.path.isfile(p) and os.path.getsize(p) == size and sha256(p) == digest:
             return p
-    raise Bad(f'{where} is not the image encoder Elbowroom runs' if os.path.isfile(where) else f'the image encoder is not under {where}')
+    raise Bad(f'{where} is not the image encoder Elbowroom runs with this model' if os.path.isfile(where) else f'the image encoder is not under {where}')
 
 
 def sha256(path):
@@ -314,6 +316,7 @@ def main(args):
         raise Bad(f'unknown option {unknown[0]}')
     if quant is not None and quant not in QUANTS:
         raise Bad(f'no quant {quant!r}; there are {", ".join(QUANTS)}')
+    encoder, base = (NANO_ENCODER, NANO_BASE) if quant == 'nano-q4' else (ENCODER, BASE)
     match args:
         case ['check', where]:
             print(check(where, '--sha' in flags, quant)[0])
@@ -332,10 +335,10 @@ def main(args):
             print(check(folder, False, quant)[0])
         case ['image-encoder', folder]:
             folder = os.path.abspath(os.path.expanduser(folder))
-            fetch(folder, [(ENCODER[0], *ENCODER)])
-            print(os.path.join(folder, ENCODER[0]))
+            fetch(folder, [(encoder[0], *encoder)], base)
+            print(os.path.join(folder, encoder[0]))
         case ['find-encoder', where]:
-            print(find_encoder(where))
+            print(find_encoder(where, encoder))
         case _:
             raise Bad(__doc__)
 

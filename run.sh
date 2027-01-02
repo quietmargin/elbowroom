@@ -30,6 +30,12 @@ if LC_ALL=C grep -qa nemochonk <(head -c 4096 "$MODEL"); then
   (( DRAFT > 0 )) || DRAFT_MODEL=''
 else
   DRAFT_MODEL=''
+  # or that of Mistral 5 Nano: its name is at the start of the file
+  if [ -f "$MMPROJ" ] && LC_ALL=C grep -qa NemoChonk <(head -c 4096 "$MMPROJ"); then
+    MMPROJ=''
+    for f in "$(dirname "$MODEL")"/mmproj-*.gguf; do [ ! -f "$f" ] || MMPROJ=$f; done
+    [ -n "$MMPROJ" ] || note="Qwen4: started without images, as MMPROJ is the image encoder of Mistral 5 Nano. ./install.sh sets the right one"
+  fi
 fi
 
 # only the blocks of Mistral 5 Nano's experts are made of them

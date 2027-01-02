@@ -65,20 +65,13 @@ The larger model: 95B parameters, of which 7B work on a token. Its full name is 
 | RAM | made for 64 GB. All its experts take about 46 GiB. They are given back while other programs need the memory, and read from the SSD again |
 | Disk | 53 GiB |
 | Accuracy | the same top token as a pass in 64-bit arithmetic on 98.5% of 24,564 positions. llama.cpp was not run on it. [How it is measured](CONTRIBUTING.md#the-accuracy-gate) |
-| Images | PNG and JPEG, up to 1,540 pixels a side, larger ones are made smaller. They need the model's own `mmproj-BF16.gguf` (3.4 GB, from the same place) in the folder of the model. One of 700 x 700 takes about 2 seconds before the reply starts, one of full size about 6 |
-| Not there yet | the installer does not offer it |
+| Images | PNG and JPEG, up to 1,540 pixels a side, larger ones are made smaller. They need the model's own image encoder (3.4 GB), which the installer offers. One of 700 x 700 takes about 2 seconds before the reply starts, one of full size about 6 |
 
 Its reasoning can be set to less, but not turned off.
 
 **With less RAM it gets slower.** Held to about 29 GiB for the experts, and without drafts, it wrote 39 tokens/s in place of 61. No machine with less than 64 GB has run it.
 
-**To set it up,** run the installer as [below](#install) and skip its model part, then fetch the model. This goes to `~/models` unless you add a folder, and its last line is the path of the first file:
-
-```sh
-python3 tools/model.py download --quant=nano-q4
-```
-
-Put that path into `elbowroom.conf` as `MODEL`, and start with `./run.sh`. The draft block is found next to it. To change between the two models, change `MODEL` and restart.
+**To set it up,** choose `N` in the last part of the [installer](#install). It fetches the model with its draft block, 53 GiB, and the image encoder if you want images. Run it again to change to the other model. If you have both, changing `MODEL` in `elbowroom.conf` and restarting is enough.
 
 Its licence is Mistral's own, the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md). Read it before you use the model.
 
@@ -89,7 +82,7 @@ Its licence is Mistral's own, the [Mistral 5 Ecosystem Open-Weight License](http
 | System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora 45, Ubuntu 24.04 in a container |
 | Card | RDNA 4 with 16 GB or more; with Q4, 12 GB should do. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
 | RAM | 48 GB for Q6, 32 GB for Q5 or Q4 with little else running, 64 GB for Mistral 5 Nano | 64 GB, and Q5 and Q4 under a limit of 25,000 MiB |
-| Disk | 37 to 57 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
+| Disk | 37 to 60 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
 
 The R9700 uses the same chip as the RX 9070 XT, and the kernels also compile for the RX 9060 series. Both are untested.
 
@@ -159,6 +152,8 @@ You should be able to trust what you run. Elbowroom is kept small on purpose, so
 
 ## Known issues
 
+- **Photos that are stored sideways are read sideways.** Many phones save a photo unturned, with a note on how to turn it (EXIF), and the engine does not read that note. Text in a turned picture is then misread, often with no hint of it in the reply. Turn such photos first.
+- **`tool_choice` is ignored:** the model decides by itself whether it calls a tool.
 - **A rare wrong token while reading a long prompt.** In the last two searches, one token's values came out different once in about 12,800 reads of the same prompt. Earlier builds showed it more often. When it happens a reply can take other words; it does not crash. The cause is not known.
 - The text of a control token inside a message (say `<|im_end|>` in a file a tool reads) is read as that token. llama-server does the same.
 
