@@ -5,6 +5,7 @@ use crate::chat_form::ChatForm;
 use crate::forward::{Forward, OnCard};
 use crate::generate::VRAM_NOT_BUFFERS_MIB;
 use crate::gguf::{Gguf, Value};
+use crate::image::Prepare;
 use crate::math64::Rounding;
 use crate::tokenizer::Tokenizer;
 use crate::{nano, qwen4};
@@ -112,6 +113,14 @@ impl<'a> Weights<'a> {
                 }))
             }
         }
+    }
+
+    /// How images are made ready for the encoder in `file`.
+    pub fn image_prep(&self, file: &Gguf) -> Result<Box<dyn Prepare>, String> {
+        Ok(match self {
+            Weights::Qwen4(_) => Box::new(crate::image::Prep::from_gguf(file)?),
+            Weights::Nano(_) => return Err("the engine takes no images for this model yet: start it without --mmproj".into()),
+        })
     }
 
     /// The slow, plain pass on the host.

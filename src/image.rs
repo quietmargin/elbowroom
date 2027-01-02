@@ -16,6 +16,46 @@ const MAX_SOURCE_PIXELS: usize = 1 << 27;
 /// llama.cpp's cap on the tokens of an image when the file and the user set none (`set_default_max_tokens(46 * 46)`).
 const DEFAULT_MAX_TOKENS: usize = 46 * 46;
 
+/// How a model wants its images before its encoder sees them.
+pub trait Prepare {
+    /// A PNG or JPEG file to pixels.
+    fn decode(&self, file: &[u8]) -> Result<Rgb, String>;
+
+    /// The size an image of `w` by `h` is resized to, both sides multiples of `cell`.
+    fn size(&self, w: usize, h: usize) -> (usize, usize);
+
+    /// Pixels a side of what becomes one row for the language model.
+    fn cell(&self) -> usize;
+
+    /// The rows an image of a target size becomes, breaks between the lines of the grid included.
+    fn rows(&self, w: usize, h: usize) -> usize;
+
+    /// The image in a target size, as the encoder takes it.
+    fn pixels(&self, img: &Rgb, w: usize, h: usize) -> Vec<f32>;
+}
+
+impl Prepare for Prep {
+    fn decode(&self, file: &[u8]) -> Result<Rgb, String> {
+        decode(file)
+    }
+
+    fn size(&self, w: usize, h: usize) -> (usize, usize) {
+        self.target_size(w, h)
+    }
+
+    fn cell(&self) -> usize {
+        self.patch * self.merge
+    }
+
+    fn rows(&self, w: usize, h: usize) -> usize {
+        self.tokens(w, h)
+    }
+
+    fn pixels(&self, img: &Rgb, w: usize, h: usize) -> Vec<f32> {
+        self.normalize(&resize(img, w, h))
+    }
+}
+
 /// What the sizing takes from the mmproj file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Prep {

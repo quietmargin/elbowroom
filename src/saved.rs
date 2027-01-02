@@ -79,6 +79,11 @@ impl Shelf {
         self.waiting.iter().map(Waiting::bytes).sum()
     }
 
+    /// Whether token `id` is in a conversation that waits.
+    pub fn contains(&self, id: u32) -> bool {
+        self.waiting.iter().any(|w| w.text.ctx.contains(&id))
+    }
+
     /// `card`: what the card holds, of which `undo` tokens can be taken back.
     pub fn plan(&self, card: &Text, undo: usize, prompt: &[u32]) -> Plan {
         let here = reach(&card.ctx, &card.kept, undo, prompt);

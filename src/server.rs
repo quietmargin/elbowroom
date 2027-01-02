@@ -5,7 +5,7 @@ use crate::chat_form::ChatForm;
 use crate::forward::{Forward, Kept, OnCard, ROW};
 use crate::generate::{end_tokens, feed, reply, Budget, Fed};
 use crate::gguf::Gguf;
-use crate::image::{self, Prep, Rgb};
+use crate::image::{Prepare, Rgb};
 use crate::json::{obj, Json};
 use crate::models::{CardOpts, Room, Weights};
 use crate::output::Part;
@@ -116,22 +116,24 @@ fn row_id(number: u32, row: usize) -> u32 {
 
 /// An image the trunk holds, or is about to.
 struct Picture {
-    /// unique among the images the trunk holds
+    /// unique among the images that the trunk and the conversations that wait hold
     number: u32,
     /// the file as it was sent: two images are the same if these are
     file: Vec<u8>,
-    /// rows of the grid: columns and rows
+    /// the grid, in columns and rows of cells
     nx: usize,
     ny: usize,
-    /// what the encoder made of it, [nx * ny][n_embd], once it has: an image the trunk must read again, from a
+    /// the rows it is for the model
+    n: usize,
+    /// what the encoder made of it, [n][n_embd], once it has: an image the trunk must read again, from a
     /// kept copy or from the start, is not encoded again
     rows: RefCell<Option<Rc<Vec<f32>>>>,
 }
 
 /// What the server reads images with.
 struct Eye {
-    prep: Prep,
-    /// the images the trunk holds
+    prep: Box<dyn Prepare>,
+    /// the images the trunk holds, and those of the conversations that wait
     held: Vec<Picture>,
 }
 
@@ -194,13 +196,13 @@ fn feed_pictures(
         let start = Instant::now();
         let mut px = Vec::with_capacity(fresh.len());
         for p in &fresh {
-            let (w, h) = (p.nx * eye.prep.patch * eye.prep.merge, p.ny * eye.prep.patch * eye.prep.merge);
-            let img = match decoded.iter().find(|(n, _)| *n == p.number) {
-                Some((_, img)) => image::resize(img, w, h),
+            let (w, h) = (p.nx * eye.prep.cell(), p.ny * eye.prep.cell());
+            let ready = match decoded.iter().find(|(n, _)| *n == p.number) {
+                Some((_, img)) => eye.prep.pixels(img, w, h),
                 // the trunk held it, and must read it again
-                None => image::resize(&image::decode(&p.file)?, w, h),
+                None => eye.prep.pixels(&eye.prep.decode(&p.file)?, w, h),
             };
-            px.push((eye.prep.normalize(&img), w, h));
+            px.push((ready, w, h));
         }
         let out = fwd.encode(&px)?;
         for (p, o) in fresh.iter().zip(out) {
@@ -224,7 +226,7 @@ fn feed_pictures(
         }
         let n = if body[at] & ROW != 0 {
             let p = of(body[at])?;
-            let n = p.nx * p.ny;
+            let n = p.n;
             let r = &rows.iter().find(|(n, _)| *n == p.number).ok_or("an image was not encoded")?.1;
             if at + n > body.len() || body[at] & ((1 << ROW_BITS) - 1) != 0 {
                 return Err("part of an image in a prompt".into());
@@ -589,18 +591,18 @@ impl Engine<'_> {
             }
             of_file.push(pictures.len());
             if let Some(p) = eye.held.iter().find(|p| p.file == *file) {
-                pictures.push(Picture { number: p.number, file: file.clone(), nx: p.nx, ny: p.ny, rows: p.rows.clone() });
+                pictures.push(Picture { number: p.number, file: file.clone(), nx: p.nx, ny: p.ny, n: p.n, rows: p.rows.clone() });
                 continue;
             }
-            let img = image::decode(file).map_err(|e| bad(format!("an image could not be read: {e}")))?;
-            let (w, h) = eye.prep.target_size(img.w, img.h);
-            let (nx, ny) = (w / (eye.prep.patch * eye.prep.merge), h / (eye.prep.patch * eye.prep.merge));
-            if nx * ny >= 1 << ROW_BITS || nx * ny > self.fwd.long() {
-                return Err(bad(format!("an image of {} rows is too large", nx * ny)));
+            let img = eye.prep.decode(file).map_err(|e| bad(format!("an image could not be read: {e}")))?;
+            let (w, h) = eye.prep.size(img.w, img.h);
+            let (nx, ny, n) = (w / eye.prep.cell(), h / eye.prep.cell(), eye.prep.rows(w, h));
+            if n >= 1 << ROW_BITS || n > self.fwd.long() {
+                return Err(bad(format!("an image of {n} rows is too large")));
             }
             let number = (0..).find(|n| !eye.held.iter().chain(&pictures).any(|p| p.number == *n)).expect("some number is free");
             decoded.push((number, img));
-            pictures.push(Picture { number, file: file.clone(), nx, ny, rows: RefCell::new(None) });
+            pictures.push(Picture { number, file: file.clone(), nx, ny, n, rows: RefCell::new(None) });
         }
         let prompt_of = |chat: &Chat| {
             let (text, places) = self.form.render(chat);
@@ -608,7 +610,7 @@ impl Engine<'_> {
             for &(at, file) in &places {
                 let p = &pictures[of_file[file]];
                 prompt.extend(self.tok.tokenize(&text.as_bytes()[done..at], done == 0, true));
-                prompt.extend((0..p.nx * p.ny).map(|r| row_id(p.number, r)));
+                prompt.extend((0..p.n).map(|r| row_id(p.number, r)));
                 done = at;
             }
             prompt.extend(self.tok.tokenize(&text.as_bytes()[done..], done == 0, true));
@@ -702,10 +704,11 @@ impl Engine<'_> {
         let fed =
             feed_pictures(&mut *self.fwd, &mut self.ctx, &mut self.copies, &prompt, &marks, self.eye.as_ref(), &pictures, &decoded, &mut || connected(stream));
         self.asked = self.ctx.len();
-        // the images the trunk holds now, whatever came of the request
+        // the images the trunk or a conversation that waits holds now, whatever came of the request: the number of one that is
+        // forgotten may go to another image
         if let Some(eye) = self.eye.as_mut() {
-            let ctx = &self.ctx;
-            let holds = |p: &Picture| ctx.contains(&row_id(p.number, 0));
+            let (ctx, shelf) = (&self.ctx, &self.shelf);
+            let holds = |p: &Picture| ctx.contains(&row_id(p.number, 0)) || shelf.contains(row_id(p.number, 0));
             eye.held.retain(holds);
             let new: Vec<Picture> = pictures.into_iter().filter(|p| holds(p) && !eye.held.iter().any(|h| h.number == p.number)).collect();
             eye.held.extend(new);
@@ -1093,7 +1096,7 @@ pub fn serve(model_path: &str, o: &ServeOpts) -> Result<(), String> {
     // the port is taken before the model is loaded, so a second server stops at once
     let listener = TcpListener::bind(("127.0.0.1", o.port)).map_err(|e| format!("127.0.0.1:{}: {e}", o.port))?;
     let mmproj = o.mmproj.as_ref().map(|path| Gguf::open(Path::new(path))).transpose()?;
-    let eye = mmproj.as_ref().map(|file| Prep::from_gguf(file).map(|prep| Eye { prep, held: Vec::new() })).transpose()?;
+    let eye = mmproj.as_ref().map(|file| m.image_prep(file).map(|prep| Eye { prep, held: Vec::new() })).transpose()?;
     let block = o.draft_model.as_ref().filter(|_| o.draft > 0).map(|path| Gguf::open(Path::new(path))).transpose()?;
     let mut fwd = m.on_card(&CardOpts { n_ctx: o.n_ctx, room: Room::of(o.vram, o.n_slots), pin: o.pin, draft: block.as_ref(), encoder: mmproj.as_ref() })?;
     if let Some(mib) = o.give_back {

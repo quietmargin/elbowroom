@@ -209,7 +209,7 @@ pub trait OnCard: Forward {
         Err("no image encoder".into())
     }
 
-    /// The rows of an image of `nx` by `ny` rows, row after row, in place of tokens. No row can be taken back.
+    /// The rows of an image, as `encode` gave them, in place of tokens; `nx` by `ny`: its grid. No row can be taken back.
     fn read_image(&mut self, _rows: &[f32], _nx: usize, _ny: usize) -> Result<(), String> {
         Err("the model takes no images".into())
     }
