@@ -16,6 +16,11 @@ pub trait ChatForm {
     /// The reasoning efforts the model takes, the most first; with "off" if its reasoning can be turned off.
     fn efforts(&self) -> &'static [&'static str];
 
+    /// Why the model's template does not take this chat, if it does not.
+    fn refuses(&self, _chat: &Chat) -> Option<&'static str> {
+        None
+    }
+
     /// The prompt, and for each image in it where its rows go (a byte offset, between the image's start and end tokens) and
     /// which of `Chat::images` it is, in the prompt's order.
     fn render(&self, chat: &Chat) -> (String, Vec<(usize, usize)>);

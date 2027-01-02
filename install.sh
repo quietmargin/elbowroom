@@ -226,7 +226,9 @@ if [ -n "$model" ]; then
   fi
   enc=''
   if [ "$(python3 -I tools/model.py quant "$model" 2> /dev/null)" = nano-q4 ]; then
-    note "Mistral 5 Nano: the engine does not read images with it yet, so there is no image encoder to set up."
+    enc="$(dirname "$model")/mmproj-BF16.gguf"
+    if [ -f "$enc" ]; then ok "images: $enc"; keep MMPROJ "$enc"
+    else note "Mistral 5 Nano: to read images it needs its own image encoder, mmproj-BF16.gguf of 3.4 GB, in the folder of the model. Then run this again."; fi
   else
     echo "  To read images it needs one more file, mmproj-BF16.gguf, 0.9 GB."
     [ ! -f elbowroom.conf ] || enc=$(. ./elbowroom.conf; echo "${MMPROJ:-}")

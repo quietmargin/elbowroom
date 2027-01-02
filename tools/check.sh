@@ -98,6 +98,9 @@ case "$what" in
     r=0; "$E" nano-save "$MODEL" "$DRAFT_MODEL" "$out/save.ids" --n=40 "$vram" $ram > "$out/save.log" 2>&1 || r=1; result $r "conversations saved to RAM and back, bit for bit"
     r=0; ELBOW_CHECK=1 "$E" nano-draft "$MODEL" "$DRAFT_MODEL" "$out/exact.ids" --n=40 "$vram" $ram > "$out/bounds.log" 2>&1 || r=1; result $r "drafts against the exact ones, with every launch checked (ELBOW_CHECK)"
     r=0; "$E" nano-draft "$MODEL" "$DRAFT_MODEL" "$out/read.ids" --n=40 "$vram" $ram --no-exact > "$out/wide.log" 2>&1 || r=1; result $r "reads, drafts and steps of 4 against single steps, bit for bit"
+    if [ -n "$encoder" ]; then
+      r=0; "$E" nano-image "$MODEL" "$DRAFT_MODEL" "$encoder" tests/images/rectangle.png --n=40 "$vram" $ram > "$out/image.log" 2>&1 || r=1; result $r "an image read at once against steps, bit for bit"
+    fi
     [ $failed = 0 ] || die "something failed; the logs are in $out/"
     ;;
   nano-exact)

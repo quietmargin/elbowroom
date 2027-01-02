@@ -42,9 +42,14 @@ impl ChatForm for Form {
         &EFFORTS
     }
 
-    /// Images are not in it: the engine takes none for this model yet.
+    fn refuses(&self, chat: &Chat) -> Option<&'static str> {
+        let in_system = chat.messages.iter().any(|m| m.role == Role::System && !m.images.is_empty());
+        in_system.then_some("this model takes images in messages of the user and of tools only")
+    }
+
+    /// An image's rows have no start token; `[IMG_END]` stands where the break after the last row of the grid would.
     fn render(&self, chat: &Chat) -> (String, Vec<(usize, usize)>) {
-        (render(chat), Vec::new())
+        render(chat)
     }
 
     /// A reply has no token of its own at its start: it is where the message before it ends.
@@ -92,9 +97,9 @@ fn tool(spec: &Json) -> Json {
 }
 
 /// The prompt's text, without the `<s>` the tokenizer puts before it. Messages of the same role that follow each other are
-/// one turn, their texts with an empty line between.
-pub fn render(chat: &Chat) -> String {
-    let mut p = String::new();
+/// one turn, their texts with an empty line between. With it the place of each image's rows, see `ChatForm::render`.
+pub fn render(chat: &Chat) -> (String, Vec<(usize, usize)>) {
+    let (mut p, mut places) = (String::new(), Vec::new());
     let mut first_user = true;
     // the ids of the calls of the last assistant turn, for the order of their results
     let mut ids: Vec<&str> = Vec::new();
@@ -109,8 +114,18 @@ pub fn render(chat: &Chat) -> String {
                     }
                     p += &format!("[MODEL_SETTINGS]{}[/MODEL_SETTINGS]", obj([("reasoning_effort", Json::str(chat.effort))]).dump_spaced());
                 }
-                let texts: Vec<&str> = turn.iter().map(|m| m.content.as_str()).filter(|t| !t.is_empty()).collect();
-                p += &format!("[INST]{}[/INST]", texts.join("\n\n"));
+                p += "[INST]";
+                // the turn's only image goes before its text if it is the last thing in it
+                let last = turn.iter().rfind(|m| !m.content.is_empty() || !m.images.is_empty());
+                let ends = last.and_then(|m| m.images.last().filter(|i| i.0 == m.content.len()));
+                let one = turn.iter().map(|m| m.images.len()).sum::<usize>() == 1;
+                let moved = ends.filter(|_| one && turn.iter().any(|m| m.content.len() > m.breaks.len()));
+                if let Some(image) = moved {
+                    put_image(image.1, &mut p, &mut places);
+                }
+                let mut after_text = false;
+                turn.iter().for_each(|m| put(m, moved.is_some(), &mut after_text, &mut p, &mut places));
+                p += "[/INST]";
             }
             Role::Assistant => {
                 assistant(turn, &mut p);
@@ -129,12 +144,49 @@ pub fn render(chat: &Chat) -> String {
                 let of = |m: &Message, id: &str| m.tool_call_id.as_deref() == Some(id);
                 let named = ids.iter().flat_map(|id| turn.iter().filter(move |m| of(m, id)));
                 let others = turn.iter().filter(|m| !ids.iter().any(|id| of(m, id)));
-                named.chain(others).for_each(|m| p += &format!("[TOOL_RESULTS]{}[/TOOL_RESULTS]", m.content));
+                for m in named.chain(others) {
+                    p += "[TOOL_RESULTS]";
+                    put(m, false, &mut false, &mut p, &mut places);
+                    p += "[/TOOL_RESULTS]";
+                }
                 ids.clear();
             }
         }
     }
-    p
+    (p, places)
+}
+
+fn put_image(image: usize, p: &mut String, places: &mut Vec<(usize, usize)>) {
+    places.push((p.len(), image));
+    *p += "[IMG_END]";
+}
+
+/// The texts of a message and its images, unless its image stands at the start of the turn (`moved`). `after_text`: a text is
+/// the last thing so far, and an empty line goes before the next message's.
+fn put(m: &Message, moved: bool, after_text: &mut bool, p: &mut String, places: &mut Vec<(usize, usize)>) {
+    let mut line = if *after_text { "\n\n" } else { "" };
+    let mut text = |from: usize, to: usize, line: &mut &str, p: &mut String| {
+        // without the new lines the template does not have
+        let t: String = m.content[from..to].char_indices().filter(|(i, _)| !m.breaks.contains(&(from + i))).map(|(_, c)| c).collect();
+        if !t.is_empty() {
+            *p += std::mem::take(line);
+            *p += &t;
+            *after_text = true;
+        }
+    };
+    let mut done = 0;
+    for &(at, image) in &m.images {
+        text(done, at, &mut line, p);
+        done = at;
+        if !moved {
+            put_image(image, p, places);
+            line = "";
+        }
+    }
+    text(done, m.content.len(), &mut line, p);
+    if !moved && m.images.last().is_some_and(|i| m.content[i.0..].is_empty()) {
+        *after_text = false;
+    }
 }
 
 /// The reasoning and the text of an assistant's turn.
@@ -160,7 +212,7 @@ mod tests {
     use super::*;
 
     fn text(body: &str) -> Result<String, String> {
-        Chat::from_request(&Json::parse(body).unwrap(), &EFFORTS, "high").map(|c| render(&c))
+        Chat::from_request(&Json::parse(body).unwrap(), &EFFORTS, "high").map(|c| render(&c).0)
     }
 
     #[test]
@@ -188,6 +240,30 @@ mod tests {
             p.unwrap(),
             "[AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"f\", \"description\": \"\", \"parameters\": {\"type\": \"object\"}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST]go[/INST][TOOL_CALLS]f[ARGS]{\"z\": 1.5}[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]first[/TOOL_RESULTS][TOOL_RESULTS]second[/TOOL_RESULTS][TOOL_RESULTS]none[/TOOL_RESULTS]"
         );
+    }
+
+    #[test]
+    fn images_stand_where_the_template_puts_them() {
+        let of = |messages: &str| {
+            let image = r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,eA=="}}"#;
+            let body = format!(r#"{{"messages":[{}]}}"#, messages.replace("IMAGE", image));
+            let (p, places) = render(&Chat::from_request(&Json::parse(&body).unwrap(), &EFFORTS, "high").unwrap());
+            assert!(places.iter().all(|(at, _)| p[*at..].starts_with("[IMG_END]")));
+            (p[p.find("[INST]").unwrap()..].to_string(), places.iter().map(|p| p.1).collect::<Vec<_>>())
+        };
+        let t = |s: &str| format!(r#"{{"type":"text","text":"{s}"}}"#);
+        let user = |parts: &[&str]| format!(r#"{{"role":"user","content":[{}]}}"#, parts.join(","));
+        let (a, b) = (&*t("a"), &*t("b"));
+        // the only image, at the end, goes to the front; no new line between the texts
+        assert_eq!(of(&user(&[a, b, "IMAGE"])), ("[INST][IMG_END]ab[/INST]".into(), vec![0]));
+        assert_eq!(of(&[user(&[a]), user(&["IMAGE"])].join(",")), ("[INST][IMG_END]a[/INST]".into(), vec![0]));
+        // elsewhere, alone or one of two it stays
+        assert_eq!(of(&user(&[a, "IMAGE", b])).0, "[INST]a[IMG_END]b[/INST]");
+        assert_eq!(of(&user(&["IMAGE"])).0, "[INST][IMG_END][/INST]");
+        assert_eq!(of(&user(&["IMAGE", a, "IMAGE"])), ("[INST][IMG_END]a[IMG_END][/INST]".into(), vec![0, 1]));
+        // an empty line between two messages only if a text comes before and after
+        assert_eq!(of(&[user(&["IMAGE", a]), user(&[b])].join(",")).0, "[INST][IMG_END]a\n\nb[/INST]");
+        assert_eq!(of(&[user(&[a, "IMAGE"]), user(&[b])].join(",")).0, "[INST]a[IMG_END]b[/INST]");
     }
 
     #[test]

@@ -6,7 +6,7 @@ Qwen4's files are 34 to 49 GiB by quant, Nano's are 53, and a 16 GB card cannot 
 
 **It makes room while it runs.** Open a browser or start a video, and the engine hands card memory over, even in the middle of a reply. Once the memory is free again, it takes it back. No restart, and the reply keeps its words; it only comes a little slower meanwhile. [How it shares the card](#sharing-the-card)
 
-It is a chat server with an OpenAI-style API, so editors and agents that talk to a local llama.cpp server can talk to it. It takes tool calls, and images with Qwen4.
+It is a chat server with an OpenAI-style API, so editors and agents that talk to a local llama.cpp server can talk to it. It takes tool calls and images.
 
 Built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM and PCIe 5 x16, on Fedora and in an Ubuntu container. Reports from other setups are welcome.
 
@@ -65,7 +65,8 @@ The larger model: 95B parameters, of which 7B work on a token. Its full name is 
 | RAM | made for 64 GB. All its experts take about 46 GiB. They are given back while other programs need the memory, and read from the SSD again |
 | Disk | 53 GiB |
 | Accuracy | the same top token as a pass in 64-bit arithmetic on 98.5% of 24,564 positions. llama.cpp was not run on it. [How it is measured](CONTRIBUTING.md#the-accuracy-gate) |
-| Not there yet | images, and the installer does not offer it |
+| Images | PNG and JPEG, up to 1,540 pixels a side, larger ones are made smaller. They need the model's own `mmproj-BF16.gguf` (3.4 GB, from the same place) in the folder of the model. One of 700 x 700 takes about 2 seconds before the reply starts, one of full size about 6 |
+| Not there yet | the installer does not offer it |
 
 Its reasoning can be set to less, but not turned off.
 
@@ -126,7 +127,7 @@ The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b` o
 | `DRAFT` | 3 | tokens guessed ahead per step, 0 to 3. They change the speed, not the reply |
 | `COPIES` | 16 | states kept in RAM to go back in a conversation without reading it all again, 63 MiB each with Qwen4. The installer sets 4 on a 32 GB machine |
 | `PORT` | 9931 | the server's port |
-| `MODEL`, `MMPROJ` | set by the installer | the model's first file, and the image encoder's (empty: no images; not used with Mistral 5 Nano) |
+| `MODEL`, `MMPROJ` | set by the installer | the model's first file, and the image encoder's (empty: no images). For Mistral 5 Nano the encoder is looked for next to the model |
 | `DRAFT_MODEL` | empty: `mtp-*.gguf` next to the model | the file of the draft block, for Mistral 5 Nano only |
 | `VRAM_MIB` | empty: ask the driver | how much memory the card has in total, in MiB. Only needed if the driver gives no size or that of another card. `LEAVE_MIB` is taken off it |
 

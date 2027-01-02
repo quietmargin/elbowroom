@@ -84,7 +84,7 @@ Two models share code where the arithmetic is the same: one source, compiled for
 | `src/qwen4/gpu_*.rs` | its layers on the card |
 | `src/qwen4/attn.rs`, `gdn.rs`, `ffn.rs`, `hc.rs`, `engram.rs`, `vision.rs` | the same layers on the host: slow, plain, the reference for the kernels; `host.rs` is the pass over them |
 | `src/qwen4/exact.rs` | the forward pass in 64-bit arithmetic, for checks; also part by part |
-| `src/nano/` | Mistral 5 Nano, text only: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, the layers on the card in `gpu_*.rs`, the form of the experts in RAM in `columns.rs`, its draft block in `gpu_draft.rs`, the pass over them in `forward.rs`, its chats in `chat.rs` and `reply.rs` |
+| `src/nano/` | Mistral 5 Nano: sizes and weights in `model.rs`, the pass in 64-bit arithmetic in `exact.rs`, the layers on the card in `gpu_*.rs`, the form of the experts in RAM in `columns.rs`, its draft block in `gpu_draft.rs`, its image encoder in `vision.rs` (64-bit, on the host) and `gpu_vision.rs`, the pass over them in `forward.rs`, its chats in `chat.rs` and `reply.rs` |
 | `src/chat_form.rs` | what the server asks of a model's way of writing chats; Qwen4's is in `src/qwen4/chat.rs` and `reply.rs` |
 | `src/server.rs`, `template.rs`, `output.rs` | the chat server, the request read, the parts of a reply |
 | `src/check/`, `gate.rs`, `replay.rs`, `give_back_replay.rs` | checks and measurements; `check/` has single layers, whole passes, images and sessions in a file each |

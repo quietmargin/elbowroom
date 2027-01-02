@@ -5,6 +5,7 @@
 use super::forward::Shared;
 use crate::bank::ExpertBank;
 use crate::draft_list::DraftList;
+use crate::forward::ROW;
 use crate::hip::{regroup, DevBuf, Gpu, Kernel, NS_STREAMS, NS_WEIGHTS, NS_WIDTH, WIDE_MAX};
 use crate::nano::gpu_attention::{AttnWeights, GpuAttention};
 use crate::nano::gpu_ffn::{FfnWeights, GpuFfn};
@@ -140,7 +141,7 @@ impl<'a> GpuDraft<'a> {
             self.enter(gpu, streams, table, &tokens[skip..], &self.heads.slice(skip * n, (t - skip) * n), w)?;
             self.attn.leave(gpu, &w.k_attn, &w.x, t - skip, &w.attn)?;
         }
-        tokens.iter().for_each(|t| self.list.see(*t));
+        tokens.iter().filter(|t| **t & ROW == 0).for_each(|t| self.list.see(*t));
         Ok(())
     }
 

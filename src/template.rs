@@ -25,6 +25,9 @@ pub struct Message {
     pub content: String,
     /// The images of `content`: where in it (a byte offset) and which of `Chat::images`. Not for an assistant.
     pub images: Vec<(usize, usize)>,
+    /// Where in `content` a new line stands that no part has: llama-server puts it between two texts of a message with an
+    /// image. A model whose template does not want it leaves it out.
+    pub breaks: Vec<usize>,
     /// Assistant only.
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
@@ -119,10 +122,10 @@ fn image_of(part: &Json) -> Result<Vec<u8>, String> {
 }
 
 /// The text of a `content` or `reasoning_content`: a string, or a list of strings and text parts.
-/// With `images`, parts of type image_url are taken too: each file is added to `images.0`, and its place in
-/// the text and its number to `images.1`. As llama-server has it, a message with an image gets a new line
-/// between two text parts that follow each other, and no other message does.
-fn text_of(v: Option<&Json>, what: &str, mut images: Option<(&mut Vec<Vec<u8>>, &mut Vec<(usize, usize)>)>) -> Result<String, String> {
+/// With `images`, parts of type image_url are taken too: each file is added to the list, and its place in
+/// the text and its number to the message. As llama-server has it, a message with an image gets a new line between two text
+/// parts that follow each other, and no other message does; `breaks` has the places of these.
+fn text_of(v: Option<&Json>, what: &str, mut images: Option<(&mut Vec<Vec<u8>>, &mut Message)>) -> Result<String, String> {
     match v {
         None | Some(Json::Null) => Ok(String::new()),
         Some(Json::Str(s)) => Ok(s.clone()),
@@ -136,8 +139,8 @@ fn text_of(v: Option<&Json>, what: &str, mut images: Option<(&mut Vec<Vec<u8>>, 
                     (Json::Str(s), _) => s.as_str(),
                     (_, Some("text")) => part.get("text").and_then(Json::as_str).unwrap_or(""),
                     (_, Some("image_url")) if images.is_some() => {
-                        let (files, places) = images.as_mut().unwrap();
-                        places.push((out.len(), files.len()));
+                        let (files, m) = images.as_mut().unwrap();
+                        m.images.push((out.len(), files.len()));
                         files.push(image_of(part).map_err(|e| format!("{what}: {e}"))?);
                         (after_image, any_image) = (true, true);
                         continue;
@@ -148,6 +151,9 @@ fn text_of(v: Option<&Json>, what: &str, mut images: Option<(&mut Vec<Vec<u8>>, 
                     (_, kind) => return Err(format!("{what}: unexpected part type {}", kind.unwrap_or("(none)"))),
                 };
                 if with_image && !after_image && (any_image || !out.is_empty()) {
+                    if let Some((_, m)) = images.as_mut() {
+                        m.breaks.push(out.len());
+                    }
                     out.push('\n');
                 }
                 after_image = false;
@@ -196,7 +202,8 @@ fn message(v: &Json, files: &mut Vec<Vec<u8>>) -> Result<Message, String> {
         Some("tool") => Role::Tool,
         other => return Err(format!("unexpected message role {}; supported roles are system, developer, user, assistant and tool", other.unwrap_or("(none)"))),
     };
-    let mut m = Message { role, content: String::new(), images: Vec::new(), reasoning: String::new(), tool_calls: Vec::new(), tool_call_id: None };
+    let mut m =
+        Message { role, content: String::new(), images: Vec::new(), breaks: Vec::new(), reasoning: String::new(), tool_calls: Vec::new(), tool_call_id: None };
     match role {
         Role::Assistant => {
             if v.get("content").is_none() && v.get("tool_calls").is_none() {
@@ -214,7 +221,7 @@ fn message(v: &Json, files: &mut Vec<Vec<u8>>) -> Result<Message, String> {
             if v.get("content").is_none() {
                 return Err("all non-assistant messages must contain content".to_string());
             }
-            m.content = text_of(v.get("content"), "content", Some((files, &mut m.images)))?;
+            m.content = text_of(v.get("content"), "content", Some((files, &mut m)))?;
             if role == Role::Tool {
                 m.tool_call_id = id_of(v.get("tool_call_id"));
             }
@@ -315,7 +322,7 @@ pub fn check(
     cases_path: &str,
     ref_dir: &str,
     efforts: &[&'static str],
-    render: &dyn Fn(&Chat) -> String,
+    render: &dyn Fn(&Chat) -> Result<String, String>,
     tok: Option<&crate::tokenizer::Tokenizer>,
 ) -> Result<(), String> {
     let text = std::fs::read_to_string(cases_path).map_err(|e| format!("{cases_path}: {e}"))?;
@@ -324,7 +331,7 @@ pub fn check(
     let (mut bad, mut tokens) = (0, 0);
     for (name, body) in cases {
         let read = |ext: &str| std::fs::read(format!("{ref_dir}/{name}.{ext}")).ok();
-        let got = Chat::from_request(body, efforts, "high").map(|c| render(&c));
+        let got = Chat::from_request(body, efforts, "high").and_then(|c| render(&c));
         let line = match (read("txt"), read("error"), &got) {
             (None, None, _) => "NO REFERENCE".to_string(),
             (None, Some(_), Err(e)) => format!("ok        refused: {e}"),

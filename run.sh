@@ -13,12 +13,16 @@ bin=target/release/elbowroom
 [ -f "$MODEL" ] || die "no such model file: $MODEL"
 for v in ${VRAM_MIB:+VRAM_MIB} LEAVE_MIB GIVE_BACK CTX DRAFT COPIES PORT; do [[ ${!v} =~ ^[0-9]+$ ]] || die "$v must be a whole number, not '${!v}'."; done
 
-# Mistral 5 Nano runs without images so far, and its draft block is a file of its own, looked for next to the model's. The
-# start of the file names the architecture
+# Mistral 5 Nano has an image encoder of its own, and its draft block is a file too: both are looked for next to the model's.
+# The start of the file names the architecture
 note=''
 if LC_ALL=C grep -qa nemochonk <(head -c 4096 "$MODEL"); then
-  [ -z "$MMPROJ" ] || note="Mistral 5 Nano: started without images, which the engine does not have for it yet"
-  MMPROJ=''
+  # MMPROJ may still be that of another model
+  if [ -n "$MMPROJ" ] && [ "$(dirname "$MMPROJ")" != "$(dirname "$MODEL")" ]; then
+    MMPROJ=''
+    for f in "$(dirname "$MODEL")"/mmproj-*.gguf; do [ ! -f "$f" ] || MMPROJ=$f; done
+    [ -n "$MMPROJ" ] || note="Mistral 5 Nano: started without images, as its image encoder (mmproj-BF16.gguf) is not next to the model"
+  fi
   if (( DRAFT > 0 )) && [ -z "$DRAFT_MODEL" ]; then
     for f in "$(dirname "$MODEL")"/mtp-*.gguf; do [ ! -f "$f" ] || DRAFT_MODEL=$f; done
     [ -n "$DRAFT_MODEL" ] || { DRAFT=0; note="${note:+$note. }Mistral 5 Nano: no draft block (mtp-*.gguf) next to the model, so replies are slower"; }

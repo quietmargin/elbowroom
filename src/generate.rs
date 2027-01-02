@@ -507,6 +507,7 @@ fn chat_of(efforts: &[&'static str], think: bool, users: &[String], answers: &[S
         role,
         content: content.clone(),
         images: Vec::new(),
+        breaks: Vec::new(),
         reasoning: String::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,

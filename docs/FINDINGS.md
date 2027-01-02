@@ -569,10 +569,13 @@ All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks 
 
 ### Its image encoder
 
-Pixtral's form: patches of 14 x 14 pixels, 30 layers of width 2,048, every patch sees every other, then 2 x 2 patches become one row for the model, with a break row after each line of the grid. `check-nano-vision`.
+Pixtral's form: patches of 14 x 14 pixels, 30 layers of width 2,048, every patch sees every other, then 2 x 2 patches become one row for the model, with a break row after each line of the grid. `check-nano-vision` and `nano-image`.
 
 - **Two encoders that are both right end far apart.** Given the same input, every part agrees within 3e-4 with llama.cpp's on the processor, and within 1.3e-3 on the card. Over 30 layers such differences grow: at the end llama.cpp is 1.1% away from 64-bit arithmetic for an image of 17 rows and 17% for one of 383 rows, the card 1.5% and 8% from that arithmetic with llama.cpp's roundings. So a check has to take each part alone; the distance at the end says little.
 - **Time on the card**, without loading the weights: 23 ms for 17 rows, 0.29 s for 383, 0.49 s for 649, 3.4 s for the largest image (3,079 rows, 12,100 patches), which takes 885 MiB besides the weights' 3.4 GB.
+- **In the server,** loading the weights from the SSD and reading the rows included: 1.7 to 2.4 s for an image of 700 x 700 (3 requests), 5.8 to 6.2 s for one of 1,540 x 1,540 (4 requests).
+- **Reading the encoder's file the usual way stopped the card for good.** The server holds experts in all the RAM but 4 GiB. Its 3.4 GB then went through the system's file cache as well, and the first request with an image was still waiting after 100 and 200 s, with the card stopped as described above. Read past the cache, 16 MiB at a time, the same requests took 4.9 and 9.7 s, with the card stopped for 1.4 and 1.8 s of them, and later images next to nothing.
+- **A conversation that waits in RAM keeps the numbers of its images.** They stand for the images' rows in the list of what was read. Given to another image, a number would have made one chat go on with the picture of the other.
 
 ### Only the columns that are needed
 

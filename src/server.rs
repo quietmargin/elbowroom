@@ -579,6 +579,9 @@ impl Engine<'_> {
             Some(Json::Int(n)) => *n as usize,
             Some(_) => return Err(bad("expected 'max_tokens' to be a whole number")),
         };
+        if let Some(why) = self.form.refuses(&chat) {
+            return Err(bad(why));
+        }
         // every image of the request: one the trunk holds, or a new one with the next free number
         let mut pictures: Vec<Picture> = Vec::new();
         let mut decoded: Vec<(u32, Rgb)> = Vec::new();

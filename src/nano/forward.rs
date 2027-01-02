@@ -1,9 +1,9 @@
 //! Mistral 5 Nano's forward pass on the card: steps of up to `T_MAX` tokens, of which each can be taken back, and reads
-//! of many. Text only. With the draft block's file the pass can guess the tokens that may come next.
+//! of many; the rows of an image are read like tokens. With the draft block's file the pass can guess the tokens that may come next.
 
 use crate::bank::Banks;
 use crate::draft_list::DraftList;
-use crate::forward::{read_in_pieces, Forward, Kept, OnCard, Saved, Step};
+use crate::forward::{read_in_pieces, Forward, Kept, OnCard, Pixels, Saved, Step, ROW};
 use crate::gguf::Gguf;
 use crate::hip::{DevBuf, Gpu, NaKernels, PartIn, NA_HEAD, NA_IDX, NS_STREAMS, NS_WIDTH, NX_EXPERTS, T_MAX, WIDE_MAX};
 use crate::memory::Memory;
@@ -13,7 +13,9 @@ use crate::nano::gpu_draft::{DraftKept, DraftSaved, GpuDraft, Guess};
 use crate::nano::gpu_ffn::{FfnKernels, FfnWeights, FfnWork, GpuFfn, GpuPlain, PlainWork, Scratch, EXPERT_BYTES, FIRST_BYTES};
 use crate::nano::gpu_gdp::{GdpLayerKernels, GdpWeights, GdpWork, GpuGdp};
 use crate::nano::gpu_streams::{GpuStreams, Table};
+use crate::nano::gpu_vision::GpuVision;
 use crate::nano::model::Nano;
+use crate::nano::vision::Vision;
 use crate::ram::RamExperts;
 
 enum Mixer {
@@ -117,6 +119,8 @@ pub struct NanoForward<'a> {
     /// a step gives RAM back; not once `resize_ram` was used
     watch_ram: bool,
     shared: Shared,
+    /// the image encoder's weights, in their file but while `encode` works
+    encoder: Option<(&'a Gguf, Vision<'a>)>,
     n_vocab: usize,
     /// experts per token
     top: usize,
@@ -213,6 +217,7 @@ impl<'a> NanoForward<'a> {
             ram,
             watch_ram: true,
             shared,
+            encoder: None,
             n_vocab: s.n_vocab,
             top,
             long_cap: LONG_MAX,
@@ -220,6 +225,58 @@ impl<'a> NanoForward<'a> {
             undo: 0,
             gpu,
         })
+    }
+
+    pub fn set_encoder(&mut self, file: &'a Gguf) -> Result<(), String> {
+        let v = Vision::open(file)?;
+        if v.mm2.n_out != NS_WIDTH {
+            return Err(format!("the image encoder makes rows of {} values, the model takes {NS_WIDTH}", v.mm2.n_out));
+        }
+        self.encoder = Some((file, v));
+        Ok(())
+    }
+
+    /// `OnCard::encode`. With elastic memory the bank gives up slots until the encoder fits, and gets back what fits after.
+    fn encode_with(&mut self, file: &Gguf, v: &Vision, images: &[Pixels]) -> Result<Vec<Vec<f32>>, String> {
+        let need = GpuVision::weight_bytes(v) + images.iter().map(|(_, w, h)| GpuVision::work_bytes(v, *w, *h)).max().unwrap_or(0);
+        self.gpu.sync()?;
+        if !self.mem.make_room(&self.gpu, need)? {
+            return Err(format!("no device memory left for the image encoder, {} MiB", need >> 20));
+        }
+        let (gpu, mem) = (&self.gpu, &mut self.mem);
+        let vision = GpuVision::new(gpu, file, v)?;
+        let out = images.iter().map(|(px, w, h)| vision.encode(gpu, v, px, *w, *h, &mut || mem.give_back_during(gpu), None)).collect();
+        gpu.sync()?;
+        // the scratch of the encoder's products is larger than the trunk needs
+        gpu.trim_float_scratch()?;
+        drop(vision);
+        // before the first token the bank waits for the buffers of the first step, see `fit`
+        if self.n > 0 {
+            mem.settle(gpu)?;
+        }
+        out
+    }
+
+    /// `read_image`; with `steps` through `step_batch`, for a check: the same values.
+    pub fn read_image_as(&mut self, rows: &[f32], nx: usize, ny: usize, steps: bool) -> Result<(), String> {
+        let n = ((nx + 1) * ny).saturating_sub(1);
+        if nx == 0 || ny == 0 || rows.len() != n * NS_WIDTH {
+            return Err("an image's rows do not fit the model".into());
+        }
+        if n > self.long_cap {
+            return Err(format!("an image of {n} rows: a read takes at most {}", self.long_cap));
+        }
+        // the rows are on the card while they are read: the bank makes room for them
+        self.mem.make_room(&self.gpu, 4 * rows.len())?;
+        let dev = self.gpu.upload(rows)?;
+        self.streams.set_rows(Some(dev));
+        let ids: Vec<u32> = (0..n as u32).map(|i| ROW | i).collect();
+        let done = if steps { ids.chunks(T_MAX).try_for_each(|c| self.step_batch(c, false).map(|_| ())) } else { self.read(&ids) };
+        // the kernels launched so far read the rows
+        self.gpu.sync()?;
+        self.streams.set_rows(None);
+        self.undo = 0;
+        done
     }
 
     /// The input of the output matrix for the `t` tokens of the last step: what the draft block reads.
@@ -701,6 +758,18 @@ impl OnCard for NanoForward<'_> {
         let block = self.draft.as_mut().ok_or("this model's draft block is a file of its own: give it with --draft-model=<file>, or start without --draft")?;
         block.list = DraftList::new(self.g, self.n_vocab, vocab)?;
         Ok(())
+    }
+
+    fn encode(&mut self, images: &[Pixels]) -> Result<Vec<Vec<f32>>, String> {
+        let (file, v) = self.encoder.take().ok_or("no image encoder")?;
+        let rows = self.encode_with(file, &v, images);
+        self.encoder = Some((file, v));
+        rows
+    }
+
+    /// Between the lines of the grid stand the encoder's break rows: `ny - 1` rows more than cells.
+    fn read_image(&mut self, rows: &[f32], nx: usize, ny: usize) -> Result<(), String> {
+        self.read_image_as(rows, nx, ny, false)
     }
 
     fn set_long(&mut self, cap: usize) {

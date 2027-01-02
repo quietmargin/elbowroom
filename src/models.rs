@@ -102,15 +102,16 @@ impl<'a> Weights<'a> {
                 Ok(Box::new(fwd))
             }
             Weights::Nano(m) => {
-                if o.encoder.is_some() {
-                    return Err("the engine takes no images for this model yet: start it without --mmproj".into());
-                }
                 let draft = o.draft.map(nano::model::Nano::new).transpose()?;
                 let ram = o.pin.then_some((usize::MAX, crate::system::ram::RESERVE_MIB << 20));
-                Ok(Box::new(match o.room {
+                let mut fwd = match o.room {
                     Room::Slots(n) => nano::forward::NanoForward::new(m, draft.as_ref(), o.n_ctx, n, ram)?,
                     Room::Bytes(b) => nano::forward::NanoForward::new_elastic(m, draft.as_ref(), o.n_ctx, b, ram)?,
-                }))
+                };
+                if let Some(file) = o.encoder {
+                    fwd.set_encoder(file)?;
+                }
+                Ok(Box::new(fwd))
             }
         }
     }

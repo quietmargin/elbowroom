@@ -1,6 +1,7 @@
 //! The residual streams on the card: the embedding, the way from each part of a layer to the next, and the logits.
 //! Every value stays on the device.
 
+use crate::forward::ROW;
 use crate::hip::{DevBuf, Gpu, Kernel, PartIn, NS_STREAMS, NS_WEIGHTS, NS_WIDTH, T_MAX};
 use crate::nano::model::{Nano, Read, Write};
 use crate::quant::{Format, Matrix};
@@ -17,6 +18,9 @@ pub struct GpuStreams {
     k_pass: Kernel,
     k_embd: Kernel,
     k_mv: Kernel,
+    k_rows: Kernel,
+    /// the rows of the image being read, [rows][NS_WIDTH]: a token id with `ROW` set names one of them
+    rows: Option<DevBuf<f32>>,
     /// place p leads to part p, the parts in the order they run; the last one leads to the head
     places: Vec<Place>,
     eps: f32,
@@ -88,11 +92,18 @@ impl GpuStreams {
             k_pass: gpu.kernel("elb_ns_pass")?,
             k_embd: gpu.kernel("elb_embd_n_q8_0")?,
             k_mv: gpu.kernel("elb_mv_q8_0")?,
+            k_rows: gpu.kernel("elb_embd_rows")?,
+            rows: None,
             places,
             eps,
             output: gpu.upload(m.q8("output.weight", s.n_embd, s.n_vocab)?.data)?,
             n_vocab: s.n_vocab,
         })
+    }
+
+    /// The rows that token ids with `ROW` set stand for; None when the image has been read.
+    pub fn set_rows(&mut self, rows: Option<DevBuf<f32>>) {
+        self.rows = rows;
     }
 
     /// The number of parts; the place after the last leads to the head.
@@ -112,6 +123,15 @@ impl GpuStreams {
 
     /// `embd` in so many streams: [tokens][streams][NS_WIDTH].
     pub fn embd_in(&self, gpu: &Gpu, table: &Table, tokens: &[u32], ids: &DevBuf<i32>, streams: usize, res: &DevBuf<f32>) -> Result<(), String> {
+        if tokens.first().is_some_and(|t| t & ROW != 0) {
+            // rows of an image come in order and never mixed with tokens
+            let (first, rows) = ((tokens[0] & !ROW) as usize, self.rows.as_ref().ok_or("embedding: no image is being read")?);
+            if tokens.iter().enumerate().any(|(i, t)| *t != ROW | (first + i) as u32) || (first + tokens.len()) * NS_WIDTH > rows.len() {
+                return Err("embedding: rows of an image out of order or out of range".into());
+            }
+            let n = tokens.len() * NS_WIDTH;
+            return gpu.embd_rows(&self.k_rows, &rows.slice(first * NS_WIDTH, n), NS_WIDTH, streams, &res.slice(0, n * streams));
+        }
         if tokens.iter().any(|t| *t as usize >= self.n_vocab) || tokens.len() > ids.len() {
             return Err("embedding: a token out of range, or too many tokens".into());
         }

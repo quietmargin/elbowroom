@@ -195,6 +195,9 @@ const USAGE: &str = "usage:
   elbowroom nano-save <model.gguf> <draft block.gguf> <token ids> [--slots=N | --vram=MiB] [--n=N] [--ram=MiB] [--ram-reserve=MiB]
                                           two conversations take turns, saved to RAM and loaded again: the same
                                           bits as without, over N tokens with drafts, and the time it takes
+  elbowroom nano-image <model.gguf> <draft block.gguf> <mmproj.gguf> <image> [--ask=<question>] [--slots=N | --vram=MiB] [--n=N] [--ram=MiB]
+                                          an image between two texts: read at once it leaves the bits that steps
+                                          leave; then a reply of up to N tokens about it
   elbowroom nano-draft-probe <model.gguf> <draft block.gguf> <requests.json> <out.jsonl> [--slots=N | --vram=MiB]
                                           Mistral 5 Nano answers requests on the card; then its draft block, in 64-bit
                                           arithmetic, guesses after every token of the replies
@@ -318,11 +321,11 @@ fn main() -> ExitCode {
         }
         ["check-parts", model, ids] => check::check_parts(model, ids),
         ["check-pick"] => check::check_pick(),
-        ["check-template", cases, dir] => template::check(cases, dir, &qwen4::chat::EFFORTS, &|c| qwen4::chat::render(c).0, None),
+        ["check-template", cases, dir] => template::check(cases, dir, &qwen4::chat::EFFORTS, &|c| Ok(qwen4::chat::render(c).0), None),
         ["check-template", cases, dir, model] => gguf::Gguf::open(Path::new(model)).and_then(|g| {
             let tok = tokenizer::Tokenizer::from_gguf(&g)?;
             let form = models::Weights::open(&g)?.chat_form(&tok)?;
-            template::check(cases, dir, form.efforts(), &|c| form.render(c).0, Some(&tok))
+            template::check(cases, dir, form.efforts(), &|c| form.refuses(c).map_or_else(|| Ok(form.render(c).0), |e| Err(e.to_string())), Some(&tok))
         }),
         ["check-repeat", model, mmproj, tokens, images @ ..] => check::check_repeat(
             model,
@@ -487,6 +490,16 @@ fn main() -> ExitCode {
             models::Room::of(value("--vram"), value("--slots").unwrap_or(64)),
             value("--n").unwrap_or(200),
             value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
+        ),
+        ["nano-image", model, draft, mmproj, image] => check::check_nano_image(
+            model,
+            draft,
+            mmproj,
+            image,
+            args.iter().find_map(|a| a.strip_prefix("--ask=")).unwrap_or("What is in this picture? Answer in two sentences."),
+            models::Room::of(value("--vram"), value("--slots").unwrap_or(32)),
+            value("--ram").map(|mib| (mib << 20, value("--ram-reserve").unwrap_or(system::ram::RESERVE_MIB) << 20)),
+            value("--n").unwrap_or(200),
         ),
         ["nano-draft-probe", model, draft, requests, out] => {
             check::probe_nano_draft(model, draft, requests, out, models::Room::of(value("--vram"), value("--slots").unwrap_or(64)))

@@ -78,6 +78,15 @@ impl Loader<'_> {
 }
 
 impl GpuVision {
+    /// Bytes of card memory the weights take.
+    pub fn weight_bytes(v: &Vision) -> usize {
+        let blocks = v.blocks.iter().map(|b| {
+            let matrices = [&b.q, &b.k, &b.v, &b.out, &b.gate, &b.up, &b.down];
+            matrices.iter().map(|w| w.data.len()).sum::<usize>() + 4 * (b.norm1.len() + b.norm2.len())
+        });
+        blocks.sum::<usize>() + [&v.patches, &v.merge, &v.mm1, &v.mm2].iter().map(|w| w.data.len()).sum::<usize>() + 4 * (v.pre_norm.len() + v.merge_norm.len())
+    }
+
     /// Bytes of card memory `encode` takes for an image of `w` by `h` pixels while it runs, besides the weights.
     pub fn work_bytes(v: &Vision, w: usize, h: usize) -> usize {
         let (p, e, ff) = (v.prep.patch, v.n_embd, v.blocks.first().map_or(0, |b| b.up.n_out));
