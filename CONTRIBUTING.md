@@ -20,7 +20,7 @@ A change made for speed comes with figures from before and after, taken within t
 
 ```sh
 tools/check.sh code                      # seconds, without the card or the model: format, lints, unit tests; lists changed kernels
-tools/check.sh quick                     # about two minutes: unit tests, the card, reads against single steps, launches held to their bounds, an image, two known texts
+tools/check.sh quick                     # about two minutes: unit tests, the card, reads against single steps, launches held to their bounds, an image, two known texts. Mistral 5 Nano: seven minutes, see below
 tools/check.sh exact                     # about two minutes: is every part of every layer right, and the engine as near to the exact result as llama.cpp? Needs no llama.cpp
 tools/check.sh speed [llama.cpp folder]  # gdepth: tokens/s over code, prose and reasoning
 tools/check.sh soak                      # half an hour or more: does speed hold as a conversation grows
@@ -29,6 +29,8 @@ tools/check.sh gate <base file>          # the same figures against llama.cpp, f
 ```
 
 Run `quick` before every pull request, and `exact` and `speed` as well if you touched the forward pass or a kernel. Stop the server first: two copies do not fit on one card.
+
+**With Mistral 5 Nano,** `quick` also checks drafts and conversations saved to RAM, and has no image. It takes about seven minutes, most of them for 2,304 tokens that go through in steps, in reads, with drafts taken back and with changing RAM, all to the same bits. `exact` compares every part and then the whole pass with 64-bit arithmetic, against fixed limits, as there are no figures of llama.cpp for this model. The model is the one that `MODEL` in `elbowroom.conf` names, so a change to code that both share needs `quick` twice, once with each.
 
 There are two known texts for each quant in `tests/traces/`; `quick` takes those of your model. They were made on `gfx1201`. On another chip a near tie may go the other way, which is no fault by itself; `gate` decides then.
 
@@ -80,7 +82,7 @@ tools/check.sh gate-exact exact.bin rounded.bin
 2. The positions with a KL over 0.1, and those over 0.5, are no more than chance allows (1%) at the mean count of the rounded passes.
 3. The share of same top tokens is at most 0.7 points under their mean.
 
-`gate --save=<file>` and `base-kl --save=<file>` keep one line a position. Such a file stands in for a rounded file of 12 GB, and `gate-again` judges from them alone, in a second. With one rounded file the rule is the one above. Nano's text needs the start token in front of each piece of 4,096, and `tools/check.sh` does not take Nano yet: call `elbowroom gate` itself ([figures](docs/FINDINGS.md#how-near-to-the-exact-result)). The gate does not see small faults in Nano's indexer; `nano-parts` does, so run both.
+`gate --save=<file>` and `base-kl --save=<file>` keep one line a position. Such a file stands in for a rounded file of 12 GB, and `gate-again` judges from them alone, in a second. With one rounded file the rule is the one above. Nano's text needs the start token in front of each piece of 4,096 ([figures](docs/FINDINGS.md#how-near-to-the-exact-result)). The gate does not see small faults in Nano's indexer; `nano-parts` does, so run both.
 
 The gate goes one token at a time, so run `quick` first: it shows that prompt reading gives the same bits. The files are made once per model file and text, without the card: about 50 minutes each on a 16-core processor, 12 GB each. **Run nothing else that reads a model meanwhile, the gate least of all.** With 60 GB of RAM the two files pushed each other out of memory, and the card stood still for 28 minutes until the writer was done.
 

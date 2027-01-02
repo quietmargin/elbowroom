@@ -224,27 +224,31 @@ if [ -n "$model" ]; then
   if [ -n "$new" ] && (( ram < 44 )) && [ "${copies:-16}" = 16 ]; then
     keep COPIES 4; note "COPIES is 4 in place of 16, to hold 750 MiB less RAM. Going back in a long conversation may read more of it again."
   fi
-  echo "  To read images it needs one more file, mmproj-BF16.gguf, 0.9 GB."
   enc=''
-  [ ! -f elbowroom.conf ] || enc=$(. ./elbowroom.conf; echo "${MMPROJ:-}")
-  [ -f "$enc" ] || enc=$(find "$(dirname "$model")" "$HOME/models" -maxdepth 3 -name mmproj-BF16.gguf -size 902822144c 2> /dev/null | head -1)
-  if [ -n "$enc" ]; then
-    ok "already here: $enc"; keep MMPROJ "$enc"
+  if [ "$(python3 -I tools/model.py quant "$model" 2> /dev/null)" = nano-q4 ]; then
+    note "Mistral 5 Nano: the engine does not read images with it yet, so there is no image encoder to set up."
   else
-    while [ -z "$enc" ]; do
-      ask "[d]ownload it next to the model, [p]oint to a file or folder that has it, [s]kip or [q]uit? (d)" dpsq
-      case "$answer" in
-        q) stop ;;
-        s) break ;;
-        d)
-          if (( dry )); then echo "  would fetch it next to the model"; break; fi
-          enc=$(python3 -I tools/model.py image-encoder "$(dirname "$model")") || enc='' ;;
-        p)
-          printf '  file or folder: '; read -r where || stop "No answer to read."
-          [ -z "$where" ] || enc=$(python3 -I tools/model.py find-encoder "$where") || enc='' ;;
-      esac
-    done
-    if [ -n "$enc" ]; then ok "$enc"; keep MMPROJ "$enc"; elif [ "$answer" = s ]; then note "images are off for now."; fi
+    echo "  To read images it needs one more file, mmproj-BF16.gguf, 0.9 GB."
+    [ ! -f elbowroom.conf ] || enc=$(. ./elbowroom.conf; echo "${MMPROJ:-}")
+    [ -f "$enc" ] || enc=$(find "$(dirname "$model")" "$HOME/models" -maxdepth 3 -name mmproj-BF16.gguf -size 902822144c 2> /dev/null | head -1)
+    if [ -n "$enc" ]; then
+      ok "already here: $enc"; keep MMPROJ "$enc"
+    else
+      while [ -z "$enc" ]; do
+        ask "[d]ownload it next to the model, [p]oint to a file or folder that has it, [s]kip or [q]uit? (d)" dpsq
+        case "$answer" in
+          q) stop ;;
+          s) break ;;
+          d)
+            if (( dry )); then echo "  would fetch it next to the model"; break; fi
+            enc=$(python3 -I tools/model.py image-encoder "$(dirname "$model")") || enc='' ;;
+          p)
+            printf '  file or folder: '; read -r where || stop "No answer to read."
+            [ -z "$where" ] || enc=$(python3 -I tools/model.py find-encoder "$where") || enc='' ;;
+        esac
+      done
+      if [ -n "$enc" ]; then ok "$enc"; keep MMPROJ "$enc"; elif [ "$answer" = s ]; then note "images are off for now."; fi
+    fi
   fi
 fi
 

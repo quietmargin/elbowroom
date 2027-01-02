@@ -33,6 +33,6 @@ The MIT licence's text, which covers the parts that follow llama.cpp, is the one
 | `png`, `zune-jpeg` and what they pull in | MIT or Apache 2.0 (`zune-jpeg` also Zlib) |
 | AMD's ROCm kit, installed separately and not part of this repository | its own licences, mostly MIT |
 
-## The model
+## The models
 
-Not part of this repository. Qwen4-35B-A3B is by the Qwen team, and the GGUF files are by Unsloth; both are published under Apache 2.0.
+Not part of this repository. Qwen4-35B-A3B is by the Qwen team, and its GGUF files are by Unsloth; both are published under Apache 2.0. Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview) is by Mistral AI, under the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md); its GGUF files are by Unsloth and name the same licence.

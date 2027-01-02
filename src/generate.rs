@@ -4,6 +4,7 @@ use crate::forward::Forward;
 use crate::gguf::{Gguf, Value};
 use crate::models::{CardOpts, Room, Weights};
 use crate::sample::{SampleOpts, Sampler};
+use crate::template::{Chat, Message, Role};
 use crate::tokenizer::Tokenizer;
 use std::io::Write;
 use std::path::Path;
@@ -499,19 +500,24 @@ pub fn reply(
     Ok(r)
 }
 
-/// The prompt of a chat request as the model's template writes it: the reasoning effort, the turns so far
-/// (answers without their reasoning, trimmed), and the start of the next answer.
-fn render(think: bool, users: &[String], answers: &[String]) -> Vec<u8> {
-    let mut p = format!("<|im_start|>system\nReasoning effort is set to {}.<|im_end|>\n", if think { "high" } else { "off" });
+/// The request of a chat client: the turns so far, the answers without their reasoning. Without `think` the model gets the
+/// least reasoning effort it has, which for some is not none.
+fn chat_of(efforts: &[&'static str], think: bool, users: &[String], answers: &[String]) -> Chat {
+    let message = |role, content: &String| Message {
+        role,
+        content: content.clone(),
+        images: Vec::new(),
+        reasoning: String::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    };
+    let mut messages = Vec::new();
     for (i, user) in users.iter().enumerate() {
-        p += &format!("<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>");
-        match answers.get(i) {
-            Some(answer) => p += &format!("</think>{}<|im_end|>\n", answer.trim()),
-            None if !think => p += "</think>",
-            None => {}
-        }
+        messages.push(message(Role::User, user));
+        messages.extend(answers.get(i).map(|a| message(Role::Assistant, a)));
     }
-    p.into_bytes()
+    let effort = if think { "high" } else { efforts[efforts.len() - 1] };
+    Chat { messages, images: Vec::new(), tools: Vec::new(), effort, preserve_thinking: true, add_generation_prompt: true }
 }
 
 /// Device memory the engine takes that is not in its buffers: 810 to 960 MiB measured as the card's
@@ -521,7 +527,7 @@ pub const VRAM_NOT_BUFFERS_MIB: usize = 950;
 /// Runs conversations as a chat server would: every turn is a request with the whole conversation so far,
 /// and the tokens the trunk already holds are not processed again. A conversation file has `think` or
 /// `nothink` on its first line, then the user turns, separated by lines that hold only `<<<turn>>>`.
-/// `draft_vocab`: see `OnCard::load_draft`.
+/// `draft_vocab`: see `OnCard::load_draft`. `draft_model`: as for `generate`.
 /// `vram`: MiB of device memory the engine may take; then the slots are what fits next to the context so far,
 /// and `n_slots` is not used. `give_back`: see `ServeOpts::give_back`.
 pub fn converse(
@@ -535,6 +541,7 @@ pub fn converse(
     vram: Option<usize>,
     give_back: Option<usize>,
     draft_vocab: usize,
+    draft_model: Option<&str>,
     sample: &SampleOpts,
 ) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
@@ -545,8 +552,9 @@ pub fn converse(
     let m = Weights::open(&g)?;
     let tok = Tokenizer::from_gguf(&g)?;
     let end = end_tokens(&g, &tok);
-    let think_end = tok.tokens.iter().position(|t| t == b"</think>").ok_or("no </think> token")? as u32;
-    let mut fwd = m.on_card(&CardOpts { n_ctx, room: Room::of(vram, n_slots), pin, draft: None, encoder: None })?;
+    let form = m.chat_form(&tok)?;
+    let block = draft_model.filter(|_| draft > 0).map(|path| Gguf::open(Path::new(path))).transpose()?;
+    let mut fwd = m.on_card(&CardOpts { n_ctx, room: Room::of(vram, n_slots), pin, draft: block.as_ref(), encoder: None })?;
     if let Some(mib) = give_back {
         fwd.share_card(mib << 20)?;
     }
@@ -569,7 +577,8 @@ pub fn converse(
         let mut answers: Vec<String> = Vec::new();
         let (mut conv_tokens, mut conv_seconds, mut conv_drafted, mut conv_accepted, mut conv_steps) = (0usize, 0.0f64, 0usize, 0usize, 0usize);
         for i in 0..turns.len() {
-            let prompt = tok.tokenize(&render(think, &turns[..=i], &answers), true, true);
+            let chat = chat_of(form.efforts(), think, &turns[..=i], &answers);
+            let prompt = tok.tokenize(form.render(&chat).0.as_bytes(), true, true);
             if prompt.len() + n_predict + draft > n_ctx {
                 return Err(format!("{file}: turn {} needs more than --ctx={n_ctx} tokens", i + 1));
             }
@@ -586,7 +595,12 @@ pub fn converse(
             let r = reply(&mut *fwd, logits, n_predict, draft, &end, &mut ctx, &mut sampler, None, &mut |_| true)?;
             // what a client gets: the text after the reasoning, without the end token
             let shown = &r.tokens[..r.tokens.len() - r.ended as usize];
-            let content = if think { shown.iter().position(|t| *t == think_end).map_or(&shown[..0], |p| &shown[p + 1..]) } else { shown };
+            let content = match form.thinking(&chat) {
+                Some(t) if t.start.is_none_or(|s| shown.first() == Some(&s)) => {
+                    shown.iter().position(|id| *id == t.end).map_or(&shown[..0], |p| &shown[p + 1..])
+                }
+                _ => shown,
+            };
             answers.push(String::from_utf8_lossy(&content.iter().flat_map(|t| tok.piece(*t)).collect::<Vec<u8>>()).into_owned());
             request += 1;
             let steps = r.tokens.len() - r.accepted;
@@ -828,5 +842,21 @@ mod tests {
         // one that parts from it early is read from the start
         let fed = feed(&mut m, &mut ctx, &[5, 6, 1], &mut || true).unwrap().unwrap();
         assert_eq!((fed.keep, fed.same, m.held.as_slice()), (0, 2, &[5, 6, 1][..]));
+    }
+}
+
+#[cfg(test)]
+mod converse_tests {
+    use super::chat_of;
+    use crate::qwen4::chat::{render, EFFORTS};
+
+    #[test]
+    fn prompts_of_a_conversation() {
+        let (users, answers) = (["Hi\nyou".to_string(), "Go on".to_string()], ["\n\nHello. ".to_string()]);
+        let turns = "<|im_start|>user\nHi\nyou<|im_end|>\n<|im_start|>assistant\n<think></think>Hello.<|im_end|>\n<|im_start|>user\nGo on<|im_end|>\n<|im_start|>assistant\n<think>";
+        for (think, effort, end) in [(true, "high", ""), (false, "off", "</think>")] {
+            let want = format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n{turns}{end}");
+            assert_eq!(render(&chat_of(&EFFORTS, think, &users, &answers)).0, want);
+        }
     }
 }

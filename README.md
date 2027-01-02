@@ -1,16 +1,18 @@
 # Elbowroom
 
-A local inference engine for one model, **Qwen4-35B-A3B**, on one AMD RDNA 4 card. It runs quants larger than the card at a good speed and leaves room on the card for your desktop.
+A local inference engine for two models, **Qwen4-35B-A3B** and **Mistral 5 Nano**, on one AMD RDNA 4 card. It runs models larger than the card at a good speed and leaves room on the card for your desktop.
 
-The Q6 files are 49 GiB, the Q5 files 40, the Q4 files 34, and a 16 GB card cannot hold any of them. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
+Qwen4's files are 34 to 49 GiB by quant, Nano's are 53, and a 16 GB card cannot hold any of them. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
 
 **It makes room while it runs.** Open a browser or start a video, and the engine hands card memory over, even in the middle of a reply. Once the memory is free again, it takes it back. No restart, and the reply keeps its words; it only comes a little slower meanwhile. [How it shares the card](#sharing-the-card)
 
-It is a chat server with an OpenAI-style API, so editors and agents that talk to a local llama.cpp server can talk to it. It takes tool calls and images.
+It is a chat server with an OpenAI-style API, so editors and agents that talk to a local llama.cpp server can talk to it. It takes tool calls, and images with Qwen4.
 
 Built and tested on one machine: an RX 9070 XT (16 GB), 64 GB of RAM and PCIe 5 x16, on Fedora and in an Ubuntu container. Reports from other setups are welcome.
 
 ## What it does today
+
+This table is for Qwen4-35B-A3B. [Mistral 5 Nano](#mistral-5-nano) has its own below.
 
 | feature | measured or supported |
 |---|---|
@@ -50,14 +52,43 @@ The lookup table is the second of the two files. Those of Q5 and Q4 round more; 
 
 **Being looked at:** Q3 for 8 GB cards. The memory works out on paper; its accuracy has not been measured.
 
+### Mistral 5 Nano
+
+The larger model: 95B parameters, of which 7B work on a token. Its full name is NemoChonk-Nano-95B-A7B-Preview, and a preview may still change.
+
+| feature | measured or supported |
+|---|---|
+| Model | Unsloth's UD-Q4_K_XL with its draft block, [as published](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF). The experts are in the form Mistral released them in |
+| Replies | about 80 tokens/s over a mix of code, prose and reasoning (roughly 75 to 105 by kind of text), 65 without the draft block |
+| Reading a prompt | about 1,800 to 2,200 tokens/s for prompts of 4,700 to 59,000 tokens |
+| Context | up to 131,072 tokens |
+| RAM | made for 64 GB. All its experts take about 46 GiB. They are given back while other programs need the memory, and read from the SSD again |
+| Disk | 53 GiB |
+| Accuracy | the same top token as a pass in 64-bit arithmetic on 98.5% of 24,564 positions. llama.cpp was not run on it. [How it is measured](CONTRIBUTING.md#the-accuracy-gate) |
+| Not there yet | images, and the installer does not offer it |
+
+Its reasoning can be set to less, but not turned off.
+
+**With less RAM it gets slower.** Held to about 29 GiB for the experts, and without drafts, it wrote 39 tokens/s in place of 61. No machine with less than 64 GB has run it.
+
+**To set it up,** run the installer as [below](#install) and skip its model part, then fetch the model. This goes to `~/models` unless you add a folder, and its last line is the path of the first file:
+
+```sh
+python3 tools/model.py download --quant=nano-q4
+```
+
+Put that path into `elbowroom.conf` as `MODEL`, and start with `./run.sh`. The draft block is found next to it. To change between the two models, change `MODEL` and restart.
+
+Its licence is Mistral's own, the [Mistral 5 Ecosystem Open-Weight License](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/LICENSE.md). Read it before you use the model.
+
 ## What you need
 
 | part | needed | tested with |
 |---|---|---|
 | System | Linux. [Windows](docs/PORTING.md#windows) is unattempted and needs some porting | Fedora 45, Ubuntu 24.04 in a container |
 | Card | RDNA 4 with 16 GB or more; with Q4, 12 GB should do. RDNA 3 and RDNA 2 need [some porting](docs/PORTING.md) | RX 9070 XT |
-| RAM | 48 GB for Q6, 32 GB for Q5 or Q4 with little else running | 64 GB, and Q5 and Q4 under a limit of 25,000 MiB |
-| Disk | 37 to 52 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
+| RAM | 48 GB for Q6, 32 GB for Q5 or Q4 with little else running, 64 GB for Mistral 5 Nano | 64 GB, and Q5 and Q4 under a limit of 25,000 MiB |
+| Disk | 37 to 57 GB for the model, on a fast SSD: part of it is read while the engine writes. 4 GB more for AMD's ROCm kit | NVMe SSD |
 
 The R9700 uses the same chip as the RX 9070 XT, and the kernels also compile for the RX 9060 series. Both are untested.
 
@@ -81,7 +112,7 @@ To update, run `git pull && ./install.sh`, then restart the server. It keeps you
 ./run.sh
 ```
 
-The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b`. It answers `/v1/chat/completions`, `/v1/models` and `/health`, and is only reachable from your own machine.
+The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b` or `mistral-5-nano`. It answers `/v1/chat/completions`, `/v1/models` and `/health`, and is only reachable from your own machine.
 
 ### Defaults, and how to change them
 
@@ -93,9 +124,10 @@ The server listens on `http://127.0.0.1:9931`, with the model name `qwen4-a3b`. 
 | `GIVE_BACK` | 512 | when other programs need more than that, the engine gives them card memory so that this many MiB stay free. 0 turns it off. See [below](#sharing-the-card) |
 | `CTX` | 131072 | the longest context, in tokens. Memory for it is taken as it grows |
 | `DRAFT` | 3 | tokens guessed ahead per step, 0 to 3. They change the speed, not the reply |
-| `COPIES` | 16 | states kept in RAM to go back in a conversation without reading it all again, 63 MiB each. The installer sets 4 on a 32 GB machine |
+| `COPIES` | 16 | states kept in RAM to go back in a conversation without reading it all again, 63 MiB each with Qwen4. The installer sets 4 on a 32 GB machine |
 | `PORT` | 9931 | the server's port |
-| `MODEL`, `MMPROJ` | set by the installer | the model's first file, and the image encoder's (empty: no images) |
+| `MODEL`, `MMPROJ` | set by the installer | the model's first file, and the image encoder's (empty: no images; not used with Mistral 5 Nano) |
+| `DRAFT_MODEL` | empty: `mtp-*.gguf` next to the model | the file of the draft block, for Mistral 5 Nano only |
 | `VRAM_MIB` | empty: ask the driver | how much memory the card has in total, in MiB. Only needed if the driver gives no size or that of another card. `LEAVE_MIB` is taken off it |
 
 A lower `LEAVE_MIB` gains perhaps 3 to 5% on a 16 GB card, and risks stutter when another program needs the memory. By our sums a 32 GB card holds every Q6 expert at once.
@@ -115,7 +147,7 @@ You should be able to trust what you run. Elbowroom is kept small on purpose, so
 
 | what | what you will find |
 |---|---|
-| Size | 27,000 lines of Rust (4,800 are checks and measurements), 4,300 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
+| Size | 30,000 lines of Rust (5,900 are checks and measurements), 4,800 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
 | Dependencies | 13 small image reading packages |
 | Network | No outgoing connections. The server listens on `127.0.0.1` only |
 | Files | The server writes none by default. Two debug variables can save conversations: `ELBOW_PROMPT_IDS` and `ELBOW_DRAFT_PROBE_OUT` |

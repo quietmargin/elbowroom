@@ -4,11 +4,12 @@
   model.py check <folder or first file> [--quant=Q] [--sha]   is it a quant Elbowroom runs, and complete? --sha also reads every byte
   model.py download [--quant=Q] [<folder> [<other>]]          fetch it, to ~/models/ unless given; a broken-off download goes on
   model.py quant <first file>                                 which quant it is
-  model.py image-encoder <folder>                             fetch the image encoder
-  model.py find-encoder <folder or file>                      is the image encoder there? Under any name
+  model.py image-encoder <folder>                             fetch Qwen4's image encoder
+  model.py find-encoder <folder or file>                      is that image encoder there? Under any name
 
-Q is q6, q5, q4, or q5-q8table or q4-q8table: that file with the lookup table of the Q6 file, which is closer to the
-original. For those two, `download` links the parts that are in ~/models, beside <folder> or in <other>, and fetches the rest.
+For Qwen4-35B-A3B, Q is q6, q5, q4, or q5-q8table or q4-q8table: that file with the lookup table of the Q6 file, which is closer
+to the original. For those two, `download` links the parts that are in ~/models, beside <folder> or in <other>, and fetches the rest.
+For Mistral 5 Nano, Q is nano-q4. Its draft block is a file of its own and comes along; without it replies are slower.
 The last line printed on success is the path of the first file. Standard library only."""
 import hashlib
 import os
@@ -18,9 +19,11 @@ import subprocess
 import sys
 
 Q6, Q5, Q4 = (f'Qwen4-35B-A3B-UD-Q{bits}_K_XL' for bits in (6, 5, 4))
-RUNS = f'Elbowroom runs {Q6}, {Q5} and {Q4}.'
-# a fixed revision, so that the sums below stay true
+NANO = 'NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL'
+RUNS = f'Elbowroom runs {Q6}, {Q5}, {Q4} and {NANO}.'
+# fixed revisions, so that the sums below stay true
 BASE = 'https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/e1bd2361e113c6445bcacb4f1f9c8b99e46a2dda/'
+NANO_BASE = 'https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/resolve/230bd63684ec5070de38c6feecec8ce2767de429/'
 # path in the repository, bytes, sha256
 Q6_FILES = [
     (f'UD-Q6_K_XL/{Q6}-00001-of-00002.gguf', 30450999392, '106ea147064cf7844dd3c078c294542cdf71280bb71cd9fed33a3cfebbf41f33'),
@@ -34,19 +37,28 @@ Q4_FILES = [
     (f'UD-Q4_K_XL/{Q4}-00001-of-00002.gguf', 25096552544, 'a890a0e126b81d9718d67d35f848c6e92d63d25e34984d4d2d663cedb40fd9ce'),
     (f'UD-Q4_K_XL/{Q4}-00002-of-00002.gguf', 11520258240, '419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4'),
 ]
-# the name its files have here, and the files; the second file of each quant holds the lookup table and nothing else
+NANO_FILES = [
+    (f'UD-Q4_K_XL/{NANO}-00001-of-00002.gguf', 49524185280, 'acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d'),
+    (f'UD-Q4_K_XL/{NANO}-00002-of-00002.gguf', 3858659584, 'c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4'),
+]
+# run.sh looks for mtp-*.gguf next to the model
+NANO_DRAFT = ('mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf', 3530492736, '634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce')
+# the name its files have here, and the files; the second file of each Qwen4 quant holds the lookup table and nothing else
 QUANTS = {
     'q6': (Q6, Q6_FILES),
     'q5': (Q5, Q5_FILES),
     'q5-q8table': (f'{Q5}-Q8_0-table', [Q5_FILES[0], Q6_FILES[1]]),
     'q4': (Q4, Q4_FILES),
     'q4-q8table': (f'{Q4}-Q8_0-table', [Q4_FILES[0], Q6_FILES[1]]),
+    'nano-q4': (NANO, NANO_FILES),
 }
 ENCODER = ('mmproj-BF16.gguf', 902822144, 'db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e')
 ARCH, LAYERS = 'qwen4exp', 40
+# so many of its layers have experts
+NANO_ARCH, NANO_EXPERTS = 'nemochonk', 28
 TABLE = 'per_layer_token_embd.weight'
-F32, F16, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16 = 0, 1, 7, 8, 12, 13, 14, 20, 30
-TYPES = {0: 'F32', 1: 'F16', 2: 'Q4_0', 7: 'Q5_1', 8: 'Q8_0', 10: 'Q2_K', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K', 14: 'Q6_K', 20: 'IQ4_NL', 21: 'IQ3_S', 23: 'IQ4_XS', 30: 'BF16'}
+F32, F16, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, BF16, MXFP4 = 0, 1, 7, 8, 12, 13, 14, 20, 30, 39
+TYPES = {0: 'F32', 1: 'F16', 2: 'Q4_0', 7: 'Q5_1', 8: 'Q8_0', 10: 'Q2_K', 11: 'Q3_K', 12: 'Q4_K', 13: 'Q5_K', 14: 'Q6_K', 20: 'IQ4_NL', 21: 'IQ3_S', 23: 'IQ4_XS', 30: 'BF16', 39: 'MXFP4'}
 
 
 class Bad(Exception):
@@ -157,14 +169,26 @@ def quant_of(tensors):
     return f'{quant}-q8table' if quant != 'q6' and tensors.get(TABLE) == Q8_0 else quant
 
 
+def check_nano(tensors):
+    """Its experts come in one form only, the one Mistral published."""
+    named = lambda types: ', '.join(sorted(TYPES.get(t, f'type {t}') for t in types))
+    experts = [t for name, t in tensors.items() if name.endswith(('.ffn_up_exps.weight', '.ffn_down_exps.weight'))]
+    if set(experts) != {MXFP4} or len(experts) != 2 * NANO_EXPERTS:
+        raise Bad(f'the wrong quant: {len(experts)} blocks of experts, of {named(set(experts))}. {RUNS}')
+    if others := set(tensors.values()) - {F32, Q8_0, MXFP4}:
+        raise Bad(f'the wrong quant: it has {named(others)} tensors, which Elbowroom cannot read for this model. {RUNS}')
+    return 'nano-q4'
+
+
 def check(where, sha, quant=None):
     """The first file and the quant; `quant`: only that one will do."""
     first = find_first(where, [quant] if quant else list(QUANTS))
     meta, tensors = read_gguf(first)
     if meta.get('split.no', 0) != 0:
         raise Bad(f'{first} is not the first file of the model; give the one that ends in 00001-of-{meta.get("split.count", 0):05}.gguf')
-    if meta.get('general.architecture') != ARCH:
-        raise Bad(f'{first} holds another model: {meta.get("general.name")} ({meta.get("general.architecture")})')
+    arch = meta.get('general.architecture')
+    if arch not in (ARCH, NANO_ARCH):
+        raise Bad(f'{first} holds another model: {meta.get("general.name")} ({arch})')
     count = meta.get('split.count', 1)
     paths = [first]
     if count > 1:
@@ -178,10 +202,17 @@ def check(where, sha, quant=None):
         tensors.update(read_gguf(p)[1])
     if len(tensors) != meta.get('split.tensors.count', len(tensors)):
         raise Bad(f'{len(tensors)} tensors found, {meta["split.tensors.count"]} expected')
-    is_quant = quant_of(tensors)
+    is_quant = check_nano(tensors) if arch == NANO_ARCH else quant_of(tensors)
     if quant and is_quant != quant:
         raise Bad(f'{first} is {QUANTS[is_quant][0]}, not {QUANTS[quant][0]}')
     known = {name: (size, digest) for q in QUANTS for name, _, size, digest in local_files(q)}
+    if arch == NANO_ARCH:
+        known[NANO_DRAFT[0]] = NANO_DRAFT[1:]
+        draft = os.path.join(os.path.dirname(first), NANO_DRAFT[0])
+        if os.path.isfile(draft):
+            paths.append(draft)
+        else:
+            say(f'note: its draft block, {NANO_DRAFT[0]}, is not next to it, so replies are slower; download fetches it')
     for p in paths:
         size, digest = known.get(os.path.basename(p), (None, None))
         if size is None:
@@ -246,8 +277,8 @@ def link_parts(folder, files, places):
                 break
 
 
-def fetch(folder, files):
-    """`files`: (name here, path in the repository, bytes, sha256)."""
+def fetch(folder, files, base=BASE):
+    """`files`: (name here, path in the repository, bytes, sha256). `base`: the repository."""
     os.makedirs(folder, exist_ok=True)
     todo = 0
     for name, _, size, _ in files:
@@ -267,7 +298,7 @@ def fetch(folder, files):
         part = at + '.part'
         if not (os.path.exists(part) and os.path.getsize(part) == size):
             say(f'fetching {os.path.basename(at)}, {size / 2**30:.1f} GiB')
-            if subprocess.run(['curl', '-fL', '--retry', '5', '-C', '-', '-o', part, BASE + path]).returncode != 0:
+            if subprocess.run(['curl', '-fL', '--retry', '5', '-C', '-', '-o', part, base + path]).returncode != 0:
                 raise Bad('the download broke off; run this again with the same folder and it goes on from there')
         say('checking its checksum ...')
         if os.path.getsize(part) != size or sha256(part) != digest:
@@ -294,7 +325,10 @@ def main(args):
             folder = os.path.abspath(os.path.expanduser(args[1]) if len(args) > 1 else os.path.join(models, QUANTS[quant][0]))
             if quant.endswith('-q8table'):
                 link_parts(folder, local_files(quant), [os.path.dirname(folder), models] + [os.path.abspath(os.path.expanduser(a)) for a in args[2:]])
-            fetch(folder, local_files(quant))
+            if quant == 'nano-q4':
+                fetch(folder, [*local_files(quant), (NANO_DRAFT[0], *NANO_DRAFT)], NANO_BASE)
+            else:
+                fetch(folder, local_files(quant))
             print(check(folder, False, quant)[0])
         case ['image-encoder', folder]:
             folder = os.path.abspath(os.path.expanduser(folder))
