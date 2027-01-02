@@ -133,7 +133,7 @@ impl Prep {
 }
 
 /// A PNG or JPEG file to pixels. Alpha is dropped and gray becomes three equal channels, as stb_image does
-/// when llama.cpp asks it for 3 channels.
+/// when llama.cpp asks it for 3 channels. Unlike there, a photo whose EXIF data say how to turn it is turned.
 pub fn decode(data: &[u8]) -> Result<Rgb, String> {
     decoded(data, false)
 }
@@ -160,7 +160,8 @@ fn decoded(data: &[u8], on_white: bool) -> Result<Rgb, String> {
         if px.len() != w * h * 3 {
             return Err(format!("JPEG: {} bytes for {w} x {h} pixels", px.len()));
         }
-        Ok(Rgb { w, h, px })
+        let exif = d.exif();
+        Ok(upright(Rgb { w, h, px }, exif.map_or(1, |e| orientation(e))))
     } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
         let mut d = png::Decoder::new(std::io::Cursor::new(data));
         d.set_transformations(png::Transformations::normalize_to_color8());
@@ -181,10 +182,63 @@ fn decoded(data: &[u8], on_white: bool) -> Result<Rgb, String> {
                 _ => px.extend(rgb),
             }
         }
-        Ok(Rgb { w, h, px })
+        // the EXIF data may stand after the pixels; the image is whole without what follows these
+        let _ = r.finish();
+        Ok(upright(Rgb { w, h, px }, r.info().exif_metadata.as_deref().map_or(1, orientation)))
     } else {
         Err("the image is neither PNG nor JPEG".to_string())
     }
+}
+
+/// How a photo is stored, 1 to 8, from its EXIF data; 1, as it is to be seen, if they do not say or are damaged.
+fn orientation(exif: &[u8]) -> u8 {
+    const TAG: u32 = 0x0112;
+    const SHORT: u32 = 3;
+    let big = match exif.get(..4) {
+        Some(b"II*\0") => false,
+        Some(b"MM\0*") => true,
+        _ => return 1,
+    };
+    let number = |at: usize, n: usize| -> Option<u32> {
+        let b = exif.get(at..at.checked_add(n)?)?;
+        let add = |sum: u32, b: &u8| sum << 8 | *b as u32;
+        Some(if big { b.iter().fold(0, add) } else { b.iter().rev().fold(0, add) })
+    };
+    let found = || {
+        let list = number(4, 4)? as usize;
+        let n = number(list, 2)? as usize;
+        // an entry: tag, type, count, value
+        let entry = (0..n).map(|i| list + 2 + 12 * i).take_while(|at| at + 12 <= exif.len()).find(|at| number(*at, 2) == Some(TAG))?;
+        number(entry + 2, 2).filter(|t| *t == SHORT)?;
+        number(entry + 8, 2)
+    };
+    found().filter(|v| (1..=8).contains(v)).map_or(1, |v| v as u8)
+}
+
+/// The image as it is to be seen, from the way `orientation` says it is stored.
+fn upright(img: Rgb, stored: u8) -> Rgb {
+    let (w, h) = (img.w, img.h);
+    let (right, down) = (w - 1, h - 1);
+    // the stored pixel that goes to x, y
+    let from: fn(usize, usize, usize, usize) -> (usize, usize) = match stored {
+        2 => |x, y, right, _| (right - x, y),
+        3 => |x, y, right, down| (right - x, down - y),
+        4 => |x, y, _, down| (x, down - y),
+        5 => |x, y, _, _| (y, x),
+        6 => |x, y, _, down| (y, down - x),
+        7 => |x, y, right, down| (right - y, down - x),
+        8 => |x, y, right, _| (right - y, x),
+        _ => return img,
+    };
+    let (new_w, new_h) = if stored < 5 { (w, h) } else { (h, w) };
+    let mut px = Vec::with_capacity(img.px.len());
+    for y in 0..new_h {
+        for x in 0..new_w {
+            let (from_x, from_y) = from(x, y, right, down);
+            px.extend(&img.px[3 * (from_y * w + from_x)..][..3]);
+        }
+    }
+    Rgb { w: new_w, h: new_h, px }
 }
 
 const PRECISION_BITS: u32 = 32 - 8 - 2;
@@ -381,6 +435,66 @@ mod tests {
         assert_eq!(one(Rgba, Eight, &[1, 2, 3, 0, 4, 5, 6, 255]), [1, 2, 3, 4, 5, 6]);
         assert_eq!(one(Indexed, Eight, &[1, 0]), [250, 251, 252, 1, 2, 3]);
         assert_eq!(one(Rgb, Sixteen, &[9, 0, 8, 0, 7, 0, 6, 0, 5, 0, 4, 0]), [9, 8, 7, 6, 5, 4]);
+    }
+
+    /// EXIF data that say only how the photo is stored, after an entry that says something else.
+    fn exif(stored: u16, big: bool) -> Vec<u8> {
+        let short = |v: u16| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let long = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+        let mut e = if big { b"MM".to_vec() } else { b"II".to_vec() };
+        e.extend(short(42));
+        e.extend(long(8));
+        e.extend(short(2));
+        for (tag, value) in [(0x0100, 77), (0x0112, stored)] {
+            e.extend([short(tag), short(3)].concat());
+            e.extend(long(1));
+            e.extend([short(value), short(0)].concat());
+        }
+        e.extend(long(0));
+        e
+    }
+
+    #[test]
+    fn photos_are_turned_as_their_exif_data_say() {
+        // what each kind has to become, by letters: stored are two rows, abc and def
+        let stored = Rgb { w: 3, h: 2, px: b"abcdef".iter().flat_map(|c| [*c; 3]).collect() };
+        for (n, rows) in [(1, "abc def"), (2, "cba fed"), (3, "fed cba"), (4, "def abc"), (5, "ad be cf"), (6, "da eb fc"), (7, "fc eb da"), (8, "cf be ad")] {
+            let out = upright(Rgb { w: 3, h: 2, px: stored.px.clone() }, n);
+            let got: Vec<String> = out.px.chunks(3 * out.w).map(|r| r.iter().step_by(3).map(|c| *c as char).collect()).collect();
+            assert_eq!((got.join(" ").as_str(), out.h), (rows, got.len()), "{n}");
+        }
+        // in the files themselves
+        for big in [false, true] {
+            let e = exif(6, big);
+            let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+            jpeg.extend((e.len() as u16 + 8).to_be_bytes());
+            jpeg.extend([b"Exif\0\0", &e[..], &JPEG[2..]].concat());
+            let (plain, turned) = (decode(JPEG).unwrap(), decode(&jpeg).unwrap());
+            assert_eq!((turned.w, turned.h), (plain.h, plain.w));
+            assert!(turned.px == upright(plain, 6).px);
+        }
+        let mut file = Vec::new();
+        let mut w = png::Encoder::new(&mut file, 2, 1).write_header().unwrap();
+        w.write_image_data(&[7, 200]).unwrap();
+        w.write_chunk(png::chunk::eXIf, &exif(3, true)).unwrap();
+        drop(w);
+        assert_eq!(decode(&file).unwrap().px, [200, 200, 200, 7, 7, 7]);
+    }
+
+    #[test]
+    fn damaged_exif_data_leave_a_photo_as_it_is() {
+        let whole = exif(6, false);
+        assert_eq!(orientation(&whole), 6);
+        for n in 0..whole.len() {
+            assert!([1, 6].contains(&orientation(&whole[..n])));
+        }
+        assert_eq!((orientation(&exif(0, true)), orientation(&exif(9, false)), orientation(b"hello")), (1, 1, 1));
+        // a list that begins past the end, or nowhere
+        for at in [200u32, u32::MAX] {
+            let mut e = whole.clone();
+            e[4..8].copy_from_slice(&at.to_le_bytes());
+            assert_eq!(orientation(&e), 1);
+        }
     }
 
     #[test]
