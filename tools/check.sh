@@ -7,7 +7,7 @@
 #   tools/check.sh exact                      every part of every layer, then the engine and llama.cpp, against a pass in 64-bit arithmetic; needs no llama.cpp; about two minutes.
 #                                             With Mistral 5 Nano the limit is a fixed one and not llama.cpp's distance
 #   tools/check.sh speed [llama.cpp folder]   gdepth: tokens/s over code, prose and reasoning, twice; the folder is that of tools/setup-llama.sh
-#   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn (60 turns)
+#   tools/check.sh soak [turns]               one conversation that grows by about 750 tokens a turn, with Nano by up to 2,000 (60 turns)
 #   tools/check.sh gate-exact <exact file> <rounded file>...  the accuracy gate, against a pass in 64-bit arithmetic, see CONTRIBUTING.md; needs no llama.cpp
 #   tools/check.sh gate <base file>           the same figures against llama.cpp's file, for information: no verdict
 # What they write goes to ref/, which git leaves alone. Stop the server first, except for `code`: two copies do not fit on one card.
@@ -161,8 +161,11 @@ case "$what" in
   soak)
     out=ref/soak; mkdir -p "$out"
     python3 -I tools/soak.py conv "$out/soak.conv" "${2:-60}"
-    "$E" converse "$MODEL" "$out/soak.conv" --n=700 --ctx="$CTX" "$vram" "${draft[@]}" --pin --draft-vocab=65536 > "$out/run.log" 2>&1 || die "it stopped: $(tail -1 "$out/run.log")"
+    # Nano always reasons first, at length: room for the answer too, and the reasoning stays in the conversation, as in the server
+    replies=(--n=700); [ "$quant" != nano-q4 ] || replies=(--n=2000 --keep-reasoning)
+    "$E" converse "$MODEL" "$out/soak.conv" "${replies[@]}" --ctx="$CTX" "$vram" "${draft[@]}" --pin --draft-vocab=65536 > "$out/run.log" 2>&1 || die "it stopped: $(tail -1 "$out/run.log")"
     python3 -I tools/soak.py table "$out/run.log"
+    python3 -I tools/soak.py grew "$out/run.log" || die "the conversation stayed short, so this was no test of a long one"
     ;;
   gate)
     [ -f "${2:-}" ] || die "give the base file, see CONTRIBUTING.md"

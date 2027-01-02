@@ -160,7 +160,7 @@ const USAGE: &str = "usage:
                                           reading 1,024 tokens or more again
                                           --draft-model: the draft block's file, for a model that has it apart
   elbowroom converse <model.gguf> <conversation file>... [--n=N] [--slots=N] [--draft=N] [--pin] [--ctx=N] [--vram=MiB] [--give-back[=MiB]] [--draft-vocab=N]
-                                         [--draft-model=<file>] [--sample] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
+                                         [--draft-model=<file>] [--keep-reasoning] [--sample] [--temp=F] [--top-k=N] [--top-p=F] [--min-p=F] [--seed=N]
                                           chat requests turn by turn, as a server gets them, with tokens/s per request;
                                           tools/gdepth-convs.py writes the gdepth conversations
   elbowroom generate <model.gguf> <prompt file> [--n=N] [--slots=N] [--trace=<file>] [--draft=N] [--verify] [--pin] [--draft-vocab=N]
@@ -437,6 +437,7 @@ fn main() -> ExitCode {
             give_back,
             value("--draft-vocab").unwrap_or(0),
             draft_model,
+            flag("--keep-reasoning"),
             &sample,
         ),
         ["generate", model, prompt] => {

@@ -5,7 +5,8 @@ Every turn asks for a new text of about 700 tokens, so the context grows by abou
 Usage:
   soak.py conv <out.conv> [turns]            the conversation as a file for `elbowroom converse`
   soak.py drive <port> <out.json> [turns]    the same turns against a running llama-server, one line per request
-  soak.py table <log of converse or of drive>...   tokens/s by context, one column per log"""
+  soak.py table <log of converse or of drive>...   tokens/s by context, one column per log
+  soak.py grew <log of converse or of drive>       fails if the context did not grow with the replies"""
 import json
 import re
 import sys
@@ -89,14 +90,30 @@ def drive(port, out, n):
         json.dump(log, open(out, 'w'), indent=1)
 
 
+# the request line, which both programs print the same
+LINE = re.compile(r'request +\d+ \(\w+\): prompt (\d+) tok \((\d+) new, [\d.]+ s\), (\d+) tok at ([\d.]+) t/s, drafted (\d+), accepted (\d+)')
+
+
+def grew(path):
+    """A model whose replies are not sent back whole keeps a short context, and then the test says nothing about a long one."""
+    asked = [(int(m[1]), int(m[2]), int(m[3])) for m in LINE.finditer(open(path).read())]
+    if len(asked) < 2:
+        sys.exit('fewer than two requests in %s' % path)
+    last, written = asked[-1][0], sum(reply for _, _, reply in asked[:-1])
+    # a whole conversation read again, where only the last turn should be new
+    again = sum(new > 1000 and new > prompt // 2 for prompt, new, _ in asked[1:])
+    print('%d turns, %d tokens of context at the last one, %d written before it, read again from the start: %d times' % (len(asked), last, written, again))
+    if last < written // 2:
+        sys.exit('the context did not grow with the replies')
+
+
 def table(paths):
-    """Tokens/s, time per step and tokens per step, per 8,192 tokens of context. Both programs print the same request line.
+    """Tokens/s, time per step and tokens per step, per 8,192 tokens of context.
     Time per step is the figure to compare: tokens/s also moves with the share of drafts accepted."""
-    line = re.compile(r'request +\d+ \(\w+\): prompt (\d+) tok \((\d+) new, [\d.]+ s\), (\d+) tok at ([\d.]+) t/s, drafted (\d+), accepted (\d+)')
     cols = []
     for path in paths:
         bins = {}
-        for m in line.finditer(open(path).read()):
+        for m in LINE.finditer(open(path).read()):
             ctx, _, n, tps, drafted, accepted = (float(g) for g in m.groups())
             b = bins.setdefault(int(ctx) // 8192, [0.0, 0.0, 0.0, 0.0, 0])
             b[0] += n
@@ -124,5 +141,7 @@ if __name__ == '__main__':
         drive(int(a[1]), a[2], int(a[3]) if len(a) > 3 else 78)
     elif len(a) >= 2 and a[0] == 'table':
         table(a[1:])
+    elif len(a) == 2 and a[0] == 'grew':
+        grew(a[1])
     else:
         sys.exit(__doc__)

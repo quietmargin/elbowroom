@@ -500,22 +500,30 @@ pub fn reply(
     Ok(r)
 }
 
-/// The request of a chat client: the turns so far, the answers without their reasoning. Without `think` the model gets the
+/// What the model wrote in one turn.
+#[derive(Default)]
+struct Answer {
+    /// empty if it is not to be sent back
+    reasoning: String,
+    content: String,
+}
+
+/// The request of a chat client: the turns so far, with the answers as they are to be sent back. Without `think` the model gets the
 /// least reasoning effort it has, which for some is not none.
-fn chat_of(efforts: &[&'static str], think: bool, users: &[String], answers: &[String]) -> Chat {
-    let message = |role, content: &String| Message {
+fn chat_of(efforts: &[&'static str], think: bool, users: &[String], answers: &[Answer]) -> Chat {
+    let message = |role, content: &String, reasoning: &str| Message {
         role,
         content: content.clone(),
         images: Vec::new(),
         breaks: Vec::new(),
-        reasoning: String::new(),
+        reasoning: reasoning.to_string(),
         tool_calls: Vec::new(),
         tool_call_id: None,
     };
     let mut messages = Vec::new();
     for (i, user) in users.iter().enumerate() {
-        messages.push(message(Role::User, user));
-        messages.extend(answers.get(i).map(|a| message(Role::Assistant, a)));
+        messages.push(message(Role::User, user, ""));
+        messages.extend(answers.get(i).map(|a| message(Role::Assistant, &a.content, &a.reasoning)));
     }
     let effort = if think { "high" } else { efforts[efforts.len() - 1] };
     Chat { messages, images: Vec::new(), tools: Vec::new(), effort, preserve_thinking: true, add_generation_prompt: true }
@@ -531,6 +539,7 @@ pub const VRAM_NOT_BUFFERS_MIB: usize = 950;
 /// `draft_vocab`: see `OnCard::load_draft`. `draft_model`: as for `generate`.
 /// `vram`: MiB of device memory the engine may take; then the slots are what fits next to the context so far,
 /// and `n_slots` is not used. `give_back`: see `ServeOpts::give_back`.
+/// `keep_reasoning`: the answers go back with their reasoning, as the server puts it back for clients that leave it out.
 pub fn converse(
     model_path: &str,
     files: &[&str],
@@ -543,6 +552,7 @@ pub fn converse(
     give_back: Option<usize>,
     draft_vocab: usize,
     draft_model: Option<&str>,
+    keep_reasoning: bool,
     sample: &SampleOpts,
 ) -> Result<(), String> {
     let g = Gguf::open(Path::new(model_path))?;
@@ -575,7 +585,7 @@ pub fn converse(
         };
         let turns: Vec<String> = body.split("\n<<<turn>>>\n").map(|t| t.trim_end_matches('\n').to_string()).collect();
         let name = Path::new(file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut answers: Vec<String> = Vec::new();
+        let mut answers: Vec<Answer> = Vec::new();
         let (mut conv_tokens, mut conv_seconds, mut conv_drafted, mut conv_accepted, mut conv_steps) = (0usize, 0.0f64, 0usize, 0usize, 0usize);
         for i in 0..turns.len() {
             let chat = chat_of(form.efforts(), think, &turns[..=i], &answers);
@@ -594,15 +604,17 @@ pub fn converse(
             fwd.gpu().take_profile(1.0);
             let faults = crate::system::process::disk_faults();
             let r = reply(&mut *fwd, logits, n_predict, draft, &end, &mut ctx, &mut sampler, None, &mut |_| true)?;
-            // what a client gets: the text after the reasoning, without the end token
+            // what a client gets: the reasoning and the text after it, without the end token
             let shown = &r.tokens[..r.tokens.len() - r.ended as usize];
-            let content = match form.thinking(&chat) {
+            let (reasoning, content) = match form.thinking(&chat) {
                 Some(t) if t.start.is_none_or(|s| shown.first() == Some(&s)) => {
-                    shown.iter().position(|id| *id == t.end).map_or(&shown[..0], |p| &shown[p + 1..])
+                    let inside = &shown[t.start.is_some() as usize..];
+                    inside.iter().position(|id| *id == t.end).map_or((inside, &shown[..0]), |p| (&inside[..p], &inside[p + 1..]))
                 }
-                _ => shown,
+                _ => (&shown[..0], shown),
             };
-            answers.push(String::from_utf8_lossy(&content.iter().flat_map(|t| tok.piece(*t)).collect::<Vec<u8>>()).into_owned());
+            let text = |tokens: &[u32]| String::from_utf8_lossy(&tokens.iter().flat_map(|t| tok.piece(*t)).collect::<Vec<u8>>()).into_owned();
+            answers.push(Answer { reasoning: if keep_reasoning { text(reasoning) } else { String::new() }, content: text(content) });
             request += 1;
             let steps = r.tokens.len() - r.accepted;
             println!(
@@ -848,16 +860,18 @@ mod tests {
 
 #[cfg(test)]
 mod converse_tests {
-    use super::chat_of;
+    use super::{chat_of, Answer};
     use crate::qwen4::chat::{render, EFFORTS};
 
     #[test]
     fn prompts_of_a_conversation() {
-        let (users, answers) = (["Hi\nyou".to_string(), "Go on".to_string()], ["\n\nHello. ".to_string()]);
+        let (users, answers) = (["Hi\nyou".to_string(), "Go on".to_string()], [Answer { content: "\n\nHello. ".to_string(), ..Answer::default() }]);
         let turns = "<|im_start|>user\nHi\nyou<|im_end|>\n<|im_start|>assistant\n<think></think>Hello.<|im_end|>\n<|im_start|>user\nGo on<|im_end|>\n<|im_start|>assistant\n<think>";
         for (think, effort, end) in [(true, "high", ""), (false, "off", "</think>")] {
             let want = format!("<|im_start|>system\nReasoning effort is set to {effort}.<|im_end|>\n{turns}{end}");
             assert_eq!(render(&chat_of(&EFFORTS, think, &users, &answers)).0, want);
         }
+        let kept = [Answer { reasoning: "A greeting.".to_string(), content: "Hello.".to_string() }];
+        assert!(render(&chat_of(&EFFORTS, true, &users, &kept)).0.contains("<think>A greeting.</think>Hello.<|im_end|>"));
     }
 }
