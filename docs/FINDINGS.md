@@ -554,6 +554,17 @@ All 14,336 experts take 44.6 GiB, on a machine with 60. They are held in blocks 
 | as it is | 85 and 97 | 7.3 and 2.7 s | 9.6 and 5.2 s |
 | swap off for the engine | 103 and 104 | 2.3 and 2.3 s | 2.8 and 2.9 s |
 
+- **The system also moves the blocks about, and the card stands still for that too, with no swapping at all.** When a program asks for 2 MiB pages (`MADV_HUGEPAGE`), the system makes room by moving 4 KiB pages together, ours among them. The driver's own count of the time it stopped the card (`/sys/class/kfd/kfd/proc/<pid>/stats_*/evicted_ms`) accounts for most of each long pause. Nano, a reply of 1,500 tokens while another program three times took up to 12 GiB, swap full the whole time and nothing swapped:
+
+| the other program's pages | runs | card stopped | longest pause |
+|---|--:|--:|--:|
+| 4 KiB, engine just started | 1 | 0.04 s | 0.10 s |
+| 2 MiB, first time after a start | 3 | 5.0, 5.6, 12.4 s | 1.8 to 2.8 s |
+| 2 MiB, later times | 5 | 0 to 1.5 s | 0.06 to 0.5 s |
+
+  With `HSA_USERPTR_FOR_PAGED_MEM=0` Qwen4 was still stopped for 1.0 and 0.3 s.
+- **Once stopped, the card stays stopped until memory is free again.** During an accuracy gate with about 46 GiB in blocks, another process read a file of 3.4 GB and ended. The card did nothing for two minutes more, with some 500 MiB free, and went on at once when that file was dropped from the system's cache. Compiling beside a gate cost another 75 s.
+- **Blocks made of 2 MiB pages are stopped for less. Tried, not built in.** The system leaves a page alone that is already as large as the one it wants. With the blocks in memory of our own (`mmap`, `MADV_HUGEPAGE`, `hipHostRegister`) the card was stopped for 1.4, 1.4, 2.4 and 4.3 s the first time after a start, and for 0 to 0.25 s later. Same replies, same speed (73.7 and 73.9 tokens/s). About a fifth of the blocks still got small pages. `MADV_COLLAPSE` failed for those, and taking all blocks before filling them changed little.
 - **An idle server gives RAM back too.** A program that took 5 GiB in 3 s: 3.9 GiB still available at the lowest, about 15 ms a block. The engine had its blocks back 40 s after the program ended.
 
 ### Only the columns that are needed
