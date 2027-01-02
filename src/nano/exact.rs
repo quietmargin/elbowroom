@@ -79,6 +79,9 @@ struct Ffn<'a> {
 
 /// Threads for what comes after the last layer: the product with the vocabulary is the largest there is.
 const LAST: usize = 16;
+/// Tokens that go through a layer together in `logits`, and through the product with the vocabulary.
+const BATCH: usize = 512;
+const LAST_BATCH: usize = 16;
 
 struct Layer<'a> {
     read: Read,
@@ -136,12 +139,21 @@ fn activation(x: f64) -> f64 {
     y * y
 }
 
+fn activated(mut all: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    all.iter_mut().flatten().for_each(|v| *v = activation(*v));
+    all
+}
+
 fn softplus(x: f64) -> f64 {
     if x > 0.0 {
         x + (-x).exp().ln_1p()
     } else {
         x.exp().ln_1p()
     }
+}
+
+fn refs(v: &[Vec<f64>]) -> Vec<&[f64]> {
+    v.iter().map(Vec::as_slice).collect()
 }
 
 impl<'a> Nano<'a> {
@@ -215,15 +227,17 @@ impl<'a> Nano<'a> {
         Ok(Layer { read: self.read(&name("hc_attn_read"), &name("attn_norm"))?, write: self.write(&name("hc_attn"))?, mixer, ffn })
     }
 
-    /// Runs the first `n_layers` layers for tokens from the start of a sequence; `step` takes a layer and one token's
-    /// streams on, and what it returns comes back as [layer][token]. `last` gets each token's place and its streams after the
-    /// last of these layers, in any order and from several threads.
+    /// Runs the first `n_layers` layers for tokens from the start of a sequence, `batch` of them together; `step` takes a layer
+    /// and the streams of such tokens on, and what it returns comes back as [layer][batch]. `last` gets the place of a token and
+    /// the streams of it and up to `LAST_BATCH` - 1 after it, after the last of these layers, in any order and from several
+    /// threads.
     fn run_layers<T: Send>(
         &self,
         tokens: &[u32],
         n_layers: usize,
-        step: impl Fn(&mut Layer, &mut [f64]) -> T + Sync,
-        last: impl Fn(usize, &[f64]) + Sync,
+        batch: usize,
+        step: impl Fn(&mut Layer, &mut [Vec<f64>]) -> T + Sync,
+        last: impl Fn(usize, &[Vec<f64>]) + Sync,
     ) -> Result<Vec<Vec<T>>, String> {
         let s = &self.s;
         let table = self.q8("token_embd.weight", s.n_embd, s.n_vocab)?;
@@ -234,13 +248,16 @@ impl<'a> Nano<'a> {
         let (step, last) = (&step, &last);
         Ok(std::thread::scope(|scope| {
             // a thread per layer, each handing its streams to the next
-            let (first, mut from) = std::sync::mpsc::sync_channel::<Vec<f64>>(2);
+            let (first, mut from) = std::sync::mpsc::sync_channel::<Vec<Vec<f64>>>(2);
             scope.spawn(move || {
-                for t in tokens {
-                    let mut row = vec![0f32; s.n_embd];
-                    table.dequant_row(*t as usize, &mut row);
+                for part in tokens.chunks(batch) {
+                    let streams = |t: &u32| {
+                        let mut row = vec![0f32; s.n_embd];
+                        table.dequant_row(*t as usize, &mut row);
+                        row.iter().map(|v| *v as f64).collect::<Vec<_>>().repeat(s.hc)
+                    };
                     // it fails only if a layer's thread has panicked, which the join below reports
-                    let _ = first.send(row.iter().map(|v| *v as f64).collect::<Vec<_>>().repeat(s.hc));
+                    let _ = first.send(part.iter().map(streams).collect());
                 }
             });
             let mut running = Vec::new();
@@ -257,7 +274,19 @@ impl<'a> Nano<'a> {
                 }));
             }
             // takes the streams after the last layer off the line
-            let line = std::sync::Mutex::new(from.into_iter().enumerate());
+            let parts = from.into_iter().flat_map(|mut all| {
+                let mut parts = Vec::new();
+                while !all.is_empty() {
+                    let rest = all.split_off(LAST_BATCH.min(all.len()));
+                    parts.push(std::mem::replace(&mut all, rest));
+                }
+                parts
+            });
+            let places = parts.scan(0, |at, part| {
+                *at += part.len();
+                Some((*at - part.len(), part))
+            });
+            let line = std::sync::Mutex::new(places);
             std::thread::scope(|ends| {
                 for _ in 0..LAST {
                     ends.spawn(|| loop {
@@ -280,24 +309,26 @@ impl<'a> Nano<'a> {
         self.run_layers(
             tokens,
             n_layers,
+            1,
             |layer, streams| {
-                let seen = layer.step(&self.s, math, streams, None);
-                (streams.to_vec(), seen)
+                let seen = layer.step(&self.s, math, &mut streams[0], None);
+                (streams[0].clone(), seen)
             },
             |_, _| (),
         )
     }
 
-    /// Gives the logits of the tokens from `first` on to `keep`, in any order and from several threads.
+    /// Gives the logits of the tokens from `first` on to `keep`, in any order and from several threads. Many tokens go through
+    /// each matrix together, which changes no bit and takes a fraction of the time of `trace` and `head`.
     pub fn logits(&self, rounding: Rounding, tokens: &[u32], first: usize, keep: impl Fn(usize, &[f64]) + Sync) -> Result<(), String> {
         let math = Math { rounding, spread: false };
         let (read, output) = (self.read("hc_head_read", "output_norm")?, self.q8("output.weight", self.s.n_embd, self.s.n_vocab)?);
-        let step = |layer: &mut Layer, streams: &mut [f64]| {
-            layer.step(&self.s, math, streams, None);
-        };
-        self.run_layers(tokens, self.s.n_layer, step, |i, streams| {
-            if i >= first {
-                keep(i, &math.mv_q8(&output, &read.of(&self.s, streams)));
+        let step = |layer: &mut Layer, batch: &mut [Vec<f64>]| layer.many(&self.s, math, batch);
+        self.run_layers(tokens, self.s.n_layer, BATCH, step, |at, batch| {
+            let skip = first.saturating_sub(at).min(batch.len());
+            let xs: Vec<Vec<f64>> = batch[skip..].iter().map(|streams| read.of(&self.s, streams)).collect();
+            for (i, logits) in math.many(&output, &refs(&xs)).iter().enumerate() {
+                keep(at + skip + i, logits);
             }
         })?;
         Ok(())
@@ -309,9 +340,10 @@ impl<'a> Nano<'a> {
         let layers = self.run_layers(
             tokens,
             self.s.n_layer,
+            1,
             |layer, streams| {
                 let mut io = Vec::new();
-                layer.step(&self.s, math, streams, Some(&mut io));
+                layer.step(&self.s, math, &mut streams[0], Some(&mut io));
                 io
             },
             |_, _| (),
@@ -405,6 +437,23 @@ impl Layer<'_> {
             }
         }
         seen
+    }
+
+    /// `step` for tokens that follow each other, with the same bits.
+    fn many(&mut self, s: &Sizes, math: Math, batch: &mut [Vec<f64>]) {
+        let experts = self.ffn.as_ref().and_then(|f| f.experts.as_ref());
+        let routed: Vec<Vec<f64>> = experts.iter().flat_map(|e| batch.iter().map(|b| e.read.of(s, b))).collect();
+        let xs: Vec<Vec<f64>> = batch.iter().map(|b| self.read.of(s, b)).collect();
+        let outs = match &mut self.mixer {
+            Mixer::Gdp(w) => w.many(s, math, &xs),
+            Mixer::Attn(w) => w.many(s, math, &xs),
+        };
+        batch.iter_mut().zip(&outs).for_each(|(b, o)| self.write.to(s, b, o));
+        if let Some(f) = &self.ffn {
+            let xs: Vec<Vec<f64>> = batch.iter().map(|b| f.read.of(s, b)).collect();
+            let outs = f.many(s, math, &xs, &routed);
+            batch.iter_mut().zip(&outs).for_each(|(b, o)| f.write.to(s, b, o));
+        }
     }
 }
 
@@ -528,6 +577,17 @@ impl Ffn<'_> {
         }
         out
     }
+
+    fn many(&self, s: &Sizes, math: Math, xs: &[Vec<f64>], routed: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let hidden = activated(math.many(&self.up, &refs(xs)));
+        let mut outs = math.many(&self.down, &refs(&hidden));
+        if let Some(e) = &self.experts {
+            for (out, more) in outs.iter_mut().zip(e.many(s, math, routed, self.up.n_out)) {
+                out.iter_mut().zip(more).for_each(|(o, m)| *o += m);
+            }
+        }
+        outs
+    }
 }
 
 impl Experts<'_> {
@@ -546,14 +606,46 @@ impl Experts<'_> {
         let small = math.mv_q8(&self.latent_down, x);
         let mut out = vec![0f64; s.latent];
         for (&e, weight) in chosen.iter().zip(&weights) {
-            let up = Matrix::of_stack(self.up, Format::Mxfp4, e, s.latent, ff);
-            let down = Matrix::of_stack(self.down, Format::Mxfp4, e, ff, s.latent);
+            let (up, down) = self.expert(s, e, ff);
             let hidden: Vec<f64> = math.mv_mx(&up, &small).into_iter().map(activation).collect();
             out.iter_mut().zip(math.mv_mx(&down, &hidden)).for_each(|(o, v)| *o += v * weight);
         }
         rms_norm(&mut out, &self.latent_norm, s.rms_eps);
         seen.experts = chosen.iter().map(|e| *e as u32).collect();
         math.mv_q8(&self.latent_up, &out)
+    }
+
+    fn expert(&self, s: &Sizes, e: usize, ff: usize) -> (Matrix<'_>, Matrix<'_>) {
+        (Matrix::of_stack(self.up, Format::Mxfp4, e, s.latent, ff), Matrix::of_stack(self.down, Format::Mxfp4, e, ff, s.latent))
+    }
+
+    /// Expert by expert, each for all tokens that chose it.
+    fn many(&self, s: &Sizes, math: Math, xs: &[Vec<f64>], ff: usize) -> Vec<Vec<f64>> {
+        let picks: Vec<_> = xs.iter().map(|x| self.choose(s, math, x)).collect();
+        let small = math.many(&self.latent_down, &refs(xs));
+        // per expert the tokens that chose it, and as which of theirs
+        let mut users = vec![Vec::new(); s.n_expert];
+        for (t, (chosen, _)) in picks.iter().enumerate() {
+            chosen.iter().enumerate().for_each(|(nth, e)| users[*e].push((t, nth)));
+        }
+        let mut made: Vec<Vec<Vec<f64>>> = picks.iter().map(|p| vec![Vec::new(); p.0.len()]).collect();
+        for (e, users) in users.iter().enumerate().filter(|(_, u)| !u.is_empty()) {
+            let (up, down) = self.expert(s, e, ff);
+            let hidden = activated(math.many(&up, &users.iter().map(|(t, _)| small[*t].as_slice()).collect::<Vec<_>>()));
+            for ((t, nth), out) in users.iter().zip(math.many(&down, &refs(&hidden))) {
+                made[*t][*nth] = out;
+            }
+        }
+        // added in the order of each token's own choice, as in `run`
+        let sum = |(made, (_, weights)): (&Vec<Vec<f64>>, &(Vec<usize>, Vec<f64>))| {
+            let mut out = vec![0f64; s.latent];
+            for (m, weight) in made.iter().zip(weights) {
+                out.iter_mut().zip(m).for_each(|(o, v)| *o += v * weight);
+            }
+            rms_norm(&mut out, &self.latent_norm, s.rms_eps);
+            out
+        };
+        math.many(&self.latent_up, &refs(&made.iter().zip(&picks).map(sum).collect::<Vec<_>>()))
     }
 }
 
@@ -586,10 +678,21 @@ pub fn gdp_state(s: &Sizes, a: &[f32], dt: &[f32], qkv: &[f64], rates: &[f64], s
 
 impl Gdp<'_> {
     fn step(&mut self, s: &Sizes, math: Math, x: &[f64], io: Option<&mut GdpIo>) -> Vec<f64> {
+        let products = [&self.q, &self.k, &self.v, &self.alpha, &self.beta, &self.gate].map(|w| math.mv_q8(w, x));
+        let inner = self.inner(s, products.each_ref().map(Vec::as_slice), io);
+        math.mv_q8(&self.out, &inner)
+    }
+
+    fn many(&mut self, s: &Sizes, math: Math, xs: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let products = [&self.q, &self.k, &self.v, &self.alpha, &self.beta, &self.gate].map(|w| math.many(w, &refs(xs)));
+        let inner: Vec<Vec<f64>> = (0..xs.len()).map(|t| self.inner(s, products.each_ref().map(|p| p[t].as_slice()), None)).collect();
+        math.many(&self.out, &refs(&inner))
+    }
+
+    /// The input of the last product, from the products of a token's input with q, k, v, alpha, beta and the gate.
+    fn inner(&mut self, s: &Sizes, [q, k, v, alpha, beta, gate]: [&[f64]; 6], io: Option<&mut GdpIo>) -> Vec<f64> {
         let (heads, dk, dv, past) = (s.heads, s.key, s.value, s.taps - 1);
-        let mut qkv = math.mv_q8(&self.q, x);
-        qkv.extend(math.mv_q8(&self.k, x));
-        qkv.extend(math.mv_q8(&self.v, x));
+        let mut qkv = [q, k, v].concat();
         for ((v, hist), taps) in qkv.iter_mut().zip(self.hist.chunks_exact_mut(past)).zip(self.conv.chunks_exact(s.taps)) {
             let sum = hist.iter().zip(taps).map(|(h, t)| h * *t as f64).sum::<f64>() + *v * taps[past] as f64;
             hist.rotate_left(1);
@@ -600,12 +703,9 @@ impl Gdp<'_> {
             let scale = 1.0 / (dot(head, head) + QK_EPS).sqrt();
             head.iter_mut().for_each(|e| *e *= scale);
         }
-        let mut rates = math.mv_q8(&self.alpha, x);
-        rates.extend(math.mv_q8(&self.beta, x));
-        let gate = math.mv_q8(&self.gate, x);
-
+        let rates = [alpha, beta].concat();
         let mut out = gdp_state(s, &self.a, &self.dt, &qkv, &rates, &mut self.state);
-        out.iter_mut().zip(&gate).for_each(|(o, z)| *o = *o * z * sigmoid(*z));
+        out.iter_mut().zip(gate).for_each(|(o, z)| *o = *o * z * sigmoid(*z));
         let mut inner = stream_norm(&out, &self.norm, dv, s.rms_eps);
         if let Some(io) = io {
             *io = GdpIo {
@@ -616,7 +716,7 @@ impl Gdp<'_> {
                 inner: round_f32(&mut inner),
             };
         }
-        math.mv_q8(&self.out, &inner)
+        inner
     }
 }
 
@@ -635,33 +735,44 @@ pub struct AttnIo {
 impl Attn<'_> {
     /// Leaves a token's rows for itself and those after it.
     fn keep(&mut self, s: &Sizes, math: Math, x: &[f64]) {
+        self.keep_rows(s, math, [&self.k, &self.v, &self.idx_k].map(|w| math.mv_q8(w, x)));
+    }
+
+    fn keep_rows(&mut self, s: &Sizes, math: Math, [key, value, mut idx_key]: [Vec<f64>; 3]) {
         let kept = |v: Vec<f64>| v.into_iter().map(|x| math.kept(x));
-        self.keys.extend(kept(math.mv_q8(&self.k, x)));
-        self.values.extend(kept(math.mv_q8(&self.v, x)));
-        let mut key = math.mv_q8(&self.idx_k, x);
-        layer_norm(&mut key, &self.idx_k_norm, s.ln_eps);
-        self.idx_keys.extend(kept(key));
+        self.keys.extend(kept(key));
+        self.values.extend(kept(value));
+        layer_norm(&mut idx_key, &self.idx_k_norm, s.ln_eps);
+        self.idx_keys.extend(kept(idx_key));
+    }
+
+    fn idx_normed(&self, s: &Sizes, x: &[f64]) -> Vec<f64> {
+        let mut normed = x.to_vec();
+        layer_norm(&mut normed, &self.idx_q_norm, s.ln_eps);
+        normed
     }
 
     /// The tokens that the newest one reads, best first where the indexer chooses.
     fn cells(&self, s: &Sizes, math: Math, x: &[f64], top_k: usize) -> Vec<usize> {
-        let (n, di) = (self.keys.len() / s.head_dim, s.idx_dim);
+        let n = self.keys.len() / s.head_dim;
         if n <= top_k {
             return (0..n).collect();
         }
+        self.chosen(s, math, x, &math.mv_q8(&self.idx_q, &self.idx_normed(s, x)), top_k)
+    }
+
+    /// `q`: the product of the normed `x` with the indexer's matrix.
+    fn chosen(&self, s: &Sizes, math: Math, x: &[f64], q: &[f64], top_k: usize) -> Vec<usize> {
+        let di = s.idx_dim;
         let weights = math.mv_f(&self.idx_weight, x, false);
-        let mut normed = x.to_vec();
-        layer_norm(&mut normed, &self.idx_q_norm, s.ln_eps);
-        let q = math.mv_q8(&self.idx_q, &normed);
         // the common factor 1 / sqrt(di * heads) does not change the choice
         let score = |key: &[f64]| q.chunks_exact(di).zip(&weights).map(|(q, w)| dot(q, key).max(0.0) * w).sum::<f64>();
         best(&self.idx_keys.chunks_exact(di).map(score).collect::<Vec<_>>(), top_k)
     }
 
-    /// The input of the last product.
-    fn read(&self, s: &Sizes, math: Math, x: &[f64], cells: &[usize]) -> Vec<f64> {
+    /// The input of the last product; `q`: the queries of all heads.
+    fn read(&self, s: &Sizes, q: &[f64], cells: &[usize]) -> Vec<f64> {
         let d = s.head_dim;
-        let q = math.mv_q8(&self.q, x);
         let mut read = vec![0f64; s.n_head * d];
         for (q, acc) in q.chunks_exact(d).zip(read.chunks_exact_mut(d)) {
             let scores: Vec<f64> = cells.iter().map(|c| dot(&self.keys[c * d..(c + 1) * d], q) / (d as f64).sqrt()).collect();
@@ -682,11 +793,28 @@ impl Attn<'_> {
         self.keep(s, math, x);
         let cells = self.cells(s, math, x, s.idx_top_k);
         seen.cells = cells.len();
-        let mut inner = self.read(s, math, x, &cells);
+        let mut inner = self.read(s, &math.mv_q8(&self.q, x), &cells);
         if handed {
             round_f32(&mut inner);
         }
         math.mv_q8(&self.out, &inner)
+    }
+
+    /// `step` for tokens that follow each other: each reads only rows up to its own.
+    fn many(&mut self, s: &Sizes, math: Math, xs: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let held = self.keys.len() / s.head_dim;
+        let [keys, values, idx_keys, q] = [&self.k, &self.v, &self.idx_k, &self.q].map(|w| math.many(w, &refs(xs)));
+        // the choice needs the indexer's queries only once there is more than it takes
+        let normed: Vec<Vec<f64>> = xs.iter().filter(|_| held + xs.len() > s.idx_top_k).map(|x| self.idx_normed(s, x)).collect();
+        let idx_q = math.many(&self.idx_q, &refs(&normed));
+        let mut inner = Vec::with_capacity(xs.len());
+        for (t, rows) in keys.into_iter().zip(values).zip(idx_keys).map(|((k, v), i)| [k, v, i]).enumerate() {
+            self.keep_rows(s, math, rows);
+            let n = held + t + 1;
+            let cells = if n <= s.idx_top_k { (0..n).collect() } else { self.chosen(s, math, &xs[t], &idx_q[t], s.idx_top_k) };
+            inner.push(self.read(s, &q[t], &cells));
+        }
+        math.many(&self.out, &refs(&inner))
     }
 }
 
@@ -706,7 +834,7 @@ impl Nano<'_> {
             if t >= first {
                 let mut cells = w.cells(s, math, &x, top_k);
                 cells.sort_unstable();
-                let mut inner = w.read(s, math, &x, &cells);
+                let mut inner = w.read(s, &math.mv_q8(&w.q, &x), &cells);
                 io.inner = round_f32(&mut inner);
                 io.out = to_f32(&math.mv_q8(&w.out, &inner));
                 io.cells = cells.iter().map(|c| *c as u32).collect();

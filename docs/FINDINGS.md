@@ -390,7 +390,7 @@ The gate's text in 12 pieces of 4,096 tokens, each begun with `<s>`, 24,564 posi
 - **The limits** first followed Qwen4's rule, from one rounded pass: a KL of at most 0.00174 and at least 97.7%. They now come from five, see below.
 - **Rounding costs this model far less than Qwen4,** whose rounded pass is at 0.045.
 - llama.cpp itself was not run on it.
-- The two reference files took 90 minutes each, two pieces at a time, 12 GiB each.
+- The two reference files took 90 minutes each, two pieces at a time, 12 GiB each. Now many tokens go through each matrix together (`Math::many`), and the bytes are the same: with a build for the machine's own processor and four pieces at a time, four pieces take 9 minutes without rounding and 4½ with it, so a file about 27 and 14 minutes. Compared were the first four of the twelve pieces on a Ryzen 9 9950X3D.
 
 **One rounded pass was too few.** Five of them, 8-bit inputs with 125 to 129 steps on each side of zero, all about equally coarse:
 

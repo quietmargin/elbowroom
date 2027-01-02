@@ -133,7 +133,32 @@ const MXFP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, 
 /// Scale and values of an MXFP4 block.
 pub fn mxfp4_block(b: &[u8; 17]) -> (f64, [i8; 32]) {
     let nibble = |j: usize| b[1 + j % 16] >> (4 * (j / 16)) & 0xF;
-    (2f64.powi(b[0] as i32 - 128), std::array::from_fn(|j| MXFP4_VALUES[nibble(j) as usize]))
+    (mxfp4_scale(b), std::array::from_fn(|j| MXFP4_VALUES[nibble(j) as usize]))
+}
+
+fn mxfp4_scale(b: &[u8; 17]) -> f64 {
+    2f64.powi(b[0] as i32 - 128)
+}
+
+/// `mxfp4_block` with the values worked out and not looked up, which the compiler does for many at a time.
+pub fn mxfp4_block_fast(b: &[u8; 17]) -> (f64, [i8; 32]) {
+    let value = |n: u8| {
+        let low = n & 3;
+        // below 4 the number itself, then 4, 6, 8, 12
+        let size = if n & 4 == 0 { low } else { (4 + 2 * (low & 1)) << (low >> 1) } as i8;
+        if n & 8 == 0 {
+            size
+        } else {
+            -size
+        }
+    };
+    let mut out = [0; 32];
+    let (low, high) = out.split_at_mut(16);
+    for ((l, h), b) in low.iter_mut().zip(high).zip(&b[1..]) {
+        *l = value(b & 0xF);
+        *h = value(b >> 4);
+    }
+    (mxfp4_scale(b), out)
 }
 
 /// What the nibbles of IQ4_NL stand for, before the scale.
@@ -407,6 +432,10 @@ mod tests {
         b[2] = 0x91; // 0.5 and -0.5
         let (d, v) = mxfp4_block(&b);
         assert_eq!([0, 16, 1, 17, 2].map(|j| d * v[j] as f64), [24.0, -24.0, 2.0, -2.0, 0.0]);
+        for n in 0..=255u8 {
+            let b: [u8; 17] = std::array::from_fn(|i| n.wrapping_add(i as u8 * 37));
+            assert_eq!(mxfp4_block_fast(&b), mxfp4_block(&b));
+        }
         let mut row = [1f32; 32];
         Matrix { data: &b, fmt: Format::Mxfp4, n_in: 32, n_out: 1 }.dequant_row(0, &mut row);
         assert!(row.iter().zip(v).all(|(r, q)| *r as f64 == d * q as f64));

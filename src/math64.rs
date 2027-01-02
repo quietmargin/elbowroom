@@ -1,7 +1,7 @@
 //! Arithmetic in f64 for the exact passes (`qwen4/exact.rs`, `nano/exact.rs`): products with the stored weights, norms, and
 //! the roundings a pass can be asked to make.
 
-use crate::quant::{f16_to_f32, f32_to_f16, Format, Matrix, K_BLOCK, Q8_BLOCK, Q8_BLOCK_BYTES};
+use crate::quant::{f16_to_f32, f32_to_f16, mxfp4_block, mxfp4_block_fast, Format, Matrix, K_BLOCK, Q8_BLOCK, Q8_BLOCK_BYTES};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Rounding {
@@ -67,6 +67,85 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     sum_of(a, b, |v| v)
 }
 
+/// Scale and values of every block of 32 in row `r` of a Q8_0 or MXFP4 matrix.
+fn row_blocks(w: &Matrix, r: usize, mut put: impl FnMut(usize, f64, [i8; Q8_BLOCK])) {
+    if w.fmt == Format::Q8_0 {
+        for (i, b) in w.row(r).as_chunks::<Q8_BLOCK_BYTES>().0.iter().enumerate() {
+            put(i, f16_to_f32(u16::from_le_bytes([b[0], b[1]])) as f64, std::array::from_fn(|j| b[2 + j] as i8));
+        }
+    } else {
+        for (i, b) in w.row(r).as_chunks::<17>().0.iter().enumerate() {
+            let (scale, values) = mxfp4_block_fast(b);
+            put(i, scale, values);
+        }
+    }
+}
+
+/// Rows and inputs that `many_plain` multiplies together: what the processor's registers hold.
+const ROWS: usize = 4;
+const SIDE: usize = 8;
+
+fn many_plain(w: &Matrix, xs: &[&[f64]], out: &mut [Vec<f64>]) {
+    let blocks = w.n_in / Q8_BLOCK;
+    // [block][place][input]
+    let beside = |xs: &[&[f64]]| {
+        let mut all = vec![[[0f64; SIDE]; Q8_BLOCK]; blocks];
+        for (k, x) in xs.iter().enumerate() {
+            for (all, block) in all.iter_mut().zip(x.as_chunks::<Q8_BLOCK>().0) {
+                all.iter_mut().zip(block).for_each(|(a, v)| a[k] = *v);
+            }
+        }
+        all
+    };
+    let xs: Vec<_> = xs.chunks(SIDE).map(beside).collect();
+    // [block], in it per row the scale and the values. Rows past the last stay as they were, and nobody takes their sums
+    let mut rows = vec![([0f64; ROWS], [[0f64; Q8_BLOCK]; ROWS]); blocks];
+    for first in (0..w.n_out).step_by(ROWS) {
+        let n = ROWS.min(w.n_out - first);
+        for r in 0..n {
+            row_blocks(w, first + r, |b, scale, values| (rows[b].0[r], rows[b].1[r]) = (scale, values.map(f64::from)));
+        }
+        for (x, out) in xs.iter().zip(out.chunks_mut(SIDE)) {
+            let sums = plain_dots(&rows, x);
+            for (k, out) in out.iter_mut().enumerate() {
+                (0..n).for_each(|r| out[first + r] = sums[r][k]);
+            }
+        }
+    }
+}
+
+/// `ROWS` rows times `SIDE` inputs: per block its scale times `dot`. The additions are those of `dot` in its order, each
+/// done for all rows and inputs at once. Plain loops, which the compiler turns into wide instructions.
+#[allow(clippy::needless_range_loop)]
+fn plain_dots(rows: &[([f64; ROWS], [[f64; Q8_BLOCK]; ROWS])], xs: &[[[f64; SIDE]; Q8_BLOCK]]) -> [[f64; SIDE]; ROWS] {
+    let mut sums = [[0f64; SIDE]; ROWS];
+    for ((scales, values), x) in rows.iter().zip(xs) {
+        let mut block = [[0f64; SIDE]; ROWS];
+        // the eight sums of `dot`, each of every eighth value, one after the other
+        for i in 0..8 {
+            let mut acc = [[0f64; SIDE]; ROWS];
+            for at in [i, i + 8, i + 16, i + 24] {
+                for r in 0..ROWS {
+                    for k in 0..SIDE {
+                        acc[r][k] += values[r][at] * x[at][k];
+                    }
+                }
+            }
+            for r in 0..ROWS {
+                for k in 0..SIDE {
+                    block[r][k] += acc[r][k];
+                }
+            }
+        }
+        for r in 0..ROWS {
+            for k in 0..SIDE {
+                sums[r][k] += scales[r] * block[r][k];
+            }
+        }
+    }
+    sums
+}
+
 pub fn sigmoid(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
@@ -114,12 +193,62 @@ pub struct Math {
 }
 
 impl Math {
+    /// `mv_q8` or `mv_mx` for many inputs, with the same bits. A row of weights is taken apart once for `AT_ONCE` inputs; rounded
+    /// inputs are multiplied in whole numbers, others eight side by side.
+    pub fn many(&self, w: &Matrix, xs: &[&[f64]]) -> Vec<Vec<f64>> {
+        const AT_ONCE: usize = 64;
+        assert!(matches!(w.fmt, Format::Q8_0 | Format::Mxfp4) && xs.iter().all(|x| x.len() == w.n_in));
+        let mut out = vec![vec![0f64; w.n_out]; xs.len()];
+        for (xs, out) in xs.chunks(AT_ONCE).zip(out.chunks_mut(AT_ONCE)) {
+            if self.rounding == Rounding::None {
+                many_plain(w, xs, out);
+            } else {
+                self.many_rounded(w, xs, out);
+            }
+        }
+        out
+    }
+
+    fn many_rounded(&self, w: &Matrix, xs: &[&[f64]], out: &mut [Vec<f64>]) {
+        let xs: Vec<Vec<(f64, [i16; Q8_BLOCK])>> = xs.iter().map(|x| self.act_ints(x)).collect();
+        let mut row = vec![(0f64, [0i16; Q8_BLOCK]); w.n_in / Q8_BLOCK];
+        for r in 0..w.n_out {
+            row_blocks(w, r, |b, scale, values| row[b] = (scale, values.map(i16::from)));
+            for (x, out) in xs.iter().zip(out.iter_mut()) {
+                out[r] = row.iter().zip(x).fold(0.0, |sum, ((d, a), (dx, b))| {
+                    // both scales have few digits, so nothing is rounded before the sum over the blocks
+                    let block: i32 = a.iter().zip(b).map(|(a, b)| i32::from(*a) * i32::from(*b)).sum();
+                    sum + d * (dx * f64::from(block))
+                });
+            }
+        }
+    }
+
+    /// What `act` makes of blocks of 32, before the whole numbers are multiplied by their scale.
+    fn act_ints(&self, x: &[f64]) -> Vec<(f64, [i16; Q8_BLOCK])> {
+        let steps = self.steps();
+        let block = |b: &[f64; Q8_BLOCK]| {
+            let amax = b.iter().fold(0f64, |m, v| m.max(v.abs()));
+            let mul = if amax > 0.0 { steps / amax } else { 0.0 };
+            (f16_to_f32(f32_to_f16((amax / steps) as f32)) as f64, b.map(|v| (v * mul).round_ties_even() as i16))
+        };
+        x.as_chunks::<Q8_BLOCK>().0.iter().map(block).collect()
+    }
+
+    fn steps(&self) -> f64 {
+        if let Rounding::Steps(n) = self.rounding {
+            f64::from(n)
+        } else {
+            127.0
+        }
+    }
+
     /// The input of a product with a Q8_0 matrix (blocks of 32) or a Q6_K, Q5_K or Q4_K one (blocks of 256).
     fn act(&self, x: &[f64], block: usize) -> Vec<f64> {
         if self.rounding == Rounding::None {
             return x.to_vec();
         }
-        let steps = if let Rounding::Steps(n) = self.rounding { f64::from(n) } else { 127.0 };
+        let steps = self.steps();
         let mut out = Vec::with_capacity(x.len());
         for b in x.chunks_exact(block) {
             if block == Q8_BLOCK {
@@ -186,7 +315,7 @@ impl Math {
         par(w.n_out, self.spread, |r| {
             let mut sum = 0f64;
             for (block, xb) in w.row(r).as_chunks::<17>().0.iter().zip(x.as_chunks::<Q8_BLOCK>().0) {
-                let (d, values) = crate::quant::mxfp4_block(block);
+                let (d, values) = mxfp4_block(block);
                 sum += d * sum_of(&values, xb, |v| v as f64);
             }
             sum
@@ -233,6 +362,34 @@ pub fn round_f32(v: &mut [f64]) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn many_products_have_the_bits_of_single_ones() {
+        const N: usize = 96;
+        // no whole number of fours
+        const ROWS_OF: usize = 10;
+        let mut state = 1u32;
+        let mut next = || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        };
+        // more than go at once
+        let xs: Vec<Vec<f64>> = (0..67).map(|_| (0..N).map(|_| (f64::from(next()) - 127.3) * f64::from(next())).collect()).collect();
+        for (fmt, bytes) in [(Format::Q8_0, Q8_BLOCK_BYTES), (Format::Mxfp4, 17)] {
+            let mut data: Vec<u8> = (0..ROWS_OF * N / Q8_BLOCK * bytes).map(|_| next()).collect();
+            // scales as files have them
+            data.chunks_exact_mut(bytes).for_each(|b| if fmt == Format::Q8_0 { b[1] = 0x14 | b[1] & 3 } else { b[0] = 115 + b[0] % 9 });
+            let w = Matrix { data: &data, fmt, n_in: N, n_out: ROWS_OF };
+            for rounding in [Rounding::None, Rounding::Llama, Rounding::Engine, Rounding::Steps(125), Rounding::Steps(200)] {
+                let math = Math { rounding, spread: false };
+                let many = math.many(&w, &xs.iter().map(Vec::as_slice).collect::<Vec<_>>());
+                for (x, got) in xs.iter().zip(&many) {
+                    let want = if fmt == Format::Q8_0 { math.mv_q8(&w, x) } else { math.mv_mx(&w, x) };
+                    assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits() && *a != 0.0), "{got:?} {want:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn other_steps_round_as_finely() {
