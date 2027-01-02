@@ -1,6 +1,6 @@
 # Elbowroom
 
-A local inference engine for two models, **Qwen4-35B-A3B** and **Mistral 5 Nano**, on one AMD RDNA 4 card. It runs models larger than the card at a good speed and leaves room on the card for your desktop.
+A local inference engine for two models, **Qwen4-35B-A3B** and, in beta, **Mistral 5 Nano**, on one AMD RDNA 4 card. It runs models larger than the card at a good speed and leaves room on the card for your desktop.
 
 Qwen4's files are 34 to 49 GiB by quant, Nano's are 53, and a 16 GB card cannot hold any of them. Elbowroom keeps the experts in RAM, copies the ones a token needs to the card while the card computes, and holds its own use of the card to a limit you choose. By default it leaves 2 GB for everything else.
 
@@ -55,6 +55,8 @@ The lookup table is the second of the two files. Those of Q5 and Q4 round more; 
 ### Mistral 5 Nano
 
 The larger model: 95B parameters, of which 7B work on a token. Its full name is NemoChonk-Nano-95B-A7B-Preview, and a preview may still change.
+
+**Support for it is in beta.** It passes the same kinds of checks as Qwen4, but it is days old and has not been through long daily use yet. If a reply looks wrong or the server stops, a report with the server's last lines helps. Read them before you post them: those with "read again" quote a few words of the conversation.
 
 | feature | measured or supported |
 |---|---|
@@ -142,7 +144,7 @@ You should be able to trust what you run. Elbowroom is kept small on purpose, so
 
 | what | what you will find |
 |---|---|
-| Size | 30,000 lines of Rust (5,900 are checks and measurements), 4,800 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
+| Size | 32,000 lines of Rust (6,100 are checks and measurements), 5,000 of GPU code, and a generated Unicode table. [Where everything is](docs/DESIGN.md#the-source) |
 | Dependencies | 13 small image reading packages |
 | Network | No outgoing connections. The server listens on `127.0.0.1` only |
 | Files | The server writes none by default. Two debug variables can save conversations: `ELBOW_PROMPT_IDS` and `ELBOW_DRAFT_PROBE_OUT` |
@@ -152,7 +154,6 @@ You should be able to trust what you run. Elbowroom is kept small on purpose, so
 
 ## Known issues
 
-- **Photos that are stored sideways are read sideways.** Many phones save a photo unturned, with a note on how to turn it (EXIF), and the engine does not read that note. Text in a turned picture is then misread, often with no hint of it in the reply. Turn such photos first.
 - **`tool_choice` is ignored:** the model decides by itself whether it calls a tool.
 - **A rare wrong token while reading a long prompt.** In the last two searches, one token's values came out different once in about 12,800 reads of the same prompt. Earlier builds showed it more often. When it happens a reply can take other words; it does not crash. The cause is not known.
 - The text of a control token inside a message (say `<|im_end|>` in a file a tool reads) is read as that token. llama-server does the same.

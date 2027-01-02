@@ -177,7 +177,7 @@ if [ -z "$model" ]; then
   echo "    Q5  holds 2 GiB less RAM, which suits 32 GB. 46 or 40 GiB of disk"
   echo "    Q4  the fastest and the furthest from the original; for 12 GB cards. 44 or 34 GiB of disk"
   echo "  and Mistral 5 Nano (Mistral's own licence):"
-  echo "    N   the larger model, and slower; for 64 GB of RAM and a 16 GB card. 53 GiB of disk"
+  echo "    N   the larger model, and slower; in beta; for 64 GB of RAM and a 16 GB card. 53 GiB of disk"
   ask "Q[6], Q[5], Q[4] or [N]ano? (${fits:0:1})" "${fits}n"
   quant=q6 name=Qwen4-35B-A3B-UD-Q6_K_XL size=49 usual_way=p
   if [ "$answer" = n ]; then
